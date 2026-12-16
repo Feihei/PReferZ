@@ -2119,28 +2119,13 @@ impl PReferZApp {
                     let raw = rgba.into_raw();
                     ctx.load_texture(
                         "welcome-logo",
-                        egui::ColorImage {
-                            size: [w as usize, h as usize],
-                            source_size: egui::vec2(w as f32, h as f32),
-                            pixels: raw
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .map(|p| {
-                                    egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])
-                                })
-                                .collect(),
-                        },
+                        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &raw),
                         egui::TextureOptions::LINEAR,
                     )
                 }
                 Err(_) => ctx.load_texture(
                     "welcome-logo-fallback",
-                    egui::ColorImage {
-                        size: [1, 1],
-                        source_size: egui::vec2(1.0, 1.0),
-                        pixels: vec![egui::Color32::TRANSPARENT],
-                    },
+                    egui::ColorImage::new([1, 1], vec![egui::Color32::TRANSPARENT]),
                     egui::TextureOptions::LINEAR,
                 ),
             }

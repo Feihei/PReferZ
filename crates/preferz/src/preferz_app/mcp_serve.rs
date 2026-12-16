@@ -873,12 +873,12 @@ fn encode_screenshot_png(
     image: &ColorImage,
     max_width: Option<u32>,
 ) -> Result<ScreenshotReply, String> {
-    let (w, h) = (image.size[0] as u32, image.size[1] as u32);
+    let (w, h) = (image.width() as u32, image.height() as u32);
     if w == 0 || h == 0 {
         return Err("screenshot is empty (window not rendered?)".to_string());
     }
-    let mut rgba: Vec<u8> = Vec::with_capacity(image.pixels.len() * 4);
-    for c in &image.pixels {
+    let mut rgba: Vec<u8> = Vec::with_capacity(image.pixels().len() * 4);
+    for c in image.pixels() {
         rgba.extend_from_slice(&[c.r(), c.g(), c.b(), c.a()]);
     }
     let (w, h, rgba) = match max_width {

@@ -47,7 +47,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # 把渲染后端从 wgpu 换成 glow，既绕开损坏的传递依赖又对齐既定后端。
 # 注：eframe 0.37 起 `clipboard` 从「无条件传递」改为显式 feature（egui-winit 的系统剪贴板
 # 读写），TextEdit 的复制/粘贴依赖它，故必须显式开。
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
     "accesskit",
     "clipboard",
     "default_fonts",
@@ -61,7 +61,7 @@ eframe = { version = "0.37", default-features = false, features = [
 # 0.37 把内嵌的单色 emoji 字体（NotoEmoji-Regular / emoji-icon-font）改为可选 feature；
 # 不开时 emoji 会回落到系统彩色 emoji 字体（Windows 即 Segoe UI Emoji），界面图标随之变彩色。
 # 显式开启以保持 0.36 的单色观感（同时把这两个字体排回系统字体回退之前）。
-egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 
 # File I/O
 rusqlite = { version = "0.44", features = ["bundled"] }

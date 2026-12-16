@@ -169,9 +169,9 @@ impl PReferZApp {
         // fonts_mut 触发字体初始化（无文字项时图集也可能尚未生成）
         scene.ctx.fonts_mut(|_| {});
         let image = scene.ctx.fonts(|f| f.image());
-        let (w, h) = (image.size[0], image.size[1]);
+        let (w, h) = (image.width(), image.height());
         let mut px: Vec<u8> = Vec::with_capacity(w * h * 4);
-        for c in &image.pixels {
+        for c in image.pixels() {
             px.extend_from_slice(&c.to_array());
         }
         scene
@@ -542,9 +542,9 @@ mod tests {
         assert!(!prims.is_empty(), "tessellate 应产出网格");
         ctx.fonts_mut(|_| {});
         let atlas = ctx.fonts(|f| f.image());
-        let (aw, ah) = (atlas.size[0], atlas.size[1]);
+        let (aw, ah) = (atlas.width(), atlas.height());
         let mut atlas_px: Vec<u8> = Vec::with_capacity(aw * ah * 4);
-        for c in &atlas.pixels {
+        for c in atlas.pixels() {
             atlas_px.extend_from_slice(&c.to_array());
         }
         let mut textures = TexturePixels::new();
