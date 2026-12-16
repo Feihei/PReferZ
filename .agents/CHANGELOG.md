@@ -2361,10 +2361,10 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   无自定义 `ToSql`/`FromSql` impl，API 零改动；`bundled` / `serialize` feature 保留，
   `libsqlite3-sys` 0.40 → 0.41。
 - **egui/eframe 0.37.0 → 0.38.1**（`6121f1f`）：唯一编译破坏是 `ColorImage` 字段私有化
-  （PR #8714）——4 处字段访问改为公开 API：`ColorImage { size, source_size, pixels }`
-  字面量 → `ColorImage::new` / `from_rgba_unmultiplied`（`mod.rs` 欢迎页 logo），
+  （PR #8714）——波及 3 个文件 5 处，全部改为公开 API：`ColorImage { size, source_size, pixels }`
+  字面量 → `ColorImage::new` / `from_rgba_unmultiplied`（`mod.rs` 欢迎页 logo 2 处），
   `image.size[..]` / `image.pixels` → `width()` / `height()` / `pixels()`（`mcp_serve.rs`
-  截图回包、`offscreen.rs` 字体图集）。其余 0.38 变化（`CollapsingHeader` atoms、
+  截图回包 1 处、`offscreen.rs` 字体图集生产 + 测试代码各 1 处）。其余 0.38 变化（`CollapsingHeader` atoms、
   `Grid`/`Table` 样式、`TextEdit` 像素吸附等）项目未用或仅影响观感。0.38.1 补丁含混合字号
   文本渲染提速（PR #8911）与 wgpu 截图修复（glow 不受影响）。
 - **质量门**：`cargo fmt --all --check` 通过、`clippy --workspace --all-targets -D warnings`
