@@ -2344,3 +2344,29 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   不同大小写的名字整个跳过后缀逻辑、产出 `Board.PRZ.prz`。导出后缀同修。
 - **`repository` 继承到各 crate**（`d585cb8`）：三个子 crate 补 `repository.workspace = true`，
   消除 workspace 未使用键警告。
+
+---
+
+## 依赖大版本升级：egui/eframe 0.37 → 0.38.1 + rusqlite 0.42 → 0.44（2026-12-16）
+
+> 单次 bump、不留兼容写法，**不改用户可见功能**。三步提交：`98585c5`（semver 兼容更新）
+> → `b869ac7`（rusqlite）→ `6121f1f`（egui/eframe）。
+
+- **semver 兼容更新**（`98585c5`）：`cargo update` 收掉 90 个传递/直接依赖（uuid 1.29.3、
+  serde 1.0.230、serde_json 1.0.157、env_logger 0.11.13 等），全量测试通过。
+- **rusqlite 0.42.0 → 0.44.0**（`b869ac7`）：跨 0.43/0.44 —— 0.43 修 3 个 UAF
+  （`ChangesetIter::start_strm` / `Connection::column_metadata` / `Filter::in_values`）与
+  空 SQL 拒绝；0.44 bundled SQLite 3.54.1 → **3.55.0**、`ToSql` trait 重构、弃用 chrono，
+  MSRV 1.89。项目只用基础 API（`Connection::open` / `params!` / `deserialize_read_exact`），
+  无自定义 `ToSql`/`FromSql` impl，API 零改动；`bundled` / `serialize` feature 保留，
+  `libsqlite3-sys` 0.40 → 0.41。
+- **egui/eframe 0.37.0 → 0.38.1**（`6121f1f`）：唯一编译破坏是 `ColorImage` 字段私有化
+  （PR #8714）——4 处字段访问改为公开 API：`ColorImage { size, source_size, pixels }`
+  字面量 → `ColorImage::new` / `from_rgba_unmultiplied`（`mod.rs` 欢迎页 logo），
+  `image.size[..]` / `image.pixels` → `width()` / `height()` / `pixels()`（`mcp_serve.rs`
+  截图回包、`offscreen.rs` 字体图集）。其余 0.38 变化（`CollapsingHeader` atoms、
+  `Grid`/`Table` 样式、`TextEdit` 像素吸附等）项目未用或仅影响观感。0.38.1 补丁含混合字号
+  文本渲染提速（PR #8911）与 wgpu 截图修复（glow 不受影响）。
+- **质量门**：`cargo fmt --all --check` 通过、`clippy --workspace --all-targets -D warnings`
+  零告警、`cargo test --workspace` 474 项全绿（preferz 170 / core 277 / 其余 27）。
+- **待人工复验**：见 `plan.md` §egui/eframe 0.38.1 + rusqlite 0.44 升级：待人工复验。

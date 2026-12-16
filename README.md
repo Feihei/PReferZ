@@ -37,7 +37,7 @@ You never need the association to open a project: drag the file onto the window,
 ### Tech Stack
 
 - **Rust** (stable, >= 1.95)
-- **GUI**: `egui` + `eframe` 0.37 (glow backend)
+- **GUI**: `egui` + `eframe` 0.38 (glow backend)
 - **2D geometry**: `euclid`
 - **File I/O**: `rusqlite` (`.prz` = SQLite + sqlar), `image`
 - **Utilities**: `rfd` (file dialogs), `arboard` (clipboard), `serde_json`
@@ -141,7 +141,7 @@ PReferZ 不写注册表、也不注册 LaunchServices，所以 `.prz` **不会**
 ### 技术栈
 
 - **Rust** (stable, >= 1.95)
-- **GUI**: `egui` + `eframe` 0.37 (glow 后端)
+- **GUI**: `egui` + `eframe` 0.38 (glow 后端)
 - **2D geometry**: `euclid`
 - **File I/O**: `rusqlite` (`.prz` = SQLite + sqlar), `image`
 - **工具库**: `rfd`（文件对话框）, `arboard`（剪贴板）, `serde_json`

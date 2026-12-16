@@ -53,6 +53,21 @@
 
 ---
 
+## egui/eframe 0.38.1 + rusqlite 0.44 升级：待人工复验（2026-12-16 代码交付）
+
+> 代码已交付（`98585c5` 兼容更新 → `b869ac7` rusqlite → `6121f1f` egui/eframe），
+> 自动化门全绿；以下 GUI 侧行为需人工 `cargo run -p preferz` 过一遍，通过后清空本节并归档 CHANGELOG。
+
+- [ ] GUI 启动与首屏渲染正常（glow 后端；欢迎页 logo 正常显示——`ColorImage` 改为 `from_rgba_unmultiplied` 构造）
+- [ ] 思源黑体 + 851 手写体字形正常，多字号混排的文字渲染速度/观感无回归
+- [ ] TextEdit 单行垂直居中与像素网格吸附后的观感正常（文本编辑覆盖层 / 属性面板输入框 / 调色板）
+- [ ] 滚轮缩放文字密集文档（`assets/help.prz`）手感与字号量化效果无回归
+- [ ] MCP `screenshot` 工具实测回图（`encode_screenshot_png` 改用 `width()/height()/pixels()`）
+- [ ] 离屏导出（PNG/SVG）与预览正常（`offscreen.rs` 字体图集与像素读取改用公开 API）
+- [ ] `.prz` 打开/保存/内嵌 help 加载正常（rusqlite 0.44 / bundled SQLite 3.55.0）
+
+---
+
 ## 远期 / 未决
 
 > 详细记录在本地 `.issues/issues.md`（gitignore 排除、不入库）。
