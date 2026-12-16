@@ -10,7 +10,8 @@
 > CHANGELOG 有对应小节（并标注复验日期）。`plan.md` 的「待人工复验」清单已于 2026-09-28
 > 全部通过并清空（见 CHANGELOG §人工复验清账）；2026-10-09 二次清账：#17 批次 C、
 > #20、#6 元素超链接复验通过并归档；2026-11-16 三次清账：egui/eframe 0.37 升级与
-> rusqlite 0.42 / rfd 0.18 升级的 GUI 侧复验通过（plan.md 该章节就此清空）。
+> rusqlite 0.42 / rfd 0.18 升级的 GUI 侧复验通过；2026-12-16 四次清账：egui/eframe 0.38.1
+> + rusqlite 0.44 升级的 GUI 侧复验通过（plan.md 该章节就此清空）。
 
 **整体目标**：BeeRef 的 Rust 精神继承者——启动更快、包更小的极简参考图聚合桌面应用（egui + eframe），交互向 Excalidraw 对齐。
 
@@ -53,18 +54,19 @@
 
 ---
 
-## egui/eframe 0.38.1 + rusqlite 0.44 升级：待人工复验（2026-12-16 代码交付）
+## egui/eframe 0.38.1 + rusqlite 0.44 升级：人工复验通过（2026-12-16 交付并清账）
 
 > 代码已交付（`98585c5` 兼容更新 → `b869ac7` rusqlite → `6121f1f` egui/eframe），
-> 自动化门全绿；以下 GUI 侧行为需人工 `cargo run -p preferz` 过一遍，通过后清空本节并归档 CHANGELOG。
+> 见 CHANGELOG §依赖大版本升级：egui/eframe 0.37 → 0.38.1 + rusqlite 0.42 → 0.44。
+> **2026-12-16 全部通过**（Feihei `cargo run -p preferz` 逐项确认，无回归）。
 
-- [ ] GUI 启动与首屏渲染正常（glow 后端；欢迎页 logo 正常显示——`ColorImage` 改为 `from_rgba_unmultiplied` 构造）
-- [ ] 思源黑体 + 851 手写体字形正常，多字号混排的文字渲染速度/观感无回归
-- [ ] TextEdit 单行垂直居中与像素网格吸附后的观感正常（文本编辑覆盖层 / 属性面板输入框 / 调色板）
-- [ ] 滚轮缩放文字密集文档（`assets/help.prz`）手感与字号量化效果无回归
-- [ ] MCP `screenshot` 工具实测回图（`encode_screenshot_png` 改用 `width()/height()/pixels()`）
-- [ ] 离屏导出（PNG/SVG）与预览正常（`offscreen.rs` 字体图集与像素读取改用公开 API）
-- [ ] `.prz` 打开/保存/内嵌 help 加载正常（rusqlite 0.44 / bundled SQLite 3.55.0）
+- [x] GUI 启动与首屏渲染正常（glow 后端；欢迎页 logo 正常显示——`ColorImage` 改为 `from_rgba_unmultiplied` 构造）
+- [x] 思源黑体 + 851 手写体字形正常，多字号混排的文字渲染速度/观感无回归
+- [x] TextEdit 单行垂直居中与像素网格吸附后的观感正常（文本编辑覆盖层 / 属性面板输入框 / 调色板）
+- [x] 滚轮缩放文字密集文档（`assets/help.prz`）手感与字号量化效果无回归
+- [x] MCP `screenshot` 工具实测回图（`encode_screenshot_png` 改用 `width()/height()/pixels()`）
+- [x] 离屏导出（PNG/SVG）与预览正常（`offscreen.rs` 字体图集与像素读取改用公开 API）
+- [x] `.prz` 打开/保存/内嵌 help 加载正常（rusqlite 0.44 / bundled SQLite 3.55.0）
 
 ---
 

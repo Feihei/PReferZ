@@ -2369,4 +2369,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   文本渲染提速（PR #8911）与 wgpu 截图修复（glow 不受影响）。
 - **质量门**：`cargo fmt --all --check` 通过、`clippy --workspace --all-targets -D warnings`
   零告警、`cargo test --workspace` 474 项全绿（preferz 170 / core 277 / 其余 27）。
-- **待人工复验**：见 `plan.md` §egui/eframe 0.38.1 + rusqlite 0.44 升级：待人工复验。
+- **已人工复验**（2026-12-16，Feihei `cargo run` 逐项确认，无回归）：GUI 启动/首屏与欢迎页
+  logo、思源黑体 + 851 手写体字形与多字号混排渲染、TextEdit 单行垂直居中/像素网格吸附、
+  文字密集文档缩放与字号量化手感、MCP `screenshot` 回图、离屏导出（PNG/SVG）与预览、
+  `.prz` 打开/保存/内嵌 help 加载。
