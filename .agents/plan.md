@@ -70,11 +70,11 @@
 
 ---
 
-## 多进程同文档防护（ADR-0009）：⏳ 计划中
+## 多进程同文档防护（ADR-0009）：人工复验通过（2026-12-21 交付）
 
 > 决策见 [`adr/0009-multiprocess-same-document-readonly.md`](adr/0009-multiprocess-same-document-readonly.md)：
 > 先开者持写权（OS advisory 锁，边车 `.prz.lock`），后开者**软只读** + 对磁盘变化**跟随同步**。
-> 当前现状：无任何锁/mtime 检查，`save_scene` 全量重写后写者静默覆盖先写者；`.prz.autosave` 两进程互踩。
+> 已交付 T1–T6：锁基础、软只读 UI、跟随同步、只读打开、headless/MCP 同仲裁、保存前磁盘签名兜底；双进程人工复验通过。
 
 - [x] **T1 锁基础**（`b193c63`）：`preferz-fileio` 新增边车锁（`File::try_lock` 排他 / `try_lock_shared` 共享，内容仅写 pid/时间戳供文案）；App 会话级持有锁句柄至关闭/切文件；单测覆盖同进程双句柄互斥、释放后可再获
 - [x] **T2 后开软只读 UI**（`514d043`）：只读横幅 + 一次性提示（i18n 中英）；`Ctrl+S` 拦截弹窗「另存为 / 放弃改动 / 重新检测」；释放后就地升级可写，但只读期间磁盘已变且本地 dirty 时升级前先提示（重新加载 / 另存为）；只读窗口本地草稿 autosave 写 `.prz.ro-autosave-<pid>`，`newer_autosave_for` 不认它（2026-12-21 人工复验通过：弹窗行为正确）
@@ -82,7 +82,7 @@
 - [x] **T4 只读打开**（`55eeb95`）：`PrzFile::open_read_only` 用 `SQLITE_OPEN_READ_ONLY`（GUI 加载/跟随重载/MCP open 共用；文件不存在直接报错不建空文件；列完备时只读连接拒绝写入且不改写文件），旧文件缺 `group_id`/`link` 列时退回普通 open 就地补列
 - [x] **T5 headless/MCP**（`95f772f`）：rpc 层引入 `RpcError{code}`，失败响应附加 `"code"` 字段（`document_busy`）；`CliDoc` 打开即取排他写锁并持有到 `new`/切文档/进程退出，被占→只读态（读命令照常放行；`save` 写回当前文档或另存为到被占路径返回结构化 busy、不覆盖不改写文件），另存为新路径成功才切锁；`CliDoc` 加载改 `open_read_only`、保存改每次重开连接（同 GUI）；GUI 侧 `GuiDoc` 的 MCP `save` 同仲裁（只读窗口写回 busy、另存为先取目标锁），`reset` 复用 `reset_canvas` 释放锁；`acquire_lock_state`/`document_busy_error` 抽到 `readonly.rs` 共用。备注：会话持锁模型下写者持排他锁期间共享锁必不可得，只读观察者不再额外持共享锁（读盘走 `SQLITE_OPEN_READ_ONLY`）
 - [x] **T6 保存前磁盘签名兜底**（`1910489`）：GUI `save_file` 写回当前文档前比对 `DiskSig`（mtime+size+SQLite change counter）与基线（打开/上次保存/跟随重载/autosave 恢复时记录），变了弹 `ReadOnlyPrompt::SaveConflict` 三选一「覆盖保存 / 另存为 / 放弃并重载」（覆盖绕过校验直接 `start_save`；重载取消挂在保存流程上的关闭/新建请求；Esc 取消并清 `pending_save_prompt`；保存提示弹窗在其它弹窗打开时隐藏避免叠窗）；GUI 保存成功后推进基线；headless `save` 与 GUI MCP `save_path` 命中时返回结构化 `code = document_changed`（重开或另存为）；基线缺失（未知）不拦截
-- [ ] **人工复验**：双进程打开同一 `.prz`——后开者只读横幅/保存被拦、先开者保存后只读窗口自动刷新、只读窗口 dirty 时不被静默重载、先开者退出后升级可写、两进程 autosave 不互踩
+- [x] **人工复验**（2026-12-21 通过）：双进程打开同一 `.prz`——后开者只读横幅/保存被拦、先开者保存后只读窗口自动刷新、只读窗口 dirty 时不被静默重载、先开者退出后升级可写、两进程 autosave 不互踩；保存前磁盘签名兜底三选一弹窗行为正确
 
 ---
 
