@@ -80,7 +80,7 @@
 - [x] **T2 后开软只读 UI**（`514d043`）：只读横幅 + 一次性提示（i18n 中英）；`Ctrl+S` 拦截弹窗「另存为 / 放弃改动 / 重新检测」；释放后就地升级可写，但只读期间磁盘已变且本地 dirty 时升级前先提示（重新加载 / 另存为）；只读窗口本地草稿 autosave 写 `.prz.ro-autosave-<pid>`，`newer_autosave_for` 不认它（2026-12-21 人工复验通过：弹窗行为正确）
 - [x] **T3 跟随同步**（`692a85f`）：签名检测（mtime+size+SQLite 文件头 offset 24 change counter，1s tick + 获焦即时）；签名连续两次稳定（~200–500ms）才重载；后台走完整 load 管线，失败退避不破坏画面；clean 自动重载 / dirty 弹三选一；保留 viewport 与仍在的选中项、清 undo 栈、避让拖拽/文本编辑（2026-12-21 人工复验通过）
 - [x] **T4 只读打开**（`55eeb95`）：`PrzFile::open_read_only` 用 `SQLITE_OPEN_READ_ONLY`（GUI 加载/跟随重载/MCP open 共用；文件不存在直接报错不建空文件；列完备时只读连接拒绝写入且不改写文件），旧文件缺 `group_id`/`link` 列时退回普通 open 就地补列
-- [ ] **T5 headless/MCP**：写操作持排他锁、被占返回结构化 busy 错误；只读命令持共享锁
+- [x] **T5 headless/MCP**（`95f772f`）：rpc 层引入 `RpcError{code}`，失败响应附加 `"code"` 字段（`document_busy`）；`CliDoc` 打开即取排他写锁并持有到 `new`/切文档/进程退出，被占→只读态（读命令照常放行；`save` 写回当前文档或另存为到被占路径返回结构化 busy、不覆盖不改写文件），另存为新路径成功才切锁；`CliDoc` 加载改 `open_read_only`、保存改每次重开连接（同 GUI）；GUI 侧 `GuiDoc` 的 MCP `save` 同仲裁（只读窗口写回 busy、另存为先取目标锁），`reset` 复用 `reset_canvas` 释放锁；`acquire_lock_state`/`document_busy_error` 抽到 `readonly.rs` 共用。备注：会话持锁模型下写者持排他锁期间共享锁必不可得，只读观察者不再额外持共享锁（读盘走 `SQLITE_OPEN_READ_ONLY`）
 - [ ] **T6（兜底，可拆）保存前 mtime+size 校验**：变了弹「覆盖 / 另存为 / 放弃并重载」，兜外部修改与锁失效
 - [ ] **人工复验**：双进程打开同一 `.prz`——后开者只读横幅/保存被拦、先开者保存后只读窗口自动刷新、只读窗口 dirty 时不被静默重载、先开者退出后升级可写、两进程 autosave 不互踩
 

@@ -32,6 +32,7 @@
 4. **只读加载用 `SQLITE_OPEN_READ_ONLY`**，避免 `PrzFile::open` 的旧文件补列迁移（`group_id`/`link`）试图拿写锁；缺列旧文件退回普通 open（仅缺列时才写）。
 5. **autosave 分路径**：写作窗口维持 `.prz.autosave` 不变；只读窗口的本地草稿写到 pid 区分的边车（`.prz.ro-autosave-<pid>`），且 `newer_autosave_for` 的恢复提示只扫规范 `.prz.autosave`，不认只读草稿。
 6. **headless / MCP 同规则**：写操作持排他锁，被占时返回结构化 busy 错误（不退化覆盖）；只读类命令持共享锁。
+   - 实施备注（T5）：会话持锁模型下写者持排他锁期间共享锁必不可得，故只读观察者不额外持共享锁；只读命令在只读态照常放行，读盘走 `SQLITE_OPEN_READ_ONLY`。写操作（save / 另存为）在结构化失败响应中返回 `"code": "document_busy"`。
 
 ## 备选与否决
 
