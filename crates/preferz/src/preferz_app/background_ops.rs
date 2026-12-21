@@ -51,6 +51,9 @@ pub(crate) struct BackgroundOps {
     import_in_flight: usize,
     /// .prz 文件加载通道。
     pub(crate) load_rx: Option<Receiver<LoadOutcome>>,
+    /// 只读窗口跟随同步的后台重载通道（ADR-0009 / T3）：不计入 `pending`
+    /// 进度条——自动刷新是静默行为，不弹居中 spinner。
+    pub(crate) sync_load_rx: Option<Receiver<LoadOutcome>>,
     /// 文件保存通道。
     pub(crate) save_rx: Option<Receiver<SaveOutcome>>,
     /// 场景导出通道。
@@ -121,6 +124,8 @@ impl BackgroundOps {
     }
 
     pub(crate) fn start_load(&mut self, ctx: &egui::Context, path: PathBuf, lang: Lang) {
+        // 显式打开/重载会取代在途的跟随同步重载（旧结果到达后按状态不匹配丢弃）
+        self.sync_load_rx = None;
         let (tx, rx) = mpsc::channel();
         self.load_rx = Some(rx);
         self.pending += 1;
@@ -141,6 +146,45 @@ impl BackgroundOps {
             let _ = tx.send(outcome);
             ctx2.request_repaint();
         });
+    }
+
+    /// 只读窗口跟随同步的后台重载（ADR-0009 / T3）：走与打开相同的
+    /// `PrzFile::open → load_scene` 管线，但不占 `pending`/`msg`（不显示
+    /// 居中进度条），结果由 `take_sync_load` 取出后走 `finish_sync_reload`。
+    pub(crate) fn start_sync_reload(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        self.sync_load_rx = Some(rx);
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let prz = PrzFile::open(&path)?;
+                prz.load_scene()
+            })();
+            let outcome = LoadOutcome {
+                path: path.clone(),
+                result: result.map_err(|e| e.to_string()),
+            };
+            let _ = tx.send(outcome);
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 取出仅跟随同步重载的结果（不影响 `pending`/`msg`）。
+    pub(crate) fn take_sync_load(&mut self) -> Option<LoadOutcome> {
+        if let Some(rx) = &self.sync_load_rx {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.sync_load_rx = None;
+                    return Some(outcome);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // 后台线程异常结束未回包：清通道，下一轮轮询重新触发
+                    self.sync_load_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        None
     }
 
     /// 启动后台保存（plan #5 拆分：进度条文案由调用方给定——手动保存为

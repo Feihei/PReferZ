@@ -65,6 +65,7 @@ pub(crate) use config::{
 pub(crate) use export::{export_pixmaps_to_dir, export_scene_to_file, ColorSample, ExportFormat};
 mod actions;
 mod context_menu;
+mod doc_sync;
 mod drag;
 mod export_dialog;
 mod file_io;
@@ -79,6 +80,7 @@ mod settings;
 mod svg_export;
 mod text_edit;
 mod update_check;
+pub(crate) use doc_sync::DocSyncState;
 pub(crate) use readonly::{DiskSig, ReadOnlyPrompt};
 pub(crate) use update_check::UpdateStatus;
 
@@ -435,9 +437,13 @@ pub struct PReferZApp {
     readonly_prompt: ReadOnlyPrompt,
     /// 已对哪个路径弹过只读「一次性提示」：同一文档重载/重复 finish_load 不重弹。
     readonly_notice_seen: Option<PathBuf>,
-    /// 打开文档完成时记录的磁盘签名（mtime + len）：重新检测升级可写时据此
-    /// 判断只读期间磁盘是否被改过（T3 跟随同步复用/扩展）。
+    /// 打开文档完成时记录的磁盘签名（mtime + len + SQLite change counter）：
+    /// 重新检测升级可写时据此判断只读期间磁盘是否被改过；T3 跟随同步以它为
+    /// 「已加载基线」比对磁盘变化。
     doc_disk_sig: Option<DiskSig>,
+    /// 只读窗口跟随同步运行态（ADR-0009 / T3）：轮询节流、防抖候选、稍后忽略、
+    /// 失败退避、忙时暂存的待应用结果。
+    doc_sync: DocSyncState,
     /// 后台任务（导入解/ 文件加载 / 文件保存）
     bg_ops: BackgroundOps,
     /// 颜色采样模式（spec §2.2 颜色采样）。true 时鼠标在 Pixmap 上读取像RGB 显示
@@ -1039,6 +1045,7 @@ impl PReferZApp {
             readonly_prompt: ReadOnlyPrompt::None,
             readonly_notice_seen: None,
             doc_disk_sig: None,
+            doc_sync: DocSyncState::default(),
             bg_ops: BackgroundOps::default(),
             color_picker_active: false,
             color_sample: None,
@@ -1255,6 +1262,10 @@ impl PReferZApp {
         if let Some(outcome) = self.bg_ops.take_load() {
             self.finish_load(ctx, outcome);
         }
+        // 跟随同步重载（只读窗口镜像磁盘，ADR-0009 / T3）
+        if let Some(outcome) = self.bg_ops.take_sync_load() {
+            self.finish_sync_reload(ctx, outcome);
+        }
         // 保存
         if let Some(outcome) = self.bg_ops.take_save() {
             // 自动保存（plan #5）/ 只读窗口本地草稿（ADR-0009 / T2）：静默
@@ -1286,6 +1297,8 @@ impl PReferZApp {
                         if !self.holds_write_lock_for(&outcome.path) {
                             self.acquire_doc_lock(&outcome.path);
                         }
+                        // 保存落盘后当前文档为写作态（不再是只读镜像），复位同步态
+                        self.doc_sync.reset();
                         // 保存成功，原文件已落盘：清掉过期的备份旁车
                         remove_stale_autosave(&outcome.path);
                         // 另存为换了路径：旧文档的本窗口只读草稿不再有意义
@@ -1552,6 +1565,9 @@ impl eframe::App for PReferZApp {
 
         // poll 后台任务结果（导入/加载/保存/导出）。
         self.poll_background(ctx);
+
+        // 只读窗口跟随同步（ADR-0009 / T3）：轮询磁盘变化，干净自动重载 / dirty 提示
+        self.tick_doc_sync(ctx);
 
         // 自动保存计时（plan #5）：变更后 N 秒无操作写 .prz.autosave
         self.tick_autosave(ctx);
@@ -5293,6 +5309,236 @@ mod tests {
         assert!(!canonical.exists(), "只读窗口不得写规范 .autosave");
         assert_eq!(app.current_file, Some(doc.clone()), "草稿保存不改当前文件");
         assert!(app.dirty, "草稿保存不清除未保存标记");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ───────── 跟随同步（ADR-0009 / T3） ─────────
+
+    /// 写一份最小 `.prz`（测试辅助）：给定 items 存到 path。
+    fn write_prz_scene(path: &Path, items: Vec<Item>) {
+        let mut scene = Scene::new();
+        for item in items {
+            scene.add_item(item);
+        }
+        let mut prz = PrzFile::create(path).expect("create prz");
+        prz.save_scene(&scene, &HashMap::new(), ViewportMeta::default())
+            .expect("save scene");
+    }
+
+    /// 带指定 id 的文本 item（测试辅助：跨两版场景保持同一 UUID）。
+    fn text_item_with_id(id: ItemId, content: &str, x: f32) -> Item {
+        let mut item = Item::new_text(content.to_string(), x, 20.0, 20.0, [30, 30, 30, 30]);
+        item.id = id;
+        item
+    }
+
+    /// 干净只读窗口：磁盘变化经防抖后自动重载——保留视口与仍在的选中项、
+    /// 清 undo 栈、保持只读锁定态；交互忙（mermaid 打开）时延后触发。
+    #[test]
+    fn doc_sync_auto_reloads_clean_window_preserving_view_selection() {
+        let dir = std::env::temp_dir().join(format!("pz_sync_reload_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("doc.prz");
+
+        let keep_id = ItemId::new_v4();
+        let drop_id = ItemId::new_v4();
+        write_prz_scene(
+            &doc,
+            vec![
+                text_item_with_id(keep_id, "v1", 10.0),
+                text_item_with_id(drop_id, "gone", 200.0),
+            ],
+        );
+
+        let mut app = PReferZApp::new();
+        let mut old_scene = Scene::new();
+        old_scene.add_item(text_item_with_id(keep_id, "v1", 10.0));
+        old_scene.add_item(text_item_with_id(drop_id, "gone", 200.0));
+        app.session.scene = old_scene;
+        app.session.scene.select(keep_id);
+        app.session.scene.select(drop_id);
+        app.session.viewport.pan = CanvasVector::new(123.0, -45.0);
+        app.session.viewport.zoom = 1.75;
+        app.current_file = Some(doc.clone());
+        app.doc_lock = DocLockState::ReadOnly { holder: None };
+        app.doc_disk_sig = DiskSig::of(&doc);
+        // 留一条 undo 历史，验证重载清栈
+        app.session.push(Box::new(AddItem::new(Item::new_text(
+            "temp".to_string(),
+            0.0,
+            0.0,
+            20.0,
+            [0, 0, 0, 255],
+        ))));
+        assert!(app.session.undo_stack.undo_len() > 0);
+
+        // 写作窗口保存新版本：keep 内容更新、drop 已删除
+        write_prz_scene(&doc, vec![text_item_with_id(keep_id, "v2-updated", 10.0)]);
+
+        let ctx = egui::Context::default();
+        // 首次轮询：只记候选，不动作
+        app.tick_doc_sync(&ctx);
+        assert!(app.doc_sync.candidate.is_some());
+        assert!(app.bg_ops.sync_load_rx.is_none());
+
+        // 候选稳定但交互忙（mermaid 弹窗打开）：延后触发
+        std::thread::sleep(std::time::Duration::from_millis(260));
+        app.doc_sync.last_poll =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        app.mermaid_open = true;
+        app.tick_doc_sync(&ctx);
+        assert!(app.bg_ops.sync_load_rx.is_none(), "交互进行中不应自动重载");
+        assert!(
+            app.session.scene.get_item(&drop_id).is_some(),
+            "场景尚未替换"
+        );
+
+        // 空闲后下一轮触发后台重载
+        app.mermaid_open = false;
+        app.doc_sync.last_poll =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        app.tick_doc_sync(&ctx);
+        assert!(app.bg_ops.sync_load_rx.is_some(), "稳定后应启动后台重载");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.bg_ops.sync_load_rx.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.poll_background(&ctx);
+        }
+        assert!(app.bg_ops.sync_load_rx.is_none(), "跟随重载应在 30s 内回包");
+
+        // 场景已替换为最新磁盘内容
+        assert!(
+            app.session.scene.get_item(&drop_id).is_none(),
+            "旧 item 应移除"
+        );
+        match &app
+            .session
+            .scene
+            .get_item(&keep_id)
+            .expect("keep 应仍在")
+            .kind
+        {
+            ItemKind::Text { content, .. } => assert_eq!(content, "v2-updated"),
+            other => panic!("期望 Text，实际 {other:?}"),
+        }
+        // 视口保留、选中按 UUID 过滤保留
+        assert_eq!(app.session.viewport.zoom, 1.75);
+        assert_eq!(app.session.viewport.pan, CanvasVector::new(123.0, -45.0));
+        assert!(app.session.scene.selection.contains(&keep_id));
+        assert!(!app.session.scene.selection.contains(&drop_id));
+        // undo 栈清空、dirty 保持 false、锁定态仍为只读（不自动升级可写）
+        assert_eq!(app.session.undo_stack.undo_len(), 0);
+        assert!(!app.dirty);
+        assert!(app.is_read_only(), "跟随重载不应自动升级为可写");
+        assert_eq!(app.doc_disk_sig, DiskSig::of(&doc));
+        assert!(app.doc_sync.candidate.is_none());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 防抖：候选未稳定（<250ms）不动作；稳定后加载失败不破坏画面/不弹错误，
+    /// 只记退避等下一轮重试。
+    #[test]
+    fn doc_sync_debounces_and_backs_off_on_load_failure() {
+        let dir = std::env::temp_dir().join(format!("pz_sync_debounce_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("doc.prz");
+        std::fs::write(&doc, b"v1").unwrap();
+
+        let mut app = PReferZApp::new();
+        let ctx = egui::Context::default();
+        app.current_file = Some(doc.clone());
+        app.doc_lock = DocLockState::ReadOnly { holder: None };
+        app.doc_disk_sig = DiskSig::of(&doc);
+
+        // 磁盘变化（写入无效 .prz：加载会失败，用来验证失败分支）
+        std::fs::write(&doc, b"v2-not-a-valid-prz").unwrap();
+
+        app.tick_doc_sync(&ctx);
+        assert!(app.doc_sync.candidate.is_some());
+        // 同一候选但间隔不足 250ms：不触发
+        app.doc_sync.last_poll =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        app.tick_doc_sync(&ctx);
+        assert!(
+            app.bg_ops.sync_load_rx.is_none(),
+            "候选未稳定（<250ms）不应触发重载"
+        );
+
+        // 稳定后触发；加载失败：不破坏场景、不弹 flash、记退避
+        std::thread::sleep(std::time::Duration::from_millis(260));
+        app.doc_sync.last_poll =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        app.tick_doc_sync(&ctx);
+        assert!(app.bg_ops.sync_load_rx.is_some());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.bg_ops.sync_load_rx.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.poll_background(&ctx);
+        }
+        assert!(app.bg_ops.sync_load_rx.is_none());
+        assert!(app.session.scene.items.is_empty(), "失败不应破坏当前画面");
+        assert!(app.flash_status.is_none(), "跟随重载失败不应弹打开失败提示");
+        assert!(app.doc_sync.backoff_until.is_some(), "失败应记退避");
+        assert!(app.is_read_only());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 只读窗口有本地改动：磁盘变化不自动重载，弹 SyncDirty 三选一；
+    /// 选「稍后」后同签名不再提示，磁盘再次变化才重新弹。
+    #[test]
+    fn doc_sync_dirty_prompts_and_later_snoozes_until_next_change() {
+        let dir = std::env::temp_dir().join(format!("pz_sync_dirty_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("doc.prz");
+        std::fs::write(&doc, b"v1").unwrap();
+
+        let mut app = PReferZApp::new();
+        let ctx = egui::Context::default();
+        app.current_file = Some(doc.clone());
+        app.doc_lock = DocLockState::ReadOnly { holder: None };
+        app.doc_disk_sig = DiskSig::of(&doc);
+        app.dirty = true;
+
+        std::fs::write(&doc, b"v2-from-writer").unwrap();
+        app.tick_doc_sync(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(260));
+        app.doc_sync.last_poll =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        app.tick_doc_sync(&ctx);
+        assert_eq!(app.readonly_prompt, ReadOnlyPrompt::SyncDirty);
+        assert!(app.bg_ops.sync_load_rx.is_none(), "dirty 窗口不应自动重载");
+
+        // 选「稍后」：记住当前磁盘签名，同一签名不再弹
+        app.readonly_prompt = ReadOnlyPrompt::None;
+        app.snooze_doc_sync();
+        assert_eq!(app.doc_sync.snoozed, Some(DiskSig::of(&doc).unwrap()));
+        app.doc_sync.last_poll =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        app.tick_doc_sync(&ctx);
+        assert_eq!(app.readonly_prompt, ReadOnlyPrompt::None);
+        assert!(app.bg_ops.sync_load_rx.is_none());
+
+        // 磁盘再次变化（新签名）→ 重新提示
+        std::fs::write(&doc, b"v3-from-writer-new").unwrap();
+        app.doc_sync.last_poll =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        app.tick_doc_sync(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(260));
+        app.doc_sync.last_poll =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        app.tick_doc_sync(&ctx);
+        assert_eq!(app.readonly_prompt, ReadOnlyPrompt::SyncDirty);
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

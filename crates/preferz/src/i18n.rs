@@ -498,6 +498,14 @@ pub enum T {
     FlashDocStillLocked,
     /// flash：只读窗口重新检测成功，已切换为可写。
     FlashDocWritable,
+    /// 跟随同步：只读期间磁盘已更新且本地 dirty 的弹窗标题。
+    DocSyncDirtyTitle,
+    /// 跟随同步：只读期间磁盘已更新且本地 dirty 的弹窗正文。
+    DocSyncDirtyBody,
+    /// 「稍后」按钮（跟随同步 dirty 提示：暂不处理，磁盘再变才再提示）。
+    DocSyncLater,
+    /// flash：只读窗口已自动同步到磁盘最新内容。
+    FlashDocSynced,
 }
 
 /// 查表翻译。未命中的 key 返回 debug 字符串（开发期易发现遗漏）。
@@ -876,6 +884,12 @@ fn translate_en(key: T) -> &'static str {
         T::ReadOnlyReload => "Reload",
         T::FlashDocStillLocked => "Still being edited in another window — staying read-only",
         T::FlashDocWritable => "Document is now writable",
+        T::DocSyncDirtyTitle => "File updated on disk",
+        T::DocSyncDirtyBody => {
+            "Another window saved newer content to this file, and this window has unsaved local edits. Reload (discarding local edits) or Save As to keep your copy."
+        }
+        T::DocSyncLater => "Later",
+        T::FlashDocSynced => "Updated to the latest content",
     }
 }
 
@@ -1241,6 +1255,12 @@ fn translate_zh(key: T) -> &'static str {
         T::ReadOnlyReload => "重新加载",
         T::FlashDocStillLocked => "该文件仍被另一窗口编辑，保持只读",
         T::FlashDocWritable => "已切换为可写",
+        T::DocSyncDirtyTitle => "磁盘内容已更新",
+        T::DocSyncDirtyBody => {
+            "另一窗口已保存该文件的最新内容，而本窗口有未保存的本地改动。请选择：重新加载（丢弃本地改动）或另存为（保留你的版本）。"
+        }
+        T::DocSyncLater => "稍后",
+        T::FlashDocSynced => "已同步到最新内容",
     }
 }
 

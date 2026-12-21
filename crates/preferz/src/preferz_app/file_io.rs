@@ -150,6 +150,8 @@ impl PReferZApp {
                 self.session.scene.cleanup_orphan_containers();
                 // 换文档后旧的只读弹窗不再适用（ADR-0009 / T2）
                 self.readonly_prompt = ReadOnlyPrompt::None;
+                // 换文档：跟随同步态复位（ADR-0009 / T3）
+                self.doc_sync.reset();
                 // plan #5：从 .autosave 恢复时，当前文件仍指向原 .prz，
                 // 恢复的内容尚未写回原文件 → 视作未保存（dirty）。
                 match self.restoring_from_autosave.take() {
@@ -274,11 +276,13 @@ impl PReferZApp {
         self.rgba_size_cache.clear();
         self.session.clear_history();
         self.current_file = None;
-        // 释放当前文档的跨进程写锁与只读态痕迹（ADR-0009 / T1+T2）
+        // 释放当前文档的跨进程写锁与只读/同步态痕迹（ADR-0009 / T1-T3）
         self.doc_lock = DocLockState::NoDocument;
         self.readonly_prompt = ReadOnlyPrompt::None;
         self.readonly_notice_seen = None;
         self.doc_disk_sig = None;
+        self.doc_sync.reset();
+        self.bg_ops.sync_load_rx = None;
         self.dirty = false;
         self.crop_mode = None;
         self.editing_text = None;

@@ -20,13 +20,20 @@ pub(crate) enum ReadOnlyPrompt {
     SaveBlocked,
     /// 重新检测已拿到写锁，但只读期间磁盘被改且本地 dirty：升级前门控
     UpgradeConflict,
+    /// 跟随同步检测到磁盘已更新，但本窗口有未保存的本地改动：三选一
+    /// （重新加载（丢弃本地改动）/ 另存为（保留本地版本）/ 稍后）
+    SyncDirty,
 }
 
-/// `.prz` 磁盘签名（mtime + size）：比对打开后磁盘是否被外部改写。
+/// `.prz` 磁盘签名：mtime + size + SQLite 文件头 change counter。
+/// 用于判断打开后磁盘是否被外部（另一窗口保存等）改写。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiskSig {
     modified: Option<std::time::SystemTime>,
     len: u64,
+    /// SQLite 文件头 offset 24 的 4 字节 change counter（大端；每次事务提交递增）。
+    /// 给粗粒度 mtime 文件系统（FAT / 网络盘 2s 粒度）兜底；非 SQLite 或文件过短为 0。
+    change_counter: u32,
 }
 
 impl DiskSig {
@@ -36,8 +43,31 @@ impl DiskSig {
         Some(Self {
             modified: meta.modified().ok(),
             len: meta.len(),
+            change_counter: read_sqlite_change_counter(path).unwrap_or(0),
         })
     }
+}
+
+/// 读取 SQLite 文件头 offset 24 的 4 字节 change counter（大端）。
+/// 文件不可读或不足 28 字节（非 SQLite / 空文件）返回 `None`。
+fn read_sqlite_change_counter(path: &Path) -> Option<u32> {
+    use std::io::Read as _;
+    let mut header = [0u8; 100];
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut read = 0usize;
+    while read < 28 {
+        let n = file.read(&mut header[read..100]).ok()?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    if read < 28 {
+        return None;
+    }
+    Some(u32::from_be_bytes([
+        header[24], header[25], header[26], header[27],
+    ]))
 }
 
 impl PReferZApp {
@@ -80,6 +110,7 @@ impl PReferZApp {
                 } else {
                     self.readonly_prompt = ReadOnlyPrompt::None;
                     self.readonly_notice_seen = None;
+                    self.doc_sync.reset();
                     self.flash(t(self.lang, T::FlashDocWritable).to_string());
                 }
             }
@@ -240,6 +271,40 @@ impl PReferZApp {
                     action = ReadOnlyAction::Dismiss;
                 }
             }
+            ReadOnlyPrompt::SyncDirty => {
+                let (mut reload, mut save_as, mut later) = (false, false, false);
+                egui::Window::new(t(lang, T::DocSyncDirtyTitle))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_min_width(420.0);
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(t(lang, T::DocSyncDirtyBody));
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui.button(t(lang, T::ReadOnlyReload)).clicked() {
+                                    reload = true;
+                                }
+                                if ui.button(t(lang, T::SaveAs)).clicked() {
+                                    save_as = true;
+                                }
+                                if ui.button(t(lang, T::DocSyncLater)).clicked() {
+                                    later = true;
+                                }
+                            });
+                            ui.add_space(8.0);
+                        });
+                    });
+                if reload {
+                    action = ReadOnlyAction::Discard;
+                } else if save_as {
+                    action = ReadOnlyAction::SaveAs;
+                } else if later || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    action = ReadOnlyAction::Later;
+                }
+            }
         }
 
         match action {
@@ -259,6 +324,11 @@ impl PReferZApp {
                 self.readonly_prompt = ReadOnlyPrompt::None;
                 self.recheck_doc_lock(ctx);
             }
+            ReadOnlyAction::Later => {
+                self.readonly_prompt = ReadOnlyPrompt::None;
+                // 记住当前磁盘状态不再自动弹；磁盘再次变化（新签名）才重新提示
+                self.snooze_doc_sync();
+            }
         }
     }
 }
@@ -269,7 +339,39 @@ enum ReadOnlyAction {
     None,
     Dismiss,
     SaveAs,
-    /// 放弃改动 → 从磁盘重新加载（保存拦截 / 升级门控共用）
+    /// 放弃改动 → 从磁盘重新加载（保存拦截 / 升级门控 / 同步 dirty 共用）
     Discard,
     Recheck,
+    /// 同步 dirty 提示的「稍后」：记住当前磁盘签名，不再自动提示
+    Later,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DiskSig 读取 SQLite 文件头 offset 24 的 change counter（大端）；
+    /// 同长度但 counter 变化时签名必须变化；过短文件退化为 0。
+    #[test]
+    fn disk_sig_reads_sqlite_change_counter() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("preferz_sig_test_{}.prz", std::process::id()));
+        let mut bytes = vec![0u8; 128];
+        bytes[24..28].copy_from_slice(&7u32.to_be_bytes());
+        std::fs::write(&p, &bytes).unwrap();
+        let sig1 = DiskSig::of(&p).expect("文件可读");
+        assert_eq!(sig1.change_counter, 7);
+
+        bytes[24..28].copy_from_slice(&8u32.to_be_bytes());
+        std::fs::write(&p, &bytes).unwrap();
+        let sig2 = DiskSig::of(&p).expect("文件可读");
+        assert_eq!(sig2.change_counter, 8);
+        assert_ne!(sig1, sig2);
+
+        std::fs::write(&p, b"tiny").unwrap();
+        let sig3 = DiskSig::of(&p).expect("文件可读");
+        assert_eq!(sig3.change_counter, 0);
+
+        let _ = std::fs::remove_file(&p);
+    }
 }
