@@ -11,9 +11,18 @@ pub fn should_show_flip(item: &Item) -> bool {
     matches!(item.kind, ItemKind::Pixmap { .. })
 }
 
-/// 是否显示旋转手柄（仅 Pixmap 支持；Shape 无旋转、Frame 无旋转）。
+/// 是否显示旋转手柄（Pixmap 与**自由文本**；绑定文字随容器轴对齐排版、Shape 无旋转、
+/// Frame 无旋转）。
+///
+/// 自由文本的旋转由 `draw_text_item` 用 `TextShape::angle` 绕文字局部原点绘制，
+/// 与 core `local_to_canvas`（旋转绕局部原点、拖拽时 `apply_rotate_drag` 绕中心并
+/// 补偿 pos）同向同轴，边框/命中/手柄/字形一致（P1）。
 pub fn should_show_rotate(item: &Item) -> bool {
-    matches!(item.kind, ItemKind::Pixmap { .. })
+    match &item.kind {
+        ItemKind::Pixmap { .. } => true,
+        ItemKind::Text { container_id, .. } => container_id.is_none(),
+        _ => false,
+    }
 }
 
 /// 变换手柄种类。命中优先级：角点 > 旋转 > 翻转边。
@@ -300,7 +309,7 @@ impl TransformHandles {
                 return *handle;
             }
         }
-        // 旋转手柄（仅在 show_rotate 时检测，文本元素不旋转）
+        // 旋转手柄（仅在 show_rotate 时检测：Pixmap 与自由文本；绑定文字/Shape 不旋转）
         if show_rotate {
             let rotate_r =
                 egui::Rect::from_center_size(positions[4], egui::Vec2::splat(handle_size));
@@ -478,5 +487,33 @@ mod tests {
             assert!(is_line(&l));
             assert!(!is_elbow_line(&l));
         }
+    }
+
+    /// P1：自由文本暴露旋转手柄（渲染已支持 rotation）；绑定文字随容器排版
+    /// 不旋转、文本恒无翻转手柄（flip 对字形无意义，P2 清标志）。
+    #[test]
+    fn rotate_handle_only_for_free_text() {
+        let free = Item::new_text("free".to_string(), 0.0, 0.0, 24.0, [0, 0, 0, 255]);
+        assert!(should_show_rotate(&free));
+        assert!(!should_show_flip(&free));
+
+        let container = Item::new_shape(
+            ShapeType::Rectangle,
+            (100.0, 60.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let bound = Item::new_text_in(
+            "bound".to_string(),
+            50.0,
+            30.0,
+            18.0,
+            [0, 0, 0, 255],
+            container.id,
+        );
+        assert!(!should_show_rotate(&bound), "绑定文字不暴露旋转手柄");
+        assert!(!should_show_rotate(&container), "Shape 无旋转");
     }
 }

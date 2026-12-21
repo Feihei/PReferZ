@@ -145,8 +145,9 @@ impl PReferZApp {
             container_screen_rect.map(|r| r.width()),
         );
 
-        // 统一产出 (字形 galley, 绝对屏幕位置) 列表 + 文字内容包围矩形。
-        let (pieces, content_rect) = match container_screen_rect {
+        // 统一产出 (字形 galley, 屏幕原点, 顺时针旋转弧度) 列表 + 文字内容包围矩形。
+        // 旋转只作用于自由文本；绑定文本随容器轴对齐排版，角度恒 0。
+        let (pieces, content_rect, text_angle) = match container_screen_rect {
             // 绑定文本：换行到容器宽度，按对齐枚举定位（plan #1；默认居中 = 历史行为）
             Some(cr) => {
                 let pad = 6.0 * zoom;
@@ -164,22 +165,31 @@ impl PReferZApp {
                 };
                 let top_left = cr.min + egui::vec2(dx, dy);
                 (
-                    vec![(galley, top_left)],
+                    vec![(galley, top_left, 0.0)],
                     egui::Rect::from_min_size(top_left, size),
+                    0.0,
                 )
             }
             // 自由文本（或容器已丢失）：按自身 transform 定位（字号已由
-            // text_layout_params 乘入 |scale.x|）；对齐枚举不生效（单行无框，恒 top-left）
+            // text_layout_params 乘入 |scale.x|）；对齐枚举不生效（单行无框，恒 top-left）。
+            //
+            // 旋转（P1）：`local_to_canvas` 的顺序是 flip/scale（绕局部中点）→ 旋转
+            // （绕局部原点）→ 平移到 `transform.pos`，所以字形的局部原点 (0,0) 落在
+            // `transform.pos`，绕该点顺时针旋转 `rotation` 即与命中/手柄/边框同一变换。
+            // 不用 `canvas_corners()[0]`：flip 时它是镜像后的角（Text 的 flip 无意义，
+            // P2 会清掉标志；此处按未翻转原点绘制）。
             None => {
                 let origin = self
                     .session
                     .viewport
-                    .canvas_to_pos2(item.canvas_corners()[0]);
+                    .canvas_to_pos2(CanvasPoint::new(item.transform.pos.x, item.transform.pos.y));
+                let angle = item.transform.rotation;
                 let galley = layout_text(ui.ctx(), content, &layout_params, text_color);
                 let size = galley.size();
                 (
-                    vec![(galley, origin)],
+                    vec![(galley, origin, angle)],
                     egui::Rect::from_min_size(origin, size),
+                    angle,
                 )
             }
         };
@@ -187,14 +197,41 @@ impl PReferZApp {
         if let Some(bg) = background {
             let pad = 4.0 * zoom;
             let [br, bgc, bb, ba] = preferz_core::color_space::themed_rgba(*bg, dark);
-            ui.painter().rect_filled(
-                content_rect.expand(pad),
-                egui::CornerRadius::same(2),
-                egui::Color32::from_rgba_unmultiplied(br, bgc, bb, ba),
-            );
+            let fill = egui::Color32::from_rgba_unmultiplied(br, bgc, bb, ba);
+            let bg_rect = content_rect.expand(pad);
+            if text_angle == 0.0 {
+                ui.painter()
+                    .rect_filled(bg_rect, egui::CornerRadius::same(2), fill);
+            } else {
+                // 旋转文本的背景：绕文字原点（content_rect.min）旋转四角，与字形同向
+                let rot = egui::emath::Rot2::from_angle(text_angle);
+                let pivot = content_rect.min;
+                let corners = [
+                    bg_rect.left_top(),
+                    bg_rect.right_top(),
+                    bg_rect.right_bottom(),
+                    bg_rect.left_bottom(),
+                ]
+                .iter()
+                .map(|p| pivot + rot * (*p - pivot))
+                .collect();
+                ui.painter().add(egui::Shape::convex_polygon(
+                    corners,
+                    fill,
+                    egui::Stroke::NONE,
+                ));
+            }
         }
-        for (galley, pos) in pieces {
-            ui.painter().galley(pos, galley, text_color);
+        for (galley, pos, angle) in pieces {
+            if angle == 0.0 {
+                ui.painter().galley(pos, galley, text_color);
+            } else if !galley.is_empty() {
+                // TextShape::angle 为顺时针弧度、枢轴 = pos（文字左上角），
+                // 与 euclid Rotation2D 在 y 向下坐标系的手性一致（与 core 同向）。
+                ui.painter().add(egui::Shape::Text(
+                    egui::epaint::TextShape::new(pos, galley, text_color).with_angle(angle),
+                ));
+            }
         }
     }
 
@@ -1126,5 +1163,148 @@ mod chart_render_tests {
             sizes.insert(quantized_font_size(20.0 * zoom).to_bits());
         }
         assert!(sizes.len() <= 12, "不同字号 {} 过多", sizes.len());
+    }
+}
+
+#[cfg(test)]
+mod text_render_tests {
+    use super::*;
+
+    fn ctx_with_fonts() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::app_font_definitions());
+        ctx
+    }
+
+    fn raw_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn test_app() -> PReferZApp {
+        let mut app = PReferZApp::new();
+        app.session
+            .viewport
+            .set_screen_rect_egui(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            ));
+        app
+    }
+
+    /// 跑一帧 `draw_text_item`，收集输出里的文字 Shape（TextShape 携带角度）。
+    fn draw_and_collect(
+        app: &PReferZApp,
+        item: &Item,
+        ctx: &egui::Context,
+    ) -> Vec<egui::epaint::TextShape> {
+        let mut out = ctx.run_ui(raw_input(), |ui| {
+            app.draw_text_item(ui, item, None);
+        });
+        // 无渲染器：字体图集等纹理增量无法上 GPU，显式清掉避免 Drop panic
+        out.textures_delta.clear();
+        out.shapes
+            .into_iter()
+            .filter_map(|cs| match cs.shape {
+                egui::Shape::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// P1 回归：自由文本按 `transform.rotation` 旋转绘制，枢轴为局部原点
+    /// （`transform.pos`）。同时验证旋转方向/枢轴与 core `local_to_canvas`
+    /// 完全一致：文字框右上角经 TextShape 旋转后应落在 item 的同一局部角点上。
+    #[test]
+    fn free_text_renders_with_rotation_matching_core_geometry() {
+        let ctx = ctx_with_fonts();
+        let app = test_app();
+        let mut item = Item::new_text(
+            "Rotated 文字".to_string(),
+            120.0,
+            80.0,
+            24.0,
+            [20, 20, 20, 255],
+        );
+        let angle = 0.6_f32;
+        item.transform.rotation = angle;
+
+        let texts = draw_and_collect(&app, &item, &ctx);
+        assert_eq!(texts.len(), 1, "应产出恰好一个文字 Shape");
+        let t = &texts[0];
+        assert!(
+            (t.angle - angle).abs() < 1e-5,
+            "TextShape 角度应等于 transform.rotation: {} vs {angle}",
+            t.angle
+        );
+        let expected_origin = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(item.transform.pos.x, item.transform.pos.y));
+        assert!(
+            (t.pos - expected_origin).length() < 0.01,
+            "字形原点应是局部原点 (0,0) 的屏幕位置: {:?} vs {:?}",
+            t.pos,
+            expected_origin
+        );
+
+        // 手性/枢轴校验：屏幕旋转后的右上角 == core 局部 (w,0) 的屏幕位置
+        let w = t.galley.size().x;
+        let rot = egui::emath::Rot2::from_angle(t.angle);
+        let glyph_tr = t.pos + rot * egui::vec2(w, 0.0);
+        let core_tr = app
+            .session
+            .viewport
+            .canvas_to_pos2(item.local_point_to_canvas((w, 0.0)));
+        assert!(
+            (glyph_tr - core_tr).length() < 0.5,
+            "旋转后的字形右上角应与 core local_to_canvas 一致: {glyph_tr:?} vs {core_tr:?}"
+        );
+    }
+
+    /// 未旋转自由文本保持 0 角度（与历史轴对齐绘制一致）。
+    #[test]
+    fn unrotated_free_text_renders_with_zero_angle() {
+        let ctx = ctx_with_fonts();
+        let app = test_app();
+        let item = Item::new_text("Plain".to_string(), 120.0, 80.0, 24.0, [20, 20, 20, 255]);
+        let texts = draw_and_collect(&app, &item, &ctx);
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].angle, 0.0);
+    }
+
+    /// 绑定文字忽略自身 rotation：按容器轴对齐排版，角度恒 0。
+    #[test]
+    fn bound_text_ignores_own_rotation() {
+        let ctx = ctx_with_fonts();
+        let mut app = test_app();
+        let container = Item::new_shape(
+            ShapeType::Rectangle,
+            (200.0, 100.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let cid = container.id;
+        app.session.scene.add_item(container);
+        let mut text = Item::new_text_in(
+            "bound text".to_string(),
+            100.0,
+            50.0,
+            18.0,
+            [20, 20, 20, 255],
+            cid,
+        );
+        text.transform.rotation = 0.6;
+
+        let texts = draw_and_collect(&app, &text, &ctx);
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].angle, 0.0, "绑定文字不随自身 rotation 旋转");
     }
 }
