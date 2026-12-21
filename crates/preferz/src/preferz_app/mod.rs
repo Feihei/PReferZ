@@ -2352,9 +2352,9 @@ impl PReferZApp {
         }
     }
 
-    /// 悬浮工具栏（左上角固定位置浮层）：9 个绘图工具垂直排列，圆角倒角 + 柔和阴影；
-    /// 其下分隔线接入全局开关组（语言/明暗/默认风格/取色器/MCP，2026-10-29 自左下 HUD
-    /// 移入）与帮助按钮。缩放仍留在左下 HUD（见 `render_hud`）。
+    /// 悬浮工具栏（左上角固定位置浮层）：9 个绘图工具 + 取色器垂直排列，圆角倒角 +
+    /// 柔和阴影；其下分隔线接入全局开关组（语言/明暗/默认风格/MCP，2026-10-29 自左下
+    /// HUD 移入）与帮助按钮。缩放仍留在左下 HUD（见 `render_hud`）。
     ///
     /// Excalidraw 风格：`Area` + `Order::Foreground` 悬浮在画布之上，不占位、不推挤
     /// 画布；`interactable(true)` 让按钮可点，画布 `pointer_on_canvas` 守卫自动排除
@@ -2384,9 +2384,11 @@ impl PReferZApp {
                     // 悬浮层 hover 统一为「底色变化、无描边」（工具/开关/帮助）：
                     // egui 默认的 bg_stroke 白边在透明浮层上像多画一圈框。
                     chrome::use_tint_hover(ui);
-                    // 图标必须在内嵌 SourceHanSansCN-Regular.ttf 的 cmap 中有字形，
-                    // 否则走 fallback 渲染，风格/字重与其他图标不一致（可用字形已用脚本核验）。
-                    // 无字形图标的工具（Select/Elbow）用 painter 手绘（见 ui/tool_icons.rs）。
+                    // 紧凑行距：按钮之间只留 TOOL_BTN_GAP（egui 默认 item_spacing 会
+                    // 再叠加一层，导致工具组比下方开关组松散）。
+                    ui.spacing_mut().item_spacing.y = chrome::TOOL_BTN_GAP;
+                    // 图标全部 painter 手绘（见 ui/tool_icons.rs），统一 24×24 网格与
+                    // 线宽；嵌入字体字形粗细/大小不可控，Unicode 也没有滴管 emoji。
                     // 第四项为快捷键角标（数字键优先，无数字键的工具显示主字母键），
                     // 对应 keymap.rs 绑定：1=Select 2=Rect 3=Diamond 4=Ellipse
                     // 5=Elbow 6=Line 7=Freehand；Frame=F 无数字键。多边形工具
@@ -2400,19 +2402,19 @@ impl PReferZApp {
                         ),
                         (
                             Tool::Shape(ShapeType::Rectangle),
-                            tool_icons::ToolIcon::Glyph("□"),
+                            tool_icons::ToolIcon::Rectangle,
                             T::ToolRectangle,
                             "2",
                         ),
                         (
                             Tool::Shape(ShapeType::Diamond),
-                            tool_icons::ToolIcon::Glyph("◇"),
+                            tool_icons::ToolIcon::Diamond,
                             T::ToolDiamond,
                             "3",
                         ),
                         (
                             Tool::Shape(ShapeType::Ellipse),
-                            tool_icons::ToolIcon::Glyph("◯"),
+                            tool_icons::ToolIcon::Ellipse,
                             T::ToolEllipse,
                             "4",
                         ),
@@ -2422,50 +2424,35 @@ impl PReferZApp {
                             T::ToolElbow,
                             "5",
                         ),
-                        (
-                            Tool::Linear,
-                            tool_icons::ToolIcon::Glyph("╱"),
-                            T::ToolLine,
-                            "6",
-                        ),
+                        (Tool::Linear, tool_icons::ToolIcon::Linear, T::ToolLine, "6"),
                         (
                             Tool::Freehand,
-                            tool_icons::ToolIcon::Glyph("〰"),
+                            tool_icons::ToolIcon::Freehand,
                             T::ToolFreehand,
                             "7",
                         ),
-                        (
-                            Tool::Text,
-                            tool_icons::ToolIcon::Glyph("T"),
-                            T::ToolText,
-                            "8",
-                        ),
-                        (
-                            Tool::Frame,
-                            tool_icons::ToolIcon::Glyph("⬚"),
-                            T::ToolFrame,
-                            "F",
-                        ),
+                        (Tool::Text, tool_icons::ToolIcon::Text, T::ToolText, "8"),
+                        (Tool::Frame, tool_icons::ToolIcon::Frame, T::ToolFrame, "F"),
                     ];
                     for (tool, icon, key, badge) in tools {
                         let is_active = self.tool == tool;
                         // 未选中时不显式 fill：让 `use_tint_hover` 的 hover 底色
                         // 透出（Button::fill 会覆盖三态背景）。选中态用 selection
                         // 实心填充，hover 时保持选中色不变。
-                        let mut btn = egui::Button::new(icon.label())
+                        let mut btn = egui::Button::new("")
                             .min_size(egui::vec2(chrome::TOOL_BTN_SIZE, chrome::TOOL_BTN_SIZE));
                         if is_active {
                             btn = btn.fill(ui.visuals().selection.bg_fill);
                         }
                         let resp = ui.add(btn);
                         // 手绘图标用 interact 态文字色：hover/active 时随 egui 变色，
-                        // 与字形图标行为一致。
-                        tool_icons::draw(
-                            ui.painter(),
-                            resp.rect,
-                            &icon,
-                            ui.style().interact(&resp).text_color(),
-                        );
+                        // 选中态用 strong 文字色保证在实心填充上可读。
+                        let fg = if is_active {
+                            ui.visuals().strong_text_color()
+                        } else {
+                            ui.style().interact(&resp).text_color()
+                        };
+                        tool_icons::draw(ui.painter(), resp.rect, &icon, fg);
                         // 右下角快捷键角标（Excalidraw 风格）：小号淡色数字/字母，
                         // 选中态用 strong text color 保证在实心填充上可读。
                         let badge_color = if is_active {
@@ -2484,16 +2471,18 @@ impl PReferZApp {
                             self.tool = tool;
                             self.drag = DragState::Idle;
                         }
-                        ui.add_space(chrome::TOOL_BTN_GAP);
                     }
+                    // 取色器（与绘图工具同组、同尺寸）：激活时与选中工具一样实心填充，
+                    // 右下角快捷键角标与工具一致；图标用 painter 手绘滴管（Unicode 没有
+                    // 滴管 emoji，内嵌字体也无对应字形）。
+                    self.render_color_picker_tool_button(ui);
                     // —— 全局开关组（2026-10-29 自左下 HUD 移入，置于帮助按钮之上）：
-                    // 语言 / 明暗 / 默认风格 / 取色器 / MCP 桥接。五项与工具按钮同列竖排，
+                    // 语言 / 明暗 / 默认风格 / MCP 桥接。四项与工具按钮同列竖排，
                     // 分隔线区隔工具组；文字说明全部交给悬停提示。
                     ui.separator();
                     self.render_lang_switch(ui);
                     self.render_theme_switch(ui, ctx);
                     self.render_style_switch(ui);
-                    self.render_color_picker_switch(ui);
                     self.render_mcp_switch(ui);
                     // 帮助按钮（plan #25，自右下角 HUD 移入工具栏最下方）：
                     // 与工具按钮同风格，分隔线区隔；spawn 独立实例打开内嵌
@@ -2531,9 +2520,11 @@ impl PReferZApp {
         hint: String,
         paint: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32, egui::Color32),
     ) -> egui::Response {
-        // 比工具按钮（32）略小：四项成组，视觉上不与工具混淆。
-        const SIZE: f32 = 28.0;
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(SIZE, SIZE), egui::Sense::click());
+        // 与工具按钮、主菜单、开关同尺寸（chrome::TOOL_BTN_SIZE），整列视觉统一。
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(chrome::TOOL_BTN_SIZE, chrome::TOOL_BTN_SIZE),
+            egui::Sense::click(),
+        );
         let resp = resp.on_hover_text(hint);
         if ui.is_rect_visible(rect) {
             let fg = ui.style().interact(&resp).text_color();
@@ -2658,9 +2649,9 @@ impl PReferZApp {
         }
     }
 
-    /// 取色器模式开关（侧栏，自右键菜单迁入）：画笔/吸管图标，激活时图标用
-    /// 选中色高亮并在右上角点亮状态点。快捷键 `I`（与菜单/键位同源）。
-    fn render_color_picker_switch(&mut self, ui: &mut egui::Ui) {
+    /// 取色器模式按钮（工具栏，与绘图工具同组）：尺寸/选中填充/快捷键角标都与
+    /// 工具按钮一致；激活时图标与角标用 strong 文字色。快捷键 `I`。
+    fn render_color_picker_tool_button(&mut self, ui: &mut egui::Ui) {
         let active = self.color_picker_active;
         let hint = t(
             self.lang,
@@ -2671,33 +2662,36 @@ impl PReferZApp {
             },
         )
         .to_string();
-        let accent = ui.visuals().selection.stroke.color;
-        let resp = self.sidebar_switch_button(ui, hint, |p, rect, fg, _bg| {
-            let o = rect.center() - egui::vec2(10.0, 10.0);
-            let q = |x: f32, y: f32| o + egui::vec2(x, y);
-            let color = if active { accent } else { fg };
-            // 滴管：尖端 + 管身双线 + 尾部胶头
-            p.line_segment(
-                [q(4.0, 16.0), q(6.5, 13.5)],
-                egui::Stroke::new(1.8_f32, color),
-            );
-            p.line_segment(
-                [q(6.5, 13.5), q(13.0, 7.0)],
-                egui::Stroke::new(1.6_f32, color),
-            );
-            p.line_segment(
-                [q(8.6, 15.6), q(15.1, 9.1)],
-                egui::Stroke::new(1.6_f32, color),
-            );
-            p.line_segment(
-                [q(12.4, 5.2), q(14.8, 7.6)],
-                egui::Stroke::new(2.2_f32, color),
-            );
-            if active {
-                let dot = rect.right_top() + egui::vec2(-4.5, 4.5);
-                p.circle_filled(dot, 3.0, accent);
-            }
-        });
+        let mut btn = egui::Button::new("")
+            .min_size(egui::vec2(chrome::TOOL_BTN_SIZE, chrome::TOOL_BTN_SIZE));
+        if active {
+            btn = btn.fill(ui.visuals().selection.bg_fill);
+        }
+        let resp = ui.add(btn).on_hover_text(hint);
+        let fg = if active {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.style().interact(&resp).text_color()
+        };
+        tool_icons::draw(
+            ui.painter(),
+            resp.rect,
+            &tool_icons::ToolIcon::Eyedropper,
+            fg,
+        );
+        // 右下角快捷键角标（与工具按钮同位置/字号）
+        let badge_color = if active {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        ui.painter().text(
+            resp.rect.right_bottom() - egui::vec2(3.0, 2.0),
+            egui::Align2::RIGHT_BOTTOM,
+            "I",
+            egui::FontId::proportional(9.0),
+            badge_color,
+        );
         if resp.clicked() {
             self.color_picker_active = !self.color_picker_active;
         }

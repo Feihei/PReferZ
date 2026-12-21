@@ -11,10 +11,10 @@ pub const BAR_RADIUS: u8 = 10;
 pub const BAR_MARGIN: f32 = 10.0;
 /// 悬浮 bar 内边距（px）。
 pub const BAR_INNER_MARGIN: i8 = 6;
-/// 工具按钮尺寸（px）。
-pub const TOOL_BTN_SIZE: f32 = 32.0;
-/// 工具按钮间距（px）。
-pub const TOOL_BTN_GAP: f32 = 4.0;
+/// 侧栏按钮统一尺寸（px）：主菜单、工具按钮、取色器、全局开关、帮助按钮共用。
+pub const TOOL_BTN_SIZE: f32 = 28.0;
+/// 工具按钮间距（px，行距）。
+pub const TOOL_BTN_GAP: f32 = 2.0;
 /// 属性栏固定宽度（px）。
 pub const PROPS_BAR_WIDTH: f32 = 230.0;
 
