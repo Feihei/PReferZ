@@ -310,10 +310,9 @@ impl PReferZApp {
         let rgba: Vec<u8> = img_data.bytes.into_owned();
 
         // 后台线程：PNG 编码（避免大图卡 UI）
-        let (tx, rx) = mpsc::channel();
-        self.bg_ops.import_rx = Some(rx);
-        self.bg_ops.pending += 1;
-        self.bg_ops.msg = Some(t(self.lang, T::FlashPasteImage).to_string());
+        let tx = self
+            .bg_ops
+            .begin_import(t(self.lang, T::FlashPasteImage).to_string());
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let outcome = (|| {

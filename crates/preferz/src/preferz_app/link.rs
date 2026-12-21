@@ -73,7 +73,7 @@ impl PReferZApp {
 /// 用系统默认浏览器打开 URL（零新依赖）：Windows 走 explorer.exe
 ///（不闪 console 窗口，系统按协议分派默认浏览器）；macOS 走 open；
 /// Linux 走 xdg-open。
-fn open_url_in_browser(url: &str) -> bool {
+pub(crate) fn open_url_in_browser(url: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer.exe")

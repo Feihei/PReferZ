@@ -58,7 +58,10 @@ mod background_ops;
 mod config;
 mod export;
 pub(crate) use background_ops::{BackgroundOps, ExportOutcome, ImportOutcome, LoadOutcome};
-pub(crate) use config::{add_recent_file, load_config, load_recent_files, save_config, UserConfig};
+pub(crate) use config::{
+    add_recent_file, load_config, load_recent_files, normalize_autosave_interval, save_config,
+    UserConfig, AUTOSAVE_INTERVAL_PRESETS_MIN,
+};
 pub(crate) use export::{export_pixmaps_to_dir, export_scene_to_file, ColorSample, ExportFormat};
 mod actions;
 mod context_menu;
@@ -74,6 +77,8 @@ mod render;
 mod settings;
 mod svg_export;
 mod text_edit;
+mod update_check;
+pub(crate) use update_check::UpdateStatus;
 
 /// 画布压力测试（手动 `--ignored` 运行，只测 CPU 两段：run_ui + tessellate）。
 #[cfg(test)]
@@ -397,7 +402,7 @@ pub struct PReferZApp {
     mermaid_buf: String,
     /// 自动保存开关（plan #5，config.json 持久化，默认开）。
     autosave_enabled: bool,
-    /// 自动保存 debounce 间隔秒数（plan #5，默认 30，最小 10）。
+    /// 自动保存 debounce 间隔秒数（plan #5，整分钟秒数，默认 60，最小 60）。
     autosave_interval: u32,
     /// 自动保存 debounce 计时起点（plan #5）：最近一次变更的时刻；
     /// `None` = 无待备份变更（刚备份过 / 刚保存过 / 尚未变更过）。
@@ -418,6 +423,12 @@ pub struct PReferZApp {
     crop_mode: Option<CropMode>,
     /// 设置面板是否打开（Phase 6 §2.3，简化版：仅排列间距 + 主题切换）
     settings_open: bool,
+    /// 「关于」窗口开关（菜单项打开，显示当前版本）。
+    about_open: bool,
+    /// 「关于」窗口检查更新状态（手动触发，不自动联网）。
+    update_status: UpdateStatus,
+    /// 检查更新后台通道（结果回包后置空）。
+    update_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// 左侧工具栏是否可见（Blender 同款 `T` 切换）。
     toolbar_visible: bool,
     /// 右侧属性栏是否可见（Blender 同款 `N` 切换）。
@@ -955,7 +966,7 @@ impl PReferZApp {
             mermaid_open: false,
             mermaid_buf: String::new(),
             autosave_enabled: cfg.autosave_enabled,
-            autosave_interval: cfg.autosave_interval.max(10),
+            autosave_interval: normalize_autosave_interval(cfg.autosave_interval),
             autosave_dirty_since: None,
             pending_autosave_restore: None,
             restoring_from_autosave: None,
@@ -964,6 +975,9 @@ impl PReferZApp {
             color_sample: None,
             crop_mode: None,
             settings_open: false,
+            about_open: false,
+            update_status: UpdateStatus::Idle,
+            update_rx: None,
             toolbar_visible: true,
             props_visible: true,
             toolbar_anim: 1.0,
@@ -1145,6 +1159,19 @@ impl PReferZApp {
 
     /// poll 后台任务通道，分发到 finish_import / finish_load / 保存结果处理
     fn poll_background(&mut self, ctx: &egui::Context) {
+        // 检查更新（「关于」窗口手动触发）
+        let update_result = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = update_result {
+            self.update_rx = None;
+            self.update_status = match result {
+                Ok(tag) => match update_check::is_newer(&tag, env!("CARGO_PKG_VERSION")) {
+                    Some(true) => UpdateStatus::Available(tag),
+                    Some(false) => UpdateStatus::UpToDate(tag),
+                    None => UpdateStatus::Failed(format!("unexpected version tag: {tag}")),
+                },
+                Err(e) => UpdateStatus::Failed(e),
+            };
+        }
         // 导入
         if let Some(outcome) = self.bg_ops.take_import() {
             self.finish_import(ctx, outcome);
@@ -2018,6 +2045,11 @@ impl eframe::App for PReferZApp {
         // 设置面板
         if self.settings_open {
             self.render_settings_window(ctx);
+        }
+
+        // 「关于」窗口（显示当前版本）
+        if self.about_open {
+            self.render_about_window(ctx);
         }
 
         // 图表粘贴选择浮层（plan #8）
@@ -4479,6 +4511,65 @@ mod tests {
     }
 
     #[test]
+    fn autosave_interval_normalizes_to_nearest_preset() {
+        // 旧配置存秒（默认 30）；面板改为固定分钟档位后加载时取最近档位。
+        assert_eq!(normalize_autosave_interval(0), 60);
+        assert_eq!(normalize_autosave_interval(10), 60);
+        assert_eq!(normalize_autosave_interval(30), 60);
+        assert_eq!(normalize_autosave_interval(60), 60);
+        assert_eq!(normalize_autosave_interval(5 * 60), 60);
+        assert_eq!(normalize_autosave_interval(6 * 60), 600);
+        assert_eq!(normalize_autosave_interval(25 * 60), 1800);
+        assert_eq!(normalize_autosave_interval(50 * 60), 3600);
+        assert_eq!(normalize_autosave_interval(100 * 60), 7200);
+        assert_eq!(normalize_autosave_interval(999 * 60), 7200);
+    }
+
+    /// 回归：多选图片拖入时每次 start_import 都覆盖 import_rx，导致只导入第一张、
+    /// pending 计数泄漏、进度条常驻转圈。现在同批共用通道，全部应导入且计数归零。
+    #[test]
+    fn multi_file_import_completes_all_and_clears_progress() {
+        let dir = std::env::temp_dir().join(format!("pz_multi_import_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..3u8 {
+            let p = dir.join(format!("img{i}.png"));
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([i * 50, 10, 20, 255]));
+            img.save(&p).unwrap();
+            paths.push(p);
+        }
+
+        let mut app = PReferZApp::new();
+        let ctx = egui::Context::default();
+        // 模拟 ui() 中的批量拖入：同一帧启动多个导入任务
+        for p in &paths {
+            app.pending_import.push(p.clone());
+        }
+        while let Some(path) = app.pending_import.pop() {
+            app.bg_ops.start_import(&ctx, path, app.lang);
+        }
+        assert_eq!(app.bg_ops.pending, 3, "三个导入任务都应计入进度");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.bg_ops.pending > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.poll_background(&ctx);
+        }
+        assert_eq!(app.bg_ops.pending, 0, "全部导入完成后进度计数应归零");
+        assert!(app.bg_ops.msg.is_none(), "进度文案应清空");
+        let pixmap_count = app
+            .session
+            .scene
+            .items
+            .iter()
+            .filter(|it| matches!(it.kind, ItemKind::Pixmap { .. }))
+            .count();
+        assert_eq!(pixmap_count, 3, "三张图都应导入场景");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn newer_autosave_detects_fresh_backup_only() {
         let dir = std::env::temp_dir().join(format!("pz_as_detect_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4509,11 +4600,12 @@ mod tests {
         // PReferZApp::new() 读真实 ~/.preferz/config.json——用户关闭自动保存时
         // 本测试会假失败，故显式打开（2026-09-28 修复环境耦合）。
         app.autosave_enabled = true;
+        app.autosave_interval = 60;
         app.current_file = Some(prz.clone());
-        // 变更（重置计时）→ 把计时起点拨回 31s 前，等效「已无操作 31s」
+        // 变更（重置计时）→ 把计时起点拨回 61s 前，等效「已无操作 61s」
         app.mark_dirty();
         app.autosave_dirty_since =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(31));
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(61));
         let ctx = egui::Context::default();
         app.tick_autosave(&ctx);
 

@@ -18,9 +18,26 @@ fn default_autosave_enabled() -> bool {
     true
 }
 
-/// 自动保存默认间隔秒数（plan #5）。
+/// 自动保存默认间隔秒数（plan #5；设置面板以分钟档位选择，默认 1 分钟）。
 fn default_autosave_interval() -> u32 {
-    30
+    60
+}
+
+/// 自动保存间隔可选档位（分钟）：1 / 10 / 30 / 60 / 120。
+pub(crate) const AUTOSAVE_INTERVAL_PRESETS_MIN: [u32; 5] = [1, 10, 30, 60, 120];
+
+/// 自动保存间隔归一化到最近的档位（返回秒）。
+///
+/// 配置里仍以秒存储（兼容旧版 `config.json` 的 30 秒等值）；设置面板以
+/// 固定分钟档位选择，加载时取最近档位，保证总有一个按钮高亮。
+pub(crate) fn normalize_autosave_interval(secs: u32) -> u32 {
+    let secs = secs.max(1);
+    AUTOSAVE_INTERVAL_PRESETS_MIN
+        .iter()
+        .copied()
+        .min_by_key(|m| (m * 60).abs_diff(secs))
+        .unwrap_or(1)
+        * 60
 }
 
 /// 内嵌 MCP 监听默认开（GUI 常驻监听，`preferz-cli --mcp` 代理到本窗口）。
@@ -44,7 +61,7 @@ pub(crate) struct UserConfig {
     /// 自动保存开关（plan #5），默认开。
     #[serde(default = "default_autosave_enabled")]
     pub(crate) autosave_enabled: bool,
-    /// 自动保存 debounce 间隔秒数（plan #5），默认 30，最小 10。
+    /// 自动保存 debounce 间隔秒数（plan #5），默认 60，最小 60（面板按分钟调）。
     #[serde(default = "default_autosave_interval")]
     pub(crate) autosave_interval: u32,
     /// 全局画框比例（w:h 整数比）。`None` = 自由（不锁定）。

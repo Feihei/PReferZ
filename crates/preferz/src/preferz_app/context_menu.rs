@@ -445,6 +445,14 @@ impl PReferZApp {
                         self.context_menu_open = false;
                     }
                     ui.separator();
+                    // 应用级信息与退出同组：About 在上、Exit 收底（常见桌面惯例）。
+                    if ui
+                        .button(format!("\u{2139} {}", t(self.lang, T::About)))
+                        .clicked()
+                    {
+                        self.about_open = true;
+                        self.context_menu_open = false;
+                    }
                     if ui
                         .button(format!("\u{274C} {}", t(self.lang, T::Exit)))
                         .clicked()

@@ -170,7 +170,8 @@ impl PReferZApp {
         let mut lang = self.lang;
         let mut theme = self.theme;
         let mut autosave_enabled = self.autosave_enabled;
-        let mut autosave_interval = self.autosave_interval;
+        // 面板以分钟为单位（最小 1 分钟）；配置仍按秒持久化。
+        let mut autosave_minutes = (self.autosave_interval / 60).max(1);
         let mut new_frame_ratio = self.frame_ratio;
         let mut frame_ratio_changed = false;
         let mut top_changed = false;
@@ -250,7 +251,7 @@ impl PReferZApp {
                 }
                 ui.separator();
 
-                // 自动保存（plan #5）：开关 + debounce 间隔（最小 10s）
+                // 自动保存（plan #5）：开关 + 固定分钟档位（1/10/30/60/120）
                 ui.label(t(self.lang, T::SettingsAutosave));
                 if ui
                     .checkbox(
@@ -261,15 +262,25 @@ impl PReferZApp {
                 {
                     autosave_changed = true;
                 }
-                ui.add_enabled(
-                    autosave_enabled,
-                    egui::Slider::new(&mut autosave_interval, 10..=300)
-                        .text(t(self.lang, T::SettingsAutosaveInterval)),
-                );
+                ui.add_enabled_ui(autosave_enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(t(self.lang, T::SettingsAutosaveInterval));
+                        for mins in AUTOSAVE_INTERVAL_PRESETS_MIN {
+                            let selected = autosave_minutes == mins;
+                            if ui.selectable_label(selected, mins.to_string()).clicked()
+                                && !selected
+                            {
+                                autosave_minutes = mins;
+                                autosave_changed = true;
+                            }
+                        }
+                        ui.label(t(self.lang, T::UnitMinutes));
+                    });
+                });
                 if autosave_changed {
                     // 立即持久化（与语言/主题同惯例）
                     self.autosave_enabled = autosave_enabled;
-                    self.autosave_interval = autosave_interval;
+                    self.autosave_interval = autosave_minutes.max(1) * 60;
                     self.persist_config();
                     autosave_changed = false;
                 }
@@ -395,6 +406,100 @@ impl PReferZApp {
         if frame_ratio_changed {
             // 全局比例变更：持久化 + 联动更新「跟随全局」的画框（一条 undo）。
             self.apply_global_frame_ratio(new_frame_ratio);
+        }
+    }
+
+    /// 启动后台检查更新（「关于」窗口手动点击；不自动联网）。
+    pub(crate) fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let result = super::update_check::fetch_latest_release_tag();
+            let _ = tx.send(result);
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 渲染「关于」窗口：显示当前版本（编译期 `CARGO_PKG_VERSION`）、仓库链接
+    /// 与手动「检查更新」。
+    pub(crate) fn render_about_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.about_open;
+        let mut open_repo = false;
+        let mut open_release = false;
+        let mut check_clicked = false;
+        egui::Window::new(t(self.lang, T::AboutTitle))
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.set_min_width(300.0);
+                ui.vertical_centered(|ui| {
+                    ui.add_space(4.0);
+                    ui.heading(t(self.lang, T::WelcomeTitle));
+                    ui.label(fill(
+                        t(self.lang, T::AboutVersion),
+                        &[env!("CARGO_PKG_VERSION").to_string()],
+                    ));
+                    ui.add_space(6.0);
+                    ui.label(t(self.lang, T::AboutDescription));
+                    ui.add_space(6.0);
+                    if ui.link(t(self.lang, T::AboutRepository)).clicked() {
+                        open_repo = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.separator();
+                    let checking = matches!(self.update_status, UpdateStatus::Checking);
+                    let btn_text = if checking {
+                        t(self.lang, T::AboutChecking)
+                    } else {
+                        t(self.lang, T::AboutCheckUpdate)
+                    };
+                    if ui
+                        .add_enabled(!checking, egui::Button::new(btn_text))
+                        .clicked()
+                    {
+                        check_clicked = true;
+                    }
+                    match &self.update_status {
+                        UpdateStatus::Idle | UpdateStatus::Checking => {}
+                        UpdateStatus::UpToDate(_) => {
+                            ui.label(t(self.lang, T::AboutUpToDate));
+                        }
+                        UpdateStatus::Available(tag) => {
+                            ui.label(fill(
+                                t(self.lang, T::AboutUpdateAvailable),
+                                std::slice::from_ref(tag),
+                            ));
+                            if ui.button(t(self.lang, T::AboutDownload)).clicked() {
+                                open_release = true;
+                            }
+                        }
+                        UpdateStatus::Failed(err) => {
+                            ui.label(fill(
+                                t(self.lang, T::AboutCheckFailed),
+                                std::slice::from_ref(err),
+                            ));
+                        }
+                    }
+                });
+            });
+        self.about_open = open;
+        if open_repo {
+            super::link::open_url_in_browser(env!("CARGO_PKG_REPOSITORY"));
+        }
+        if open_release {
+            super::link::open_url_in_browser(&format!(
+                "{}/releases/latest",
+                env!("CARGO_PKG_REPOSITORY")
+            ));
+        }
+        if check_clicked {
+            self.start_update_check(ctx);
         }
     }
 

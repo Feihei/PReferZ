@@ -3,7 +3,7 @@ use eframe::egui;
 use preferz_core::Scene;
 use preferz_fileio::PrzFile;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 /// 后台图片导入解码结果（线UI 线程）
 /// 线程负责读取文件字节 + 解码；UI 线程负责上传纹理 + 创建 item
@@ -41,8 +41,14 @@ pub(crate) struct ExportOutcome {
 /// 后台任务状态。`loading`/`saving` 为 true 时显示进度条。
 #[derive(Default)]
 pub(crate) struct BackgroundOps {
-    /// 图片导入解码通道（单条队列，每次导入一条）。
+    /// 图片导入解码通道（同批多张导入共用一个通道，逐条回包）。
     pub(crate) import_rx: Option<Receiver<ImportOutcome>>,
+    /// 导入通道发送端：同批导入的多个后台线程克隆它回包。若每次
+    /// `start_import` 都新建通道并覆盖 `import_rx`，先启动的线程结果会被
+    /// 丢弃（多选拖入只剩最后一张、进度条常驻）——所以一批只建一次。
+    import_tx: Option<Sender<ImportOutcome>>,
+    /// 尚未回包的导入任务数；归零时才关闭并清空通道。
+    import_in_flight: usize,
     /// .prz 文件加载通道。
     pub(crate) load_rx: Option<Receiver<LoadOutcome>>,
     /// 文件保存通道。
@@ -58,14 +64,25 @@ pub(crate) struct BackgroundOps {
 }
 
 impl BackgroundOps {
-    pub(crate) fn start_import(&mut self, ctx: &egui::Context, path: PathBuf, lang: Lang) {
-        let (tx, rx) = mpsc::channel();
-        self.import_rx = Some(rx);
+    /// 登记一个导入任务并返回发送端（同批任务复用同一个通道）。
+    pub(crate) fn begin_import(&mut self, msg: String) -> Sender<ImportOutcome> {
+        if self.import_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.import_tx = Some(tx);
+            self.import_rx = Some(rx);
+        }
+        self.import_in_flight += 1;
         self.pending += 1;
-        self.msg = Some(fill(
+        self.msg = Some(msg);
+        self.import_tx.clone().expect("import_tx 刚确保存在")
+    }
+
+    pub(crate) fn start_import(&mut self, ctx: &egui::Context, path: PathBuf, lang: Lang) {
+        let msg = fill(
             t(lang, T::ProgressImportImage),
             &[path.display().to_string()],
-        ));
+        );
+        let tx = self.begin_import(msg);
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let outcome = match (std::fs::read(&path), image::open(&path)) {
@@ -161,17 +178,39 @@ impl BackgroundOps {
 
     /// 取出并处理已完成的导入结果（PReferZApp::poll_background 调用）
     pub(crate) fn take_import(&mut self) -> Option<ImportOutcome> {
-        if let Some(rx) = &self.import_rx {
-            if let Ok(outcome) = rx.try_recv() {
-                self.pending = self.pending.saturating_sub(1);
+        let rx = self.import_rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.import_in_flight = self.import_in_flight.saturating_sub(1);
+                self.finish_one_task();
+                if self.import_in_flight == 0 {
+                    self.import_rx = None;
+                    self.import_tx = None;
+                }
+                Some(outcome)
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // 发送端全部消失（后台线程 panic 等）：收尾在途计数，
+                // 避免进度条永远停在那里转圈。
+                self.pending = self.pending.saturating_sub(self.import_in_flight.max(1));
+                self.import_in_flight = 0;
+                self.import_rx = None;
+                self.import_tx = None;
                 if self.pending == 0 {
                     self.msg = None;
                 }
-                self.import_rx = None;
-                return Some(outcome);
+                None
             }
+            Err(mpsc::TryRecvError::Empty) => None,
         }
-        None
+    }
+
+    /// 一个后台任务完成：递减 pending，全部完成时清掉进度文案。
+    fn finish_one_task(&mut self) {
+        self.pending = self.pending.saturating_sub(1);
+        if self.pending == 0 {
+            self.msg = None;
+        }
     }
 
     /// 取出并处理已完成的加载结果（PReferZApp::poll_background 调用）

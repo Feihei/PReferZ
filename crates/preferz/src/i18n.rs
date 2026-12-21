@@ -69,6 +69,7 @@ pub enum T {
     ArrangeGrid,
     ArrangeOptimal,
     Settings,
+    About, // 右键菜单「关于」
     FitToCanvas,
     ResetZoom,
     ZoomIn,
@@ -184,29 +185,40 @@ pub enum T {
     FlashLinkInvalid,   // 链接无效或目标不存在: {0}
     FlashLinkRemoved,   // 已移除链接
     // ── 自动保存（plan #5）──
-    SettingsAutosave,         // 设置面板节标题
-    SettingsAutosaveEnabled,  // 启用自动保存（checkbox）
-    SettingsAutosaveInterval, // 间隔秒数（滑块）
-    ProgressAutosave,         // 自动保存: {path}（进度条）
-    AutosaveRestorePrompt,    // 检测到较新的自动保存备份…
-    AutosaveRestore,          // 恢复
-    AutosaveDismiss,          // 忽略
-    FlashAutosaveFailed,      // 自动保存失败: {0}
-    FlashNoSelectedImages,    // 无选中的图片项
-    FlashNoExportableImages,  // 无可导出的图片项
-    FlashArranged,            // 排列：{0}
-    FlashAligned,             // 对齐：{0}
-    FlashDistributed,         // 分布：{0}
-    FlashNormalized,          // 归一化：{0}
-    ArrangeModeLinear,        // 线形（toast 用，不带菜单里的快捷键提示）
-    ArrangeModeGrid,          // 网格
-    ArrangeModeOptimal,       // 最优装箱
+    SettingsAutosave,
+    UnitMinutes, // 分钟单位后缀（如 "min" / "分钟"）         // 设置面板节标题
+    SettingsAutosaveEnabled, // 启用自动保存（checkbox）
+    SettingsAutosaveInterval, // 自动保存间隔（分钟档位按钮）
+    ProgressAutosave, // 自动保存: {path}（进度条）
+    AutosaveRestorePrompt, // 检测到较新的自动保存备份…
+    AutosaveRestore, // 恢复
+    AutosaveDismiss, // 忽略
+    FlashAutosaveFailed, // 自动保存失败: {0}
+    FlashNoSelectedImages, // 无选中的图片项
+    FlashNoExportableImages, // 无可导出的图片项
+    FlashArranged, // 排列：{0}
+    FlashAligned, // 对齐：{0}
+    FlashDistributed, // 分布：{0}
+    FlashNormalized, // 归一化：{0}
+    ArrangeModeLinear, // 线形（toast 用，不带菜单里的快捷键提示）
+    ArrangeModeGrid, // 网格
+    ArrangeModeOptimal, // 最优装箱
     // ── 欢迎页 ──
     WelcomeTitle, // PReferZ（固定不翻译）
     WelcomeRecentFiles,
     WelcomeHint,
     // ── 设置面板 ──
     SettingsTitle,
+    AboutTitle,
+    AboutVersion,
+    AboutDescription,
+    AboutRepository,
+    AboutCheckUpdate,
+    AboutChecking,
+    AboutUpToDate,
+    AboutUpdateAvailable,
+    AboutDownload,
+    AboutCheckFailed,
     SettingsDefaultStyle,
     DefaultStyleSketch,
     DefaultStyleClean,
@@ -494,6 +506,7 @@ fn translate_en(key: T) -> &'static str {
         T::ArrangeGrid => "Grid",
         T::ArrangeOptimal => "Optimal Packing",
         T::Settings => "Settings...",
+        T::About => "About PReferZ",
         T::FitToCanvas => "Fit to Canvas",
         T::ResetZoom => "Reset Zoom",
         T::ZoomIn => "Zoom in",
@@ -607,7 +620,8 @@ fn translate_en(key: T) -> &'static str {
         T::FlashLinkRemoved => "Link removed",
         T::SettingsAutosave => "Autosave",
         T::SettingsAutosaveEnabled => "Enable autosave",
-        T::SettingsAutosaveInterval => "Idle seconds",
+        T::SettingsAutosaveInterval => "Idle time",
+        T::UnitMinutes => "min",
         T::ProgressAutosave => "Autosaving: {0}",
         T::AutosaveRestorePrompt => "A newer autosave backup was found for this file. Restore it?",
         T::AutosaveRestore => "Restore",
@@ -628,6 +642,16 @@ fn translate_en(key: T) -> &'static str {
         T::WelcomeHint => "Right-click → Open Project / Load Image / Paste Image",
         // 设置面板
         T::SettingsTitle => "Settings",
+        T::AboutTitle => "About",
+        T::AboutVersion => "Version {0}",
+        T::AboutDescription => "Picture Reference Zoomer — a minimal reference image board",
+        T::AboutRepository => "GitHub Repository",
+        T::AboutCheckUpdate => "Check for Updates",
+        T::AboutChecking => "Checking…",
+        T::AboutUpToDate => "You're on the latest version.",
+        T::AboutUpdateAvailable => "New version available: {0}",
+        T::AboutDownload => "Download",
+        T::AboutCheckFailed => "Update check failed: {0}",
         T::SettingsDefaultStyle => "Default Style",
         T::DefaultStyleSketch => "Sketch",
         T::DefaultStyleClean => "Clean",
@@ -832,6 +856,7 @@ fn translate_zh(key: T) -> &'static str {
         T::ArrangeGrid => "网格",
         T::ArrangeOptimal => "最优装箱",
         T::Settings => "设置...",
+        T::About => "关于 PReferZ",
         T::FitToCanvas => "适应画布",
         T::ResetZoom => "重置缩放",
         T::ZoomIn => "放大",
@@ -945,7 +970,8 @@ fn translate_zh(key: T) -> &'static str {
         T::FlashLinkRemoved => "已移除链接",
         T::SettingsAutosave => "自动保存",
         T::SettingsAutosaveEnabled => "启用自动保存",
-        T::SettingsAutosaveInterval => "无操作秒数",
+        T::SettingsAutosaveInterval => "无操作间隔",
+        T::UnitMinutes => "分钟",
         T::ProgressAutosave => "自动保存: {0}",
         T::AutosaveRestorePrompt => "检测到该文件有较新的自动保存备份，是否恢复？",
         T::AutosaveRestore => "恢复",
@@ -966,6 +992,16 @@ fn translate_zh(key: T) -> &'static str {
         T::WelcomeHint => "右键 → 打开项目 / 载入图片 / 粘贴图片",
         // 设置面板
         T::SettingsTitle => "设置",
+        T::AboutTitle => "关于",
+        T::AboutVersion => "版本 {0}",
+        T::AboutDescription => "图片参考聚合板 — 极简参考图画板",
+        T::AboutRepository => "GitHub 仓库",
+        T::AboutCheckUpdate => "检查更新",
+        T::AboutChecking => "检查中…",
+        T::AboutUpToDate => "已是最新版本。",
+        T::AboutUpdateAvailable => "发现新版本：{0}",
+        T::AboutDownload => "前往下载",
+        T::AboutCheckFailed => "检查更新失败：{0}",
         T::SettingsDefaultStyle => "默认风格",
         T::DefaultStyleSketch => "草绘",
         T::DefaultStyleClean => "规整",
