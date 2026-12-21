@@ -49,7 +49,7 @@ use preferz_core::item::{
     classify_link, constrain_drag_to_ratio, elbow_axis_from_anchor, frame_geom_for_ratio,
     sanitize_link, ItemLocalSpace, LinkTarget, CHART_DEFAULT_SIZE,
 };
-use preferz_fileio::{PrzFile, ViewportMeta};
+use preferz_fileio::{DocLock, DocLockError, LockOwner, PrzFile, ViewportMeta};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self};
@@ -401,6 +401,10 @@ pub struct PReferZApp {
     present_anim: Option<(f32, CanvasVector)>,
     /// 当前打开的文件路径（保存时若 None 则弹出对话框）
     current_file: Option<PathBuf>,
+    /// 当前磁盘文档的跨进程写锁状态（ADR-0009 / T1）：生命周期跟随
+    /// `current_file`——打开/切换文档时经 `acquire_doc_lock` 获取；新建画布
+    /// 释放；窗口关闭随 App Drop 自动释放。只读态 UI 与保存拦截见 T2。
+    doc_lock: DocLockState,
     /// 应用内剪贴板缓冲（Ctrl+C / Ctrl+X 存选中项快照）。单张图片时同时写系统
     /// 剪贴板；粘贴（Ctrl+V）优先于此缓冲，缓冲为空才回退系统剪贴板图片。
     /// 存原位置快照，粘贴时分配新 id 并重定位到鼠标处。
@@ -513,6 +517,19 @@ enum SavePromptAction {
     Close,
     /// 用户点了新建画布（Ctrl+N）
     NewCanvas,
+}
+
+/// 当前磁盘文档的跨进程写锁状态（ADR-0009 / T1）。
+#[derive(Debug)]
+pub(crate) enum DocLockState {
+    /// 当前没有指向磁盘文档（欢迎页 / 新建空白 / 内嵌帮助）
+    NoDocument,
+    /// 本窗口持有排他写锁（写权）
+    Writable(DocLock),
+    /// 写锁被另一进程持有：只读态（T2 接只读横幅、保存拦截与升级可写）
+    ReadOnly { holder: Option<LockOwner> },
+    /// 锁文件无法打开/创建（IO 错误）：降级为不加锁可写（保持旧行为）
+    Unavailable,
 }
 
 /// 自动保存文件后缀（plan #5）：`foo.prz` → `foo.prz.autosave`。
@@ -974,6 +991,7 @@ impl PReferZApp {
             app_mode: AppMode::Edit,
             present_anim: None,
             current_file: None,
+            doc_lock: DocLockState::NoDocument,
             clipboard_items: Vec::new(),
             pending_chart: None,
             mermaid_open: false,
@@ -1218,6 +1236,11 @@ impl PReferZApp {
                         self.current_file = Some(outcome.path.clone());
                         self.dirty = false;
                         self.autosave_dirty_since = None;
+                        // 写锁跟随当前文档（ADR-0009 / T1）：同路径且已持锁则
+                        // 保持原句柄；另存为到新路径则切换锁（旧锁随之释放）。
+                        if !self.holds_write_lock_for(&outcome.path) {
+                            self.acquire_doc_lock(&outcome.path);
+                        }
                         // 保存成功，原文件已落盘：清掉过期的 .autosave 旁车
                         remove_stale_autosave(&outcome.path);
                         // 若有 pending 关闭/新建请求，现在保存完成可以执行了
@@ -4914,6 +4937,89 @@ mod tests {
         app.poll_background(&ctx);
         assert!(auto.exists(), "文档仍有未保存变更时备份应保留");
         assert!(app.dirty, "自动保存不清除未保存标记");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ───────── 跨进程文档锁（ADR-0009 / T1） ─────────
+
+    /// 先开者持排他写锁；同进程第二句柄（模拟第二个窗口）判 Busy 进只读态；
+    /// 先开者新建画布释放锁后，后开者可重新获取升级为可写。
+    #[test]
+    fn doc_lock_second_window_readonly_and_released_on_new_canvas() {
+        let dir = std::env::temp_dir().join(format!("pz_lock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("board.prz");
+        std::fs::write(&doc, b"").unwrap();
+
+        let mut app1 = PReferZApp::new();
+        let mut app2 = PReferZApp::new();
+        let ctx = egui::Context::default();
+
+        app1.acquire_doc_lock(&doc);
+        assert!(app1.holds_write_lock_for(&doc), "先开者应持排他写锁");
+
+        app2.acquire_doc_lock(&doc);
+        assert!(!app2.holds_write_lock_for(&doc));
+        assert!(
+            matches!(app2.doc_lock, DocLockState::ReadOnly { .. }),
+            "后开者应进入只读态"
+        );
+
+        app1.reset_canvas(&ctx);
+        assert!(matches!(app1.doc_lock, DocLockState::NoDocument));
+        app2.acquire_doc_lock(&doc);
+        assert!(
+            app2.holds_write_lock_for(&doc),
+            "先开者释放后，后开者重新获取应成功"
+        );
+
+        drop(app1);
+        drop(app2);
+        let _ = std::fs::remove_file(DocLock::lock_path_for(&doc));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 另存为到新路径：写锁切到新文档，旧文档锁随之释放（另一窗口可取得）。
+    #[test]
+    fn doc_lock_follows_save_as_to_new_path() {
+        let dir = std::env::temp_dir().join(format!("pz_lock_saveas_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc_a = dir.join("a.prz");
+        let doc_b = dir.join("b.prz");
+
+        let mut app = PReferZApp::new();
+        let ctx = egui::Context::default();
+        app.current_file = Some(doc_a.clone());
+        app.acquire_doc_lock(&doc_a);
+        assert!(app.holds_write_lock_for(&doc_a));
+
+        // 模拟另存为 doc_b 已成功：向通道塞保存结果，poll 消费
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(SaveOutcome {
+            path: doc_b.clone(),
+            result: Ok(()),
+        })
+        .unwrap();
+        app.bg_ops.save_rx = Some(rx);
+        app.bg_ops.pending += 1;
+        app.poll_background(&ctx);
+
+        assert_eq!(app.current_file, Some(doc_b.clone()));
+        assert!(app.holds_write_lock_for(&doc_b), "另存为后应持新文档写锁");
+        assert!(!app.holds_write_lock_for(&doc_a), "旧文档写锁应已释放");
+        let reacquired = DocLock::try_acquire_exclusive(&doc_a);
+        assert!(
+            reacquired.is_ok(),
+            "旧文档写锁应已释放可再获: {:?}",
+            reacquired.err().map(|e| e.to_string())
+        );
+        drop(reacquired);
+
+        drop(app);
+        let _ = std::fs::remove_file(DocLock::lock_path_for(&doc_a));
+        let _ = std::fs::remove_file(DocLock::lock_path_for(&doc_b));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

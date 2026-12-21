@@ -158,6 +158,8 @@ impl PReferZApp {
                     None => {
                         self.current_file = Some(outcome.path.clone());
                         self.dirty = false;
+                        // 打开成功后获取该文档的跨进程写锁（ADR-0009 / T1）
+                        self.acquire_doc_lock(&outcome.path);
                         // 加载成功后加入最近文件列表
                         add_recent_file(&mut self.recent_files, outcome.path.clone());
                     }
@@ -212,6 +214,40 @@ impl PReferZApp {
         }
     }
 
+    /// 切换当前文档的跨进程写锁（ADR-0009 / T1）。
+    ///
+    /// - 成功 → `Writable`（持排他锁到关闭/切文件）；
+    /// - 被占 → `ReadOnly`（记录 holder 提示供 T2 只读态文案；T1 仅记日志）；
+    /// - IO 错误（锁文件打不开/建不了）→ 记日志并降级 `Unavailable`（不加锁
+    ///   可写，保持旧行为，不因锁文件问题挡住正常打开）。
+    ///
+    /// 旧文档的锁句柄在赋值时被 Drop 释放。
+    pub(crate) fn acquire_doc_lock(&mut self, path: &Path) {
+        self.doc_lock = match DocLock::try_acquire_exclusive(path) {
+            Ok(lock) => DocLockState::Writable(lock),
+            Err(DocLockError::Busy { holder }) => DocLockState::ReadOnly { holder },
+            Err(DocLockError::Io(e)) => {
+                log::warn!("获取文档锁失败，按不加锁可写继续: {}: {e}", path.display());
+                DocLockState::Unavailable
+            }
+        };
+        if let DocLockState::ReadOnly { holder } = &self.doc_lock {
+            log::warn!(
+                "文档写锁被另一进程持有，进入只读态: {} ({})",
+                path.display(),
+                match holder {
+                    Some(h) => h.to_string(),
+                    None => "holder unknown".to_string(),
+                }
+            );
+        }
+    }
+
+    /// 本窗口是否已持有该路径的排他写锁（保存成功后判断是否需要换锁）。
+    pub(crate) fn holds_write_lock_for(&self, path: &Path) -> bool {
+        matches!(&self.doc_lock, DocLockState::Writable(lock) if lock.doc_path() == path)
+    }
+
     /// 新建空白画布：清scene / 纹理缓存 / undo / current_file / dirty    /// 调用前应已处理保存提示（由调用方负责）
     pub(crate) fn reset_canvas(&mut self, ctx: &egui::Context) {
         self.session.scene = Scene::new();
@@ -222,6 +258,8 @@ impl PReferZApp {
         self.rgba_size_cache.clear();
         self.session.clear_history();
         self.current_file = None;
+        // 释放当前文档的跨进程写锁（ADR-0009 / T1）
+        self.doc_lock = DocLockState::NoDocument;
         self.dirty = false;
         self.crop_mode = None;
         self.editing_text = None;
