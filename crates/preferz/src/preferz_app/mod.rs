@@ -73,11 +73,13 @@ mod mcp_serve;
 mod offscreen;
 mod present;
 mod props;
+mod readonly;
 mod render;
 mod settings;
 mod svg_export;
 mod text_edit;
 mod update_check;
+pub(crate) use readonly::{DiskSig, ReadOnlyPrompt};
 pub(crate) use update_check::UpdateStatus;
 
 /// 画布压力测试（手动 `--ignored` 运行，只测 CPU 两段：run_ui + tessellate）。
@@ -429,6 +431,13 @@ pub struct PReferZApp {
     /// 正在从 `.autosave` 恢复（plan #5）：Some(原 `.prz` 路径)。加载完成后
     /// current_file 仍指向原文件、内容视作未保存（dirty）。
     restoring_from_autosave: Option<PathBuf>,
+    /// 只读态弹窗（ADR-0009 / T2）：Notice / SaveBlocked / UpgradeConflict。
+    readonly_prompt: ReadOnlyPrompt,
+    /// 已对哪个路径弹过只读「一次性提示」：同一文档重载/重复 finish_load 不重弹。
+    readonly_notice_seen: Option<PathBuf>,
+    /// 打开文档完成时记录的磁盘签名（mtime + len）：重新检测升级可写时据此
+    /// 判断只读期间磁盘是否被改过（T3 跟随同步复用/扩展）。
+    doc_disk_sig: Option<DiskSig>,
     /// 后台任务（导入解/ 文件加载 / 文件保存）
     bg_ops: BackgroundOps,
     /// 颜色采样模式（spec §2.2 颜色采样）。true 时鼠标在 Pixmap 上读取像RGB 显示
@@ -542,10 +551,36 @@ pub(crate) fn autosave_path_for(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// 手动保存成功后清理过期的 `.autosave` 旁车（plan #5 后续）：原文件已
-/// 落盘，备份不再有意义。文件不存在或删除失败均静默忽略。
+/// 只读窗口本地草稿自动保存标记（ADR-0009 / T2）：
+/// `foo.prz` → `foo.prz.ro-autosave-<pid>`，与写作窗口的规范 `.autosave`
+/// 互不覆盖；`newer_autosave_for` 只扫规范 `.autosave`，不认这种草稿。
+const READONLY_AUTOSAVE_MARK: &str = ".ro-autosave-";
+
+/// `.prz` 路径 → 只读窗口本地草稿路径（追加 `.ro-autosave-<pid>`）。
+pub(crate) fn readonly_autosave_path_for(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(READONLY_AUTOSAVE_MARK);
+    s.push(std::process::id().to_string());
+    PathBuf::from(s)
+}
+
+/// 是否自动保存类后台备份路径：规范 `.prz.autosave` 或只读窗口草稿
+/// `.prz.ro-autosave-<pid>`。保存结果据此分流（静默、不改 current_file）。
+pub(crate) fn is_autosave_like_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    if s.ends_with(AUTOSAVE_SUFFIX) {
+        return true;
+    }
+    s.rsplit_once(READONLY_AUTOSAVE_MARK)
+        .is_some_and(|(_, tail)| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 手动保存成功后清理过期的备份旁车（plan #5 后续）：原文件已落盘，
+/// 备份不再有意义。规范 `.autosave` 与本窗口的只读草稿都清；文件不存在
+/// 或删除失败均静默忽略。
 fn remove_stale_autosave(path: &Path) {
     let _ = std::fs::remove_file(autosave_path_for(path));
+    let _ = std::fs::remove_file(readonly_autosave_path_for(path));
 }
 
 /// 找 `path` 的**较新**自动保存备份：`.autosave` 存在且 mtime 晚于原文件时
@@ -1001,6 +1036,9 @@ impl PReferZApp {
             autosave_dirty_since: None,
             pending_autosave_restore: None,
             restoring_from_autosave: None,
+            readonly_prompt: ReadOnlyPrompt::None,
+            readonly_notice_seen: None,
+            doc_disk_sig: None,
             bg_ops: BackgroundOps::default(),
             color_picker_active: false,
             color_sample: None,
@@ -1151,7 +1189,13 @@ impl PReferZApp {
         if since.elapsed() < std::time::Duration::from_secs(self.autosave_interval as u64) {
             return;
         }
-        let path = autosave_path_for(self.current_file.as_deref().expect("已检查 Some"));
+        let base = self.current_file.as_deref().expect("已检查 Some");
+        // 只读窗口的本地草稿写 pid 区分的边车，不撞写作窗口的规范 `.autosave`
+        let path = if self.is_read_only() {
+            readonly_autosave_path_for(base)
+        } else {
+            autosave_path_for(base)
+        };
         // 计时清零：本轮备份已启动；下次变更重新计时
         self.autosave_dirty_since = None;
         self.start_autosave(ctx, path);
@@ -1213,10 +1257,10 @@ impl PReferZApp {
         }
         // 保存
         if let Some(outcome) = self.bg_ops.take_save() {
-            // 自动保存（plan #5）：目标为 `.prz.autosave` —— 静默完成，不
-            // 改 current_file / 不清 dirty / 不执行 pending 关闭/新建动作；
-            // 失败才提示（原文件的 Ctrl+S 语义不变）。
-            if outcome.path.to_string_lossy().ends_with(AUTOSAVE_SUFFIX) {
+            // 自动保存（plan #5）/ 只读窗口本地草稿（ADR-0009 / T2）：静默
+            // 完成，不改 current_file / 不清 dirty / 不执行 pending 关闭/新建
+            // 动作；失败才提示（原文件的 Ctrl+S 语义不变）。
+            if is_autosave_like_path(&outcome.path) {
                 if let Err(e) = outcome.result {
                     self.flash(fill(t(self.lang, T::FlashAutosaveFailed), &[e]));
                 } else if !self.dirty {
@@ -1233,6 +1277,7 @@ impl PReferZApp {
                             t(self.lang, T::FlashSaved),
                             &[outcome.path.display().to_string()],
                         ));
+                        let prev_current = self.current_file.clone();
                         self.current_file = Some(outcome.path.clone());
                         self.dirty = false;
                         self.autosave_dirty_since = None;
@@ -1241,8 +1286,16 @@ impl PReferZApp {
                         if !self.holds_write_lock_for(&outcome.path) {
                             self.acquire_doc_lock(&outcome.path);
                         }
-                        // 保存成功，原文件已落盘：清掉过期的 .autosave 旁车
+                        // 保存成功，原文件已落盘：清掉过期的备份旁车
                         remove_stale_autosave(&outcome.path);
+                        // 另存为换了路径：旧文档的本窗口只读草稿不再有意义
+                        // （只删自己的 ro 草稿，不碰规范的 `.autosave`）
+                        if let Some(prev) = prev_current
+                            .as_deref()
+                            .filter(|p| *p != outcome.path.as_path())
+                        {
+                            let _ = std::fs::remove_file(readonly_autosave_path_for(prev));
+                        }
                         // 若有 pending 关闭/新建请求，现在保存完成可以执行了
                         if let Some(action) = self.pending_save_prompt.take() {
                             match action {
@@ -2107,6 +2160,10 @@ impl eframe::App for PReferZApp {
 
         // 保存提示对话框（关闭/新建时若 dirty 弹出
         self.render_save_prompt(ctx);
+
+        // 只读横幅与只读态弹窗（ADR-0009 / T2）
+        self.render_readonly_banner(ctx);
+        self.render_readonly_prompt(ctx);
 
         // MCP 接管确认（仅由「用户手动点徽标开启」触发；启动不再弹窗）
         if self
@@ -5020,6 +5077,224 @@ mod tests {
         drop(app);
         let _ = std::fs::remove_file(DocLock::lock_path_for(&doc_a));
         let _ = std::fs::remove_file(DocLock::lock_path_for(&doc_b));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ───────── 只读软态 UI 与 autosave 分流（ADR-0009 / T2） ─────────
+
+    /// 一次性只读提示：同一路径只弹一次；换文档再遇只读会重新弹。
+    #[test]
+    fn readonly_notice_shown_once_per_path() {
+        let dir = std::env::temp_dir().join(format!("pz_ro_notice_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc_a = dir.join("a.prz");
+        let doc_b = dir.join("b.prz");
+
+        let mut app1 = PReferZApp::new();
+        let mut app2 = PReferZApp::new();
+
+        app1.acquire_doc_lock(&doc_a);
+        app2.acquire_doc_lock(&doc_a);
+        assert!(app2.is_read_only());
+        app2.show_readonly_notice_if_needed(&doc_a);
+        assert_eq!(app2.readonly_prompt, ReadOnlyPrompt::Notice);
+
+        // 同路径再次触发（重载 / 重复 finish_load）不重弹
+        app2.readonly_prompt = ReadOnlyPrompt::None;
+        app2.show_readonly_notice_if_needed(&doc_a);
+        assert_eq!(app2.readonly_prompt, ReadOnlyPrompt::None);
+
+        // 换一个被占文档 → 重新提示
+        app1.acquire_doc_lock(&doc_b);
+        app2.acquire_doc_lock(&doc_b);
+        app2.show_readonly_notice_if_needed(&doc_b);
+        assert_eq!(app2.readonly_prompt, ReadOnlyPrompt::Notice);
+
+        drop(app1);
+        drop(app2);
+        let _ = std::fs::remove_file(DocLock::lock_path_for(&doc_a));
+        let _ = std::fs::remove_file(DocLock::lock_path_for(&doc_b));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 只读窗口按保存：拦下保存流程（不启动后台保存），弹 SaveBlocked。
+    #[test]
+    fn readonly_save_is_blocked_with_prompt() {
+        let dir = std::env::temp_dir().join(format!("pz_ro_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("doc.prz");
+        std::fs::write(&doc, b"x").unwrap();
+
+        let mut owner = PReferZApp::new();
+        let mut viewer = PReferZApp::new();
+        let ctx = egui::Context::default();
+        owner.acquire_doc_lock(&doc);
+        viewer.acquire_doc_lock(&doc);
+        viewer.current_file = Some(doc.clone());
+
+        viewer.save_file(&ctx);
+        assert_eq!(viewer.readonly_prompt, ReadOnlyPrompt::SaveBlocked);
+        assert!(
+            viewer.bg_ops.save_rx.is_none(),
+            "只读态保存应被拦截，不启动后台保存"
+        );
+
+        drop(owner);
+        drop(viewer);
+        let _ = std::fs::remove_file(DocLock::lock_path_for(&doc));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 对方释放锁后「重新检测」就地升级可写；未 dirty 时不触发门控。
+    #[test]
+    fn recheck_upgrades_when_lock_released() {
+        let dir = std::env::temp_dir().join(format!("pz_ro_recheck_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("doc.prz");
+        std::fs::write(&doc, b"v1").unwrap();
+
+        let mut owner = PReferZApp::new();
+        let mut viewer = PReferZApp::new();
+        let ctx = egui::Context::default();
+        owner.acquire_doc_lock(&doc);
+        viewer.acquire_doc_lock(&doc);
+        viewer.current_file = Some(doc.clone());
+        viewer.doc_disk_sig = DiskSig::of(&doc);
+        assert!(viewer.is_read_only());
+
+        // 尚未释放：重新检测保持只读并提示仍被占用
+        viewer.recheck_doc_lock(&ctx);
+        assert!(viewer.is_read_only());
+        assert_eq!(viewer.readonly_prompt, ReadOnlyPrompt::None);
+
+        // 对方退出释放写锁 → 重新检测升级可写
+        drop(owner);
+        viewer.recheck_doc_lock(&ctx);
+        assert!(
+            viewer.holds_write_lock_for(&doc),
+            "对方释放后重新检测应升级为可写"
+        );
+        assert_eq!(viewer.readonly_prompt, ReadOnlyPrompt::None);
+        assert!(viewer.readonly_notice_seen.is_none());
+
+        drop(viewer);
+        let _ = std::fs::remove_file(DocLock::lock_path_for(&doc));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 只读期间磁盘已变且本地 dirty：重新检测拿到锁也要退回只读并弹升级门控。
+    #[test]
+    fn recheck_gates_when_dirty_and_disk_changed() {
+        let dir = std::env::temp_dir().join(format!("pz_ro_conflict_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("doc.prz");
+        std::fs::write(&doc, b"v1").unwrap();
+
+        let mut owner = PReferZApp::new();
+        let mut viewer = PReferZApp::new();
+        let ctx = egui::Context::default();
+        owner.acquire_doc_lock(&doc);
+        viewer.acquire_doc_lock(&doc);
+        viewer.current_file = Some(doc.clone());
+        viewer.doc_disk_sig = DiskSig::of(&doc);
+        viewer.dirty = true;
+
+        // 对方窗口在只读期间保存（磁盘内容变化）+ 退出释放锁
+        std::fs::write(&doc, b"v2 saved by owner").unwrap();
+        assert_ne!(DiskSig::of(&doc), viewer.doc_disk_sig);
+        drop(owner);
+
+        viewer.recheck_doc_lock(&ctx);
+        assert!(
+            viewer.is_read_only(),
+            "升级门控未解除前应退回只读（不允许以可写态覆盖对方写入）"
+        );
+        assert!(!viewer.holds_write_lock_for(&doc));
+        assert_eq!(viewer.readonly_prompt, ReadOnlyPrompt::UpgradeConflict);
+        // 门控期间未持有写锁：别的窗口/句柄仍可取得
+        let probe = DocLock::try_acquire_exclusive(&doc);
+        assert!(probe.is_ok(), "门控退回只读后不应仍占着写锁");
+        drop(probe);
+
+        drop(viewer);
+        let _ = std::fs::remove_file(DocLock::lock_path_for(&doc));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// autosave 路径辅助：只读草稿路径与规范 `.autosave` 互不混淆；
+    /// `newer_autosave_for` 不认 `.ro-autosave-<pid>` 草稿。
+    #[test]
+    fn autosave_path_helpers_distinguish_readonly_draft() {
+        let p = Path::new("D:/tmp/foo.prz");
+        assert!(!is_autosave_like_path(p));
+        assert!(is_autosave_like_path(&autosave_path_for(p)));
+        let ro = readonly_autosave_path_for(p);
+        assert!(is_autosave_like_path(&ro));
+        assert_ne!(ro, autosave_path_for(p));
+        assert!(ro
+            .to_string_lossy()
+            .ends_with(&format!(".ro-autosave-{}", std::process::id())));
+        // 尾部不是纯数字（异常文件名）不算草稿
+        assert!(!is_autosave_like_path(Path::new(
+            "D:/tmp/foo.prz.ro-autosave-x"
+        )));
+
+        let dir = std::env::temp_dir().join(format!("pz_ro_newsave_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("doc.prz");
+        std::fs::write(&doc, b"doc").unwrap();
+        std::fs::write(readonly_autosave_path_for(&doc), b"draft").unwrap();
+        assert!(
+            newer_autosave_for(&doc).is_none(),
+            "只读草稿不应触发恢复提示"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 只读窗口的本地草稿自动保存写 `.ro-autosave-<pid>`（不写规范
+    /// `.autosave`），保存结果按备份路径静默处理：不改 current_file/dirty。
+    #[test]
+    fn readonly_autosave_writes_pid_sidecar_silently() {
+        let dir = std::env::temp_dir().join(format!("pz_ro_autosave_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("doc.prz");
+        std::fs::write(&doc, b"placeholder").unwrap();
+        let canonical = autosave_path_for(&doc);
+        let ro_draft = readonly_autosave_path_for(&doc);
+
+        let mut app = PReferZApp::new();
+        let ctx = egui::Context::default();
+        app.autosave_enabled = true;
+        app.autosave_interval = 60;
+        app.current_file = Some(doc.clone());
+        app.doc_lock = DocLockState::ReadOnly { holder: None };
+        app.mark_dirty();
+        app.autosave_dirty_since =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(61));
+        app.tick_autosave(&ctx);
+        assert!(app.bg_ops.save_rx.is_some(), "只读窗口 dirty 也应备份草稿");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.bg_ops.save_rx.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.poll_background(&ctx);
+        }
+        assert!(
+            app.bg_ops.save_rx.is_none(),
+            "后台备份应在 30s 内完成（线程未回包？）"
+        );
+        assert!(ro_draft.exists(), "只读草稿应写到 .ro-autosave-<pid>");
+        assert!(!canonical.exists(), "只读窗口不得写规范 .autosave");
+        assert_eq!(app.current_file, Some(doc.clone()), "草稿保存不改当前文件");
+        assert!(app.dirty, "草稿保存不清除未保存标记");
+
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

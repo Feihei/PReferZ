@@ -471,6 +471,33 @@ pub enum T {
     PropsFollowGlobalHint,
     /// 全局比例变更联动到画框后的提示（{0} = 画框数）。
     FlashGlobalRatioApplied,
+    // ── 多进程同文档只读态（ADR-0009 / T2）──
+    /// 只读横幅（画布顶部常驻）：写锁被另一窗口持有。
+    ReadOnlyBanner,
+    /// 一次性只读提示弹窗标题。
+    ReadOnlyNoticeTitle,
+    /// 一次性只读提示弹窗正文。
+    ReadOnlyNoticeBody,
+    /// 一次性只读提示弹窗确认按钮。
+    ReadOnlyNoticeOk,
+    /// 只读窗口 Ctrl+S 被拦下的弹窗标题。
+    ReadOnlySaveBlockedTitle,
+    /// 只读窗口 Ctrl+S 被拦下的弹窗正文。
+    ReadOnlySaveBlockedBody,
+    /// 「放弃改动」按钮（保存拦截弹窗）。
+    ReadOnlyDiscard,
+    /// 「重新检测」按钮（只读横幅 / 保存拦截弹窗）。
+    ReadOnlyRecheck,
+    /// 升级门控弹窗标题：只读期间磁盘已变且本地 dirty。
+    ReadOnlyUpgradeConflictTitle,
+    /// 升级门控弹窗正文。
+    ReadOnlyUpgradeConflictBody,
+    /// 「重新加载」按钮（升级门控）。
+    ReadOnlyReload,
+    /// flash：文件仍被另一窗口编辑，保持只读。
+    FlashDocStillLocked,
+    /// flash：只读窗口重新检测成功，已切换为可写。
+    FlashDocWritable,
 }
 
 /// 查表翻译。未命中的 key 返回 debug 字符串（开发期易发现遗漏）。
@@ -830,6 +857,25 @@ fn translate_en(key: T) -> &'static str {
         T::PropsFollowGlobalRatio => "Follow global ratio ({0})",
         T::PropsFollowGlobalHint => "No global ratio set — configure it in Settings",
         T::FlashGlobalRatioApplied => "Global ratio applied to {0} frame(s)",
+        T::ReadOnlyBanner => "Read-only · being edited in another window",
+        T::ReadOnlyNoticeTitle => "Opened read-only",
+        T::ReadOnlyNoticeBody => {
+            "This file is open in another PReferZ window, so it was opened read-only here. You can still edit locally, but saving over the original file is blocked — use Save As to keep a copy."
+        }
+        T::ReadOnlyNoticeOk => "Got it",
+        T::ReadOnlySaveBlockedTitle => "Read-only document",
+        T::ReadOnlySaveBlockedBody => {
+            "This file is being edited in another window, so it cannot be saved over the original. Use Save As to keep a copy, Discard changes to reload from disk, or Re-check after closing the other window."
+        }
+        T::ReadOnlyDiscard => "Discard changes",
+        T::ReadOnlyRecheck => "Re-check",
+        T::ReadOnlyUpgradeConflictTitle => "File changed on disk",
+        T::ReadOnlyUpgradeConflictBody => {
+            "Another window saved changes to this file while this window was read-only, and you also have local edits. Reload from disk (discarding local edits) or Save As to keep your version."
+        }
+        T::ReadOnlyReload => "Reload",
+        T::FlashDocStillLocked => "Still being edited in another window — staying read-only",
+        T::FlashDocWritable => "Document is now writable",
     }
 }
 
@@ -1176,6 +1222,25 @@ fn translate_zh(key: T) -> &'static str {
         T::PropsFollowGlobalRatio => "跟随全局比例（{0}）",
         T::PropsFollowGlobalHint => "未设置全局比例——可在设置面板中配置",
         T::FlashGlobalRatioApplied => "全局比例已应用到 {0} 个画框",
+        T::ReadOnlyBanner => "只读 · 另一窗口正在编辑",
+        T::ReadOnlyNoticeTitle => "只读打开",
+        T::ReadOnlyNoticeBody => {
+            "该文件正在另一个 PReferZ 窗口中编辑，本窗口以只读方式打开。你仍可本地编辑，但保存回原文件会被拦截——可用「另存为」保存副本。"
+        }
+        T::ReadOnlyNoticeOk => "知道了",
+        T::ReadOnlySaveBlockedTitle => "只读文档",
+        T::ReadOnlySaveBlockedBody => {
+            "该文件正被另一窗口编辑，无法保存回原文件。可「另存为」保存副本；可「放弃改动」重新载入磁盘内容；待另一窗口关闭后点「重新检测」升级为可写。"
+        }
+        T::ReadOnlyDiscard => "放弃改动",
+        T::ReadOnlyRecheck => "重新检测",
+        T::ReadOnlyUpgradeConflictTitle => "磁盘内容已更新",
+        T::ReadOnlyUpgradeConflictBody => {
+            "只读期间另一窗口已保存过该文件，而你又有本地改动。请选择：重新加载（丢弃本地改动）或另存为（保留你的版本）。"
+        }
+        T::ReadOnlyReload => "重新加载",
+        T::FlashDocStillLocked => "该文件仍被另一窗口编辑，保持只读",
+        T::FlashDocWritable => "已切换为可写",
     }
 }
 

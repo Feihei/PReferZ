@@ -148,6 +148,8 @@ impl PReferZApp {
                 self.session.scene = scene;
                 // 清理孤儿 container_id（容器已不存在则置 None），Phase C/Step 4
                 self.session.scene.cleanup_orphan_containers();
+                // 换文档后旧的只读弹窗不再适用（ADR-0009 / T2）
+                self.readonly_prompt = ReadOnlyPrompt::None;
                 // plan #5：从 .autosave 恢复时，当前文件仍指向原 .prz，
                 // 恢复的内容尚未写回原文件 → 视作未保存（dirty）。
                 match self.restoring_from_autosave.take() {
@@ -158,8 +160,12 @@ impl PReferZApp {
                     None => {
                         self.current_file = Some(outcome.path.clone());
                         self.dirty = false;
+                        // 记录打开完成时的磁盘签名（T2 升级门控 / T3 跟随同步）
+                        self.doc_disk_sig = DiskSig::of(&outcome.path);
                         // 打开成功后获取该文档的跨进程写锁（ADR-0009 / T1）
                         self.acquire_doc_lock(&outcome.path);
+                        // 写锁被占 → 一次性提示已按只读打开（T2）
+                        self.show_readonly_notice_if_needed(&outcome.path);
                         // 加载成功后加入最近文件列表
                         add_recent_file(&mut self.recent_files, outcome.path.clone());
                     }
@@ -170,8 +176,9 @@ impl PReferZApp {
                     &[outcome.path.display().to_string()],
                 ));
                 ctx.request_repaint();
-                // 打开文件后检测同目录较新的 .autosave，弹恢复提示（plan #5）
-                if self.autosave_enabled {
+                // 打开文件后检测同目录较新的 .autosave，弹恢复提示（plan #5）。
+                // 只读窗口不提示：规范的 `.autosave` 属于持有写锁的写作窗口。
+                if self.autosave_enabled && !self.is_read_only() {
                     self.pending_autosave_restore = newer_autosave_for(&outcome.path);
                     if self.pending_autosave_restore.is_some() {
                         ctx.request_repaint();
@@ -187,8 +194,14 @@ impl PReferZApp {
         }
     }
 
-    /// 保存到当前文件；若没有则调用 save_file_as 弹出对话框
+    /// 保存到当前文件；若没有则调用 save_file_as 弹出对话框。
+    /// 只读态（写锁被另一窗口持有）下拦截保存，弹三选一（ADR-0009 / T2）。
     pub(crate) fn save_file(&mut self, ctx: &egui::Context) {
+        if self.is_read_only() {
+            self.readonly_prompt = ReadOnlyPrompt::SaveBlocked;
+            ctx.request_repaint();
+            return;
+        }
         if let Some(path) = self.current_file.clone() {
             self.start_save(ctx, path);
         } else {
@@ -214,16 +227,18 @@ impl PReferZApp {
         }
     }
 
-    /// 切换当前文档的跨进程写锁（ADR-0009 / T1）。
+    /// 切换/获取当前文档的跨进程写锁（ADR-0009 / T1+T2）。
     ///
     /// - 成功 → `Writable`（持排他锁到关闭/切文件）；
-    /// - 被占 → `ReadOnly`（记录 holder 提示供 T2 只读态文案；T1 仅记日志）；
+    /// - 被占 → `ReadOnly`（软只读：仍可本地编辑，保存被拦，横幅 + 一次性提示）；
     /// - IO 错误（锁文件打不开/建不了）→ 记日志并降级 `Unavailable`（不加锁
     ///   可写，保持旧行为，不因锁文件问题挡住正常打开）。
     ///
-    /// 旧文档的锁句柄在赋值时被 Drop 释放。
+    /// 先释放旧文档的锁句柄再尝试：同路径重新获取（如重载）时旧句柄未释放
+    /// 会把自己的第二次获取判成 Busy。
     pub(crate) fn acquire_doc_lock(&mut self, path: &Path) {
-        self.doc_lock = match DocLock::try_acquire_exclusive(path) {
+        self.doc_lock = DocLockState::NoDocument;
+        let state = match DocLock::try_acquire_exclusive(path) {
             Ok(lock) => DocLockState::Writable(lock),
             Err(DocLockError::Busy { holder }) => DocLockState::ReadOnly { holder },
             Err(DocLockError::Io(e)) => {
@@ -231,6 +246,7 @@ impl PReferZApp {
                 DocLockState::Unavailable
             }
         };
+        self.doc_lock = state;
         if let DocLockState::ReadOnly { holder } = &self.doc_lock {
             log::warn!(
                 "文档写锁被另一进程持有，进入只读态: {} ({})",
@@ -258,8 +274,11 @@ impl PReferZApp {
         self.rgba_size_cache.clear();
         self.session.clear_history();
         self.current_file = None;
-        // 释放当前文档的跨进程写锁（ADR-0009 / T1）
+        // 释放当前文档的跨进程写锁与只读态痕迹（ADR-0009 / T1+T2）
         self.doc_lock = DocLockState::NoDocument;
+        self.readonly_prompt = ReadOnlyPrompt::None;
+        self.readonly_notice_seen = None;
+        self.doc_disk_sig = None;
         self.dirty = false;
         self.crop_mode = None;
         self.editing_text = None;
