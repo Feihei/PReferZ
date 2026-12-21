@@ -86,23 +86,33 @@ impl TransformItem {
 
 impl Command for TransformItem {
     fn redo(&mut self, scene: &mut Scene) {
-        if let Some(item) = scene.get_item_mut(&self.item_id) {
-            item.transform = self.new_transform;
-        }
-        // 联动：形状变换后重算绑定到它的端点（plan #5）
-        scene.resolve_bindings(&[self.item_id]);
+        apply_transform(scene, self.item_id, self.new_transform);
     }
 
     fn undo(&mut self, scene: &mut Scene) {
-        if let Some(item) = scene.get_item_mut(&self.item_id) {
-            item.transform = self.old_transform;
-        }
-        scene.resolve_bindings(&[self.item_id]);
+        apply_transform(scene, self.item_id, self.old_transform);
     }
 
     fn skip_first_redo(&self) -> bool {
         self.preview_already_applied
     }
+}
+
+/// 应用整体 transform。P2：Text 的字号是唯一尺寸源，`TransformItem` 只接受
+/// **位置 + 旋转**，scale 恒 (1,1)、flip 恒 false（文字不允许拉伸/镜像）。
+/// 强调制而非烘焙：若将来某入口（RPC 等）给文字传了缩放，直接丢弃而不是改成
+/// 悄悄地改字号——字号变更必须走 `SetTextStyle` 才能保证 undo 对称。
+fn apply_transform(scene: &mut Scene, item_id: ItemId, transform: Transform) {
+    if let Some(item) = scene.get_item_mut(&item_id) {
+        item.transform = transform;
+        if matches!(item.kind, ItemKind::Text { .. }) {
+            item.transform.scale = CanvasVector::new(1.0, 1.0);
+            item.transform.flip_h = false;
+            item.transform.flip_v = false;
+        }
+    }
+    // 联动：形状变换后重算绑定到它的端点（plan #5）
+    scene.resolve_bindings(&[item_id]);
 }
 
 // ─────────────────────────── Shape points ───────────────────────────
@@ -1384,6 +1394,11 @@ impl Command for FlipItems {
     fn redo(&mut self, scene: &mut Scene) {
         for id in &self.item_ids {
             if let Some(item) = scene.get_item_mut(id) {
+                // P2：文字无镜像语义（flip 恒 false，字号才是唯一尺寸源）——多选翻转
+                // 时跳过 Text item，其余 item 照常翻（undo 自反，跳过保持对称）。
+                if matches!(item.kind, ItemKind::Text { .. }) {
+                    continue;
+                }
                 if self.horizontal {
                     item.transform.flip_h = !item.transform.flip_h;
                 } else {
@@ -3022,5 +3037,64 @@ mod tests {
         cmd.redo(&mut scene);
         cmd.undo(&mut scene);
         assert_eq!(scene.next_z, next_z_before);
+    }
+
+    /// P2：`TransformItem` 对 Text 只接受位置 + 旋转（scale 强制回 (1,1)、flip
+    /// 强制 false）；undo 对称，不悄悄改字号。
+    #[test]
+    fn transform_item_keeps_text_scale_invariant() {
+        let mut scene = Scene::new();
+        let text = Item::new_text("hi".to_string(), 0.0, 0.0, 24.0, [0, 0, 0, 255]);
+        let id = text.id;
+        scene.add_item(text);
+        let old_tf = scene.get_item(&id).unwrap().transform;
+        let mut new_tf = old_tf;
+        new_tf.pos = CanvasVector::new(50.0, 60.0);
+        new_tf.rotation = 0.4;
+        new_tf.scale = CanvasVector::new(2.0, 2.0);
+        new_tf.flip_h = true;
+
+        let mut cmd = TransformItem::new(id, old_tf, new_tf);
+        cmd.redo(&mut scene);
+        let it = scene.get_item(&id).unwrap();
+        assert_eq!(it.transform.pos, CanvasVector::new(50.0, 60.0));
+        assert_eq!(it.transform.rotation, 0.4);
+        assert_eq!(it.transform.scale, CanvasVector::new(1.0, 1.0));
+        assert!(!it.transform.flip_h);
+        match &it.kind {
+            ItemKind::Text { font_size, .. } => {
+                assert_eq!(*font_size, 24.0, "字号不得被 transform 改动")
+            }
+            _ => panic!("expected Text"),
+        }
+
+        cmd.undo(&mut scene);
+        let it = scene.get_item(&id).unwrap();
+        assert_eq!(it.transform, old_tf);
+        assert_eq!(it.transform.scale, CanvasVector::new(1.0, 1.0));
+    }
+
+    /// P2：多选翻转跳过 Text（文字无镜像语义），其它 item 照常翻。
+    #[test]
+    fn flip_items_skips_text() {
+        let mut scene = Scene::new();
+        let text = Item::new_text("hi".to_string(), 0.0, 0.0, 24.0, [0, 0, 0, 255]);
+        let tid = text.id;
+        scene.add_item(text);
+        let sid = shape_in(&mut scene);
+
+        let mut cmd = FlipItems::new(vec![tid, sid], true);
+        cmd.redo(&mut scene);
+        assert!(
+            !scene.get_item(&tid).unwrap().transform.flip_h,
+            "Text 不应被翻转"
+        );
+        assert!(
+            scene.get_item(&sid).unwrap().transform.flip_h,
+            "Shape 照常翻转"
+        );
+        cmd.undo(&mut scene);
+        assert!(!scene.get_item(&tid).unwrap().transform.flip_h);
+        assert!(!scene.get_item(&sid).unwrap().transform.flip_h);
     }
 }

@@ -155,6 +155,7 @@ pub enum T {
     FlashFlipH,           // 水平翻转
     FlashFlipV,           // 垂直翻转
     FlashTransform,       // 变换: 缩放=({0}, {1}) 旋转={2}°
+    FlashFontSize,        // 字号: {0}
     FlashMoved,           // 移动: ({0}, {1})
     FlashDeleted,         // 已删除 {0} 项
     FlashShapeCreated,    // 已创建图形
@@ -637,6 +638,7 @@ fn translate_en(key: T) -> &'static str {
         T::FlashFlipH => "Flipped horizontally",
         T::FlashFlipV => "Flipped vertically",
         T::FlashTransform => "Transform: scale=({0}, {1}) rotation={2}°",
+        T::FlashFontSize => "Font size: {0}",
         T::FlashMoved => "Moved ({0}, {1})",
         T::FlashDeleted => "Deleted {0} item(s)",
         T::FlashShapeCreated => "Shape created",
@@ -1020,6 +1022,7 @@ fn translate_zh(key: T) -> &'static str {
         T::FlashFlipH => "水平翻转",
         T::FlashFlipV => "垂直翻转",
         T::FlashTransform => "变换: 缩放=({0}, {1}) 旋转={2}°",
+        T::FlashFontSize => "字号: {0}",
         T::FlashMoved => "移动: ({0}, {1})",
         T::FlashDeleted => "已删除 {0} 项",
         T::FlashShapeCreated => "已创建图形",

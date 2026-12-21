@@ -1354,7 +1354,7 @@ impl PReferZApp {
                 &mut fs,
                 &[16.0, 24.0, 32.0, 48.0, 72.0],
                 &["XS", "S", "M", "L", "XL"],
-                6.0..=200.0,
+                TEXT_FONT_SIZE_MIN..=TEXT_FONT_SIZE_MAX,
                 None,
                 0.25,
             ) {

@@ -21,8 +21,6 @@ pub(crate) struct TextMeasureKey {
     family: u8,
     /// 换行宽位模式（0 = 自由文本不换行；绑定文本恒 ≥ 20）。
     wrap_bits: u32,
-    /// 自由文本折算回"未缩放基尺寸"时的 `|scale.x|`（绑定文本恒 1.0；P2 起恒 1.0）。
-    base_div_bits: u32,
 }
 
 /// 内容哈希（逐帧对比用，仅要求同内容同值；不跨进程稳定）。
@@ -226,32 +224,14 @@ impl PReferZApp {
                         .canvas_rect_to_egui(container.bounding_rect())
                         .width()
                 });
-            let params = text_layout_params(
-                *font_size,
-                *font_family,
-                item.transform.scale.x,
-                zoom,
-                container_screen_width,
-            );
-            // 自由文本的 measured_size 是"未应用 scale 的基尺寸"（bounding_rect 会
-            // 再乘 scale）；测量按含 scale 的屏幕字号排版，需除回 |scale.x|。
-            // 绑定文本不除。P2 起 Text.scale 恒 1，此除数恒 1。
-            let base_div = if params.wrap.is_none() {
-                let sx = item.transform.scale.x.abs();
-                if sx < 0.01 {
-                    1.0
-                } else {
-                    sx
-                }
-            } else {
-                1.0
-            };
+            let params = text_layout_params(*font_size, *font_family, zoom, container_screen_width);
+            // P2：Text 的 `transform.scale` 恒为 (1,1)（字号是唯一尺寸源），
+            // measured_size 直接就是画布尺寸，无需再除回 scale。
             let key = TextMeasureKey {
                 content_hash: hash_content(content),
                 screen_font_bits: params.font_id.size.to_bits(),
                 family: u8::from(*font_family == FontFamily::Handwriting),
                 wrap_bits: params.wrap.unwrap_or(0.0).to_bits(),
-                base_div_bits: base_div.to_bits(),
             };
             if measured_size.is_some() && self.text_measure_cache.get(&item.id) == Some(&key) {
                 next_keys.insert(item.id, key);
@@ -259,10 +239,7 @@ impl PReferZApp {
             }
             let galley = layout_text(ctx, content, &params, egui::Color32::WHITE);
             let size = galley.size();
-            updates.push((
-                item.id,
-                (size.x / zoom / base_div, size.y / zoom / base_div),
-            ));
+            updates.push((item.id, (size.x / zoom, size.y / zoom)));
             next_keys.insert(item.id, key);
         }
         for (id, (w, h)) in updates {

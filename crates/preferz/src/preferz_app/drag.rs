@@ -348,12 +348,31 @@ impl PReferZApp {
                         return;
                     }
                     let start_corners = item.canvas_corners();
+                    // P2：自由文字的缩放手柄改字号（不是 transform.scale）；绑定文字
+                    // 随容器排版不参与缩放，旋转手柄也不改字号。
+                    let start_font_size = if matches!(item.kind, ItemKind::Text { .. })
+                        && !self.session.scene.is_bound_text(item)
+                        && matches!(
+                            h,
+                            Handle::ResizeTopLeft
+                                | Handle::ResizeTopRight
+                                | Handle::ResizeBottomLeft
+                                | Handle::ResizeBottomRight
+                        ) {
+                        match &item.kind {
+                            ItemKind::Text { font_size, .. } => Some(*font_size),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     self.drag = DragState::HandleTransform {
                         item_id: item.id,
                         handle: h,
                         start_screen: screen_pos,
                         start_transform: item.transform,
                         start_corners,
+                        start_font_size,
                     };
                     self.transform_handles.active_handle = h;
                     self.transform_handles.is_dragging = true;
@@ -572,12 +591,14 @@ impl PReferZApp {
                 start_screen,
                 start_transform,
                 start_corners,
+                start_font_size,
             } => {
                 let item_id = *item_id;
                 let handle = *handle;
                 let start_screen = *start_screen;
                 let start_transform = *start_transform;
                 let start_corners = *start_corners;
+                let start_font_size = *start_font_size;
                 let mouse_canvas = self.session.viewport.pos2_to_canvas(screen_pos);
                 if let Some(item) = self.session.scene.get_item_mut(&item_id) {
                     match handle {
@@ -594,16 +615,29 @@ impl PReferZApp {
                         Handle::ResizeTopLeft
                         | Handle::ResizeTopRight
                         | Handle::ResizeBottomLeft
-                        | Handle::ResizeBottomRight => {
-                            apply_scale_drag(
-                                item,
-                                handle,
-                                start_transform,
-                                start_corners,
-                                mouse_canvas,
-                                free_scale,
-                            );
-                        }
+                        | Handle::ResizeBottomRight => match start_font_size {
+                            // P2：自由文字缩放 = 改字号（等比），transform.scale 保持 1
+                            Some(start_fs) => {
+                                apply_text_scale_drag(
+                                    item,
+                                    handle,
+                                    start_transform,
+                                    start_fs,
+                                    start_corners,
+                                    mouse_canvas,
+                                );
+                            }
+                            None => {
+                                apply_scale_drag(
+                                    item,
+                                    handle,
+                                    start_transform,
+                                    start_corners,
+                                    mouse_canvas,
+                                    free_scale,
+                                );
+                            }
+                        },
                         // 翻转手柄begin_drag 中已即时处理，不会进入拖拽预
                         Handle::FlipH | Handle::FlipV | Handle::None => {}
                         // 线类顶点/段中点begin_drag 中已进入 LineEndpoint 拖拽，不会到达这里
@@ -1092,26 +1126,66 @@ impl PReferZApp {
             DragState::HandleTransform {
                 item_id,
                 start_transform,
+                start_font_size,
                 ..
             } => {
-                // clone new_transform，避免与 undo_stack.push &mut self.session.scene 冲突
-                let new_transform = self.session.scene.get_item(&item_id).map(|it| it.transform);
-                if let Some(new_tf) = new_transform {
-                    if new_tf != start_transform {
-                        let cmd = TransformItem::new(item_id, start_transform, new_tf);
-                        // skip_first_redo=true，因为预览已应用
-                        self.push_cmd(Box::new(cmd));
-                        self.flash(fill(
-                            t(self.lang, T::FlashTransform),
-                            &[
-                                format!("{:.2}", new_tf.scale.x),
-                                format!("{:.2}", new_tf.scale.y),
-                                format!("{:.1}", new_tf.rotation.to_degrees()),
-                            ],
-                        ));
+                if let Some(start_fs) = start_font_size {
+                    // P2 自由文字缩放：预览已把倍率写进 font_size（+ pos 锚点补偿），
+                    // 释放时把「字号 SetTextStyle + 位置 TransformItem」打包成一条
+                    // undo；两者都没变（零位移/被钳在边界）则不记录。
+                    let (new_tf, new_style) = match self.session.scene.get_item(&item_id) {
+                        Some(it) => (it.transform, it.kind.text_style()),
+                        None => (start_transform, None),
+                    };
+                    if let Some(new_style) = new_style {
+                        let mut old_style = new_style;
+                        old_style.font_size = start_fs;
+                        let style_changed = (new_style.font_size - start_fs).abs() > 1e-4;
+                        let tf_changed = new_tf != start_transform;
+                        if style_changed || tf_changed {
+                            let mut cmds: Vec<Box<dyn Command>> = Vec::new();
+                            if style_changed {
+                                cmds.push(Box::new(
+                                    SetTextStyle::new(item_id, old_style, new_style)
+                                        .with_preview_applied(true),
+                                ));
+                            }
+                            if tf_changed {
+                                cmds.push(Box::new(TransformItem::new(
+                                    item_id,
+                                    start_transform,
+                                    new_tf,
+                                )));
+                            }
+                            self.push_cmd(Box::new(MultiCommand::new(cmds)));
+                            self.flash(fill(
+                                t(self.lang, T::FlashFontSize),
+                                &[format!("{:.0}", new_style.font_size)],
+                            ));
+                        }
                     }
+                    self.transform_handles.end_drag();
+                } else {
+                    // clone new_transform，避免与 undo_stack.push &mut self.session.scene 冲突
+                    let new_transform =
+                        self.session.scene.get_item(&item_id).map(|it| it.transform);
+                    if let Some(new_tf) = new_transform {
+                        if new_tf != start_transform {
+                            let cmd = TransformItem::new(item_id, start_transform, new_tf);
+                            // skip_first_redo=true，因为预览已应用
+                            self.push_cmd(Box::new(cmd));
+                            self.flash(fill(
+                                t(self.lang, T::FlashTransform),
+                                &[
+                                    format!("{:.2}", new_tf.scale.x),
+                                    format!("{:.2}", new_tf.scale.y),
+                                    format!("{:.1}", new_tf.rotation.to_degrees()),
+                                ],
+                            ));
+                        }
+                    }
+                    self.transform_handles.end_drag();
                 }
-                self.transform_handles.end_drag();
             }
             DragState::MoveItems {
                 start_transforms,

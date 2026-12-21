@@ -15,6 +15,11 @@ pub const CHART_DEFAULT_SIZE: (f32, f32) = (440.0, 300.0);
 /// 图表默认系列颜色（Excalidraw 蓝色档）。
 pub const CHART_DEFAULT_COLOR: [u8; 4] = [0x19, 0x71, 0xc2, 0xff];
 
+/// 文字字号下限（属性面板步进器与画布缩放手柄共用同一钳制）。
+pub const TEXT_FONT_SIZE_MIN: f32 = 6.0;
+/// 文字字号上限（同上）。
+pub const TEXT_FONT_SIZE_MAX: f32 = 200.0;
+
 /// 端点绑定（plan #5/#14）：线端点钉在目标图形上。
 ///
 /// `target` 为被吸附图形；`anchor` 为端点钉在目标**局部坐标系**的表面点
@@ -902,6 +907,37 @@ impl Item {
     /// 整份写入 Text 样式（plan #1：委托给 [`ItemKind::set_text_style`]）。
     pub fn set_text_style(&mut self, style: TextStyle) {
         self.kind.set_text_style(style);
+    }
+
+    /// 文字尺寸不变量（P2）：`font_size` 是文字视觉大小的**唯一真相源**，Text 的
+    /// `transform.scale` 恒为 `(1, 1)`、`flip_h/flip_v` 恒为 `false`（文字不支持
+    /// 拉伸/镜像）。移改字号走 [`Item::set_text_style`]（`SetTextStyle` 命令），
+    /// 变换手柄只改位置/旋转（`TransformItem` 对 Text 强制忽略 scale/flip）。
+    ///
+    /// 本方法是**旧档迁移**：把历史遗留的 scale 烘焙进字号（旧自由文字渲染公式为
+    /// `font_size × |scale.x|`，故取 `scale.x` 绝对值以保持视觉不变；`scale.y`
+    /// 历史上只作用于边框、从未作用于字形，丢弃），并清掉 flip 位。幂等；
+    /// 非 Text 或本已规范时返回 `false`。
+    pub fn normalize_text_transform(&mut self) -> bool {
+        let ItemKind::Text { font_size, .. } = &mut self.kind else {
+            return false;
+        };
+        let mut changed = false;
+        let sx = self.transform.scale.x.abs();
+        if sx.is_finite() && sx > 1e-4 && (sx - 1.0).abs() > 1e-6 {
+            *font_size *= sx;
+            changed = true;
+        }
+        if self.transform.scale.x != 1.0 || self.transform.scale.y != 1.0 {
+            self.transform.scale = CanvasVector::new(1.0, 1.0);
+            changed = true;
+        }
+        if self.transform.flip_h || self.transform.flip_v {
+            self.transform.flip_h = false;
+            self.transform.flip_v = false;
+            changed = true;
+        }
+        changed
     }
 
     /// 画布点 → item 局部坐标（逆 [`Item::local_to_canvas`]）。退化变换（缩放为 0）
@@ -3781,5 +3817,42 @@ mod tests {
             }
             _ => panic!("expected Freedraw on both"),
         }
+    }
+
+    /// P2 旧档迁移：历史 Text 的 `transform.scale` 烘焙进字号（旧自由文字字形
+    /// 公式 `font_size × |scale.x|`；`scale.y` 只作用于过边框、从未作用于字形，
+    /// 丢弃），清 flip 位；幂等；非 Text 不触碰。
+    #[test]
+    fn normalize_text_transform_bakes_legacy_scale_into_font_size() {
+        let mut text = Item::new_text("hi".to_string(), 10.0, 20.0, 20.0, [255; 4]);
+        text.transform.scale = CanvasVector::new(2.0, 3.0);
+        text.transform.flip_h = true;
+        text.transform.flip_v = true;
+        text.transform.rotation = 0.5;
+        assert!(text.normalize_text_transform());
+        match &text.kind {
+            ItemKind::Text { font_size, .. } => assert_eq!(*font_size, 40.0),
+            _ => panic!("expected Text"),
+        }
+        assert_eq!(text.transform.scale, CanvasVector::new(1.0, 1.0));
+        assert!(!text.transform.flip_h && !text.transform.flip_v);
+        assert_eq!(text.transform.rotation, 0.5, "迁移不得改旋转");
+        assert_eq!(text.transform.pos, CanvasVector::new(10.0, 20.0));
+        assert!(!text.normalize_text_transform(), "第二次调用应无操作");
+
+        // 非 Text 不触碰
+        let mut shape = Item::new_shape(
+            crate::shape::ShapeType::Rectangle,
+            (10.0, 10.0),
+            0.0,
+            0.0,
+            crate::shape::StrokeStyle::default(),
+            None,
+        );
+        shape.transform.scale = CanvasVector::new(2.0, 2.0);
+        shape.transform.flip_h = true;
+        assert!(!shape.normalize_text_transform());
+        assert_eq!(shape.transform.scale, CanvasVector::new(2.0, 2.0));
+        assert!(shape.transform.flip_h);
     }
 }

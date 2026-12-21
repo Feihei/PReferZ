@@ -47,7 +47,8 @@ use preferz_core::{
 // draw_chart_item 的局部坐标变换与图表默认尺寸常量（core 仅在 item 模块导出）。
 use preferz_core::item::{
     classify_link, constrain_drag_to_ratio, elbow_axis_from_anchor, frame_geom_for_ratio,
-    sanitize_link, ItemLocalSpace, LinkTarget, CHART_DEFAULT_SIZE,
+    sanitize_link, ItemLocalSpace, LinkTarget, CHART_DEFAULT_SIZE, TEXT_FONT_SIZE_MAX,
+    TEXT_FONT_SIZE_MIN,
 };
 use preferz_fileio::{DocLock, DocLockError, LockOwner, PrzFile, ViewportMeta};
 use std::collections::HashMap;
@@ -207,6 +208,9 @@ enum DragState {
         start_screen: egui::Pos2,
         start_transform: preferz_core::Transform,
         start_corners: [CanvasPoint; 4],
+        /// 自由文字拖缩放手柄时 = 起始 `font_size`（P2：文字缩放改字号而非
+        /// `transform.scale`，需要它才能算出新字号）；非文字 / 绑定文字 / 旋转 = None。
+        start_font_size: Option<f32>,
     },
     MoveItems {
         start_canvas: CanvasPoint,
@@ -3239,6 +3243,70 @@ fn apply_scale_drag(
     // rotation / flip 不变
 }
 
+/// 自由文字缩放手柄（P2）：**不改 `transform.scale`，改 `font_size`**——字号是
+/// 文字视觉大小的唯一真相源，缩放角手柄只是改字号的一种手势（对齐
+/// Office / Illustrator / Excalidraw 的文本对象）。只支持等比（按对角向量投影
+/// 出标量倍率；`Ctrl` 自由缩放在文字上无效，用户拍板不做拉伸），结果钳到
+/// `[TEXT_FONT_SIZE_MIN, TEXT_FONT_SIZE_MAX]`。
+///
+/// 对角锚点保持画布位置不动：新字号下锚点的局部坐标按 `f = new_fs / start_fs`
+/// 同比例缩放（文字盒尺寸随字号线性变化），再经起始旋转/平移反推补偿后的
+/// `transform.pos`。旋转不变；每帧都从 `start_*` 重算，无累计漂移。
+fn apply_text_scale_drag(
+    item: &mut Item,
+    handle: Handle,
+    start_transform: preferz_core::Transform,
+    start_font_size: f32,
+    start_corners: [CanvasPoint; 4],
+    mouse_canvas: CanvasPoint,
+) {
+    let ItemKind::Text { font_size, .. } = &mut item.kind else {
+        return;
+    };
+    // 起始矩形尺寸由角点距离还原（scale 恒 1、无翻转 → 两相邻边即 base_w/h）
+    let base_w = (start_corners[1] - start_corners[0]).length().max(1.0);
+    let base_h = (start_corners[2] - start_corners[0]).length().max(1.0);
+    // (锚点角下标, 拖拽角下标, 锚点局部坐标)——映射同 `apply_scale_drag`
+    let (anchor_idx, drag_idx, ax, ay) = match handle {
+        Handle::ResizeTopLeft => (3usize, 0usize, base_w, base_h),
+        Handle::ResizeTopRight => (2, 1, 0.0, base_h),
+        Handle::ResizeBottomLeft => (1, 2, base_w, 0.0),
+        Handle::ResizeBottomRight => (0, 3, 0.0, 0.0),
+        _ => return,
+    };
+    let anchor_canvas = start_corners[anchor_idx];
+    let v = start_corners[drag_idx] - anchor_canvas; // 起始对角向量（画布空间，含旋转）
+    let w = mouse_canvas - anchor_canvas;
+    let vv = v.x * v.x + v.y * v.y;
+    let ratio = if vv > 1e-6 {
+        (w.x * v.x + w.y * v.y) / vv
+    } else {
+        1.0
+    };
+    let ratio = if ratio.is_finite() {
+        ratio.max(0.05)
+    } else {
+        1.0
+    };
+    let new_fs = (start_font_size * ratio).clamp(TEXT_FONT_SIZE_MIN, TEXT_FONT_SIZE_MAX);
+    if (new_fs - start_font_size).abs() < 1e-4 {
+        // 未越阈 / 被钳制在边界：保持起始态，避免 pos 浮点残差
+        *font_size = start_font_size;
+        item.transform.pos = start_transform.pos;
+        return;
+    }
+    *font_size = new_fs;
+    // 锚点保持不动：新字号下锚点局部坐标 = (ax, ay) × f，经旋转 + 平移到画布
+    let f = new_fs / start_font_size.max(1e-3);
+    let (sin, cos) = start_transform.rotation.sin_cos();
+    let nx = ax * f;
+    let ny = ay * f;
+    let r_x = cos * nx - sin * ny;
+    let r_y = sin * nx + cos * ny;
+    item.transform.rotation = start_transform.rotation;
+    item.transform.pos = CanvasVector::new(anchor_canvas.x - r_x, anchor_canvas.y - r_y);
+}
+
 /// 旋转手柄：以拖拽前的 4 角点中心为锚点旋转
 ///
 /// 由于 `local_to_canvas` 的旋转绕局部原点（左上角），单纯改 `rotation` 会让图片
@@ -3886,6 +3954,181 @@ mod tests {
         let after = app.session.scene.get_item(&line_id).unwrap();
         assert!(after.start_binding().is_none(), "单独拖线时起点应脱离吸附");
         assert!(after.end_binding().is_none(), "单独拖线时终点应脱离吸附");
+    }
+
+    // ───────── P2：文字字号单一尺寸源（缩放手柄改字号，不改 transform.scale） ─────────
+
+    /// 测试用：带固定 `measured_size` 的自由文本（几何计算不依赖真实字体测量）。
+    fn free_text_with_size(text: &str, font_size: f32, size: (f32, f32)) -> Item {
+        let mut item = Item::new_text(text.to_string(), 100.0, 100.0, font_size, [20, 20, 20, 255]);
+        if let ItemKind::Text { measured_size, .. } = &mut item.kind {
+            *measured_size = Some(size);
+        }
+        item
+    }
+
+    fn test_viewport(app: &mut PReferZApp) {
+        app.session
+            .viewport
+            .set_screen_rect_egui(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            ));
+    }
+
+    fn start_handle_drag(app: &mut PReferZApp, id: ItemId, handle: Handle, font_size: Option<f32>) {
+        let it = app.session.scene.get_item(&id).expect("item 存在");
+        app.drag = DragState::HandleTransform {
+            item_id: id,
+            handle,
+            start_screen: egui::pos2(0.0, 0.0),
+            start_transform: it.transform,
+            start_corners: it.canvas_corners(),
+            start_font_size: font_size,
+        };
+    }
+
+    /// P2：自由文字拖右下角手柄 → 只改 `font_size`（对数倍率），`transform.scale`
+    /// 保持 (1,1)；锚点（左上角 local (0,0)）画布位置不动。
+    #[test]
+    fn text_handle_scale_changes_font_size_not_transform_scale() {
+        let mut app = PReferZApp::new();
+        test_viewport(&mut app);
+        let item = free_text_with_size("Scale me", 20.0, (120.0, 30.0));
+        let id = item.id;
+        app.session.scene.add_item(item);
+        start_handle_drag(&mut app, id, Handle::ResizeBottomRight, Some(20.0));
+
+        // 右下角 (220,130) 拖到 (340,160)：对角向量 ×2
+        let screen = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(340.0, 160.0));
+        app.update_drag_preview(screen, false, false);
+
+        let it = app.session.scene.get_item(&id).unwrap();
+        match &it.kind {
+            ItemKind::Text { font_size, .. } => {
+                assert!((*font_size - 40.0).abs() < 1e-3, "字号应 ×2: {font_size}");
+            }
+            _ => panic!("expected Text"),
+        }
+        assert_eq!(it.transform.scale, CanvasVector::new(1.0, 1.0));
+        // ResizeBottomRight 锚点 = 左上角 (local 0,0) = transform.pos，不动
+        assert_eq!(it.transform.pos, CanvasVector::new(100.0, 100.0));
+    }
+
+    /// P2：旋转文本拖左上角手柄 → 字号 ×1.5、`scale` 仍 (1,1)，旋转后的对角锚点
+    /// （右下角）画布位置保持不动（验证旋转下的 pos 补偿）。
+    #[test]
+    fn rotated_text_handle_scale_keeps_rotated_anchor() {
+        let mut app = PReferZApp::new();
+        test_viewport(&mut app);
+        let mut item = free_text_with_size("Rotate me", 20.0, (120.0, 30.0));
+        item.transform.rotation = 0.7;
+        let id = item.id;
+        app.session.scene.add_item(item);
+
+        let corners = app.session.scene.get_item(&id).unwrap().canvas_corners();
+        let anchor = corners[3]; // ResizeTopLeft 的锚点
+        let v = corners[0] - anchor; // 锚点 → 被拖角
+        let target = CanvasPoint::new(anchor.x + v.x * 1.5, anchor.y + v.y * 1.5);
+        start_handle_drag(&mut app, id, Handle::ResizeTopLeft, Some(20.0));
+        let screen = app.session.viewport.canvas_to_pos2(target);
+        app.update_drag_preview(screen, false, false);
+
+        // 模拟下一帧测量：底座尺寸随字号线性放大（120,30）×1.5 = (180,45)
+        {
+            let it = app.session.scene.get_item_mut(&id).unwrap();
+            if let ItemKind::Text {
+                font_size,
+                measured_size,
+                ..
+            } = &mut it.kind
+            {
+                assert!((*font_size - 30.0).abs() < 1e-3, "字号应 ×1.5: {font_size}");
+                *measured_size = Some((180.0, 45.0));
+            }
+        }
+        let it = app.session.scene.get_item(&id).unwrap();
+        assert_eq!(it.transform.scale, CanvasVector::new(1.0, 1.0));
+        let new_anchor = it.canvas_corners()[3];
+        assert!(
+            (new_anchor - anchor).length() < 0.05,
+            "旋转后锚点应保持不动: {new_anchor:?} vs {anchor:?}"
+        );
+    }
+
+    /// P2：缩放释放入**一条** undo（字号 + pos 补偿）；撤销回原字号/位置，重做回新字号。
+    #[test]
+    fn text_scale_drag_commits_single_undo() {
+        let mut app = PReferZApp::new();
+        test_viewport(&mut app);
+        let item = free_text_with_size("Undo me", 20.0, (120.0, 30.0));
+        let id = item.id;
+        app.session.scene.add_item(item);
+        let start_tf = app.session.scene.get_item(&id).unwrap().transform;
+        start_handle_drag(&mut app, id, Handle::ResizeTopLeft, Some(20.0));
+
+        // 左上角锚点 (220,130)→右下角 (100,100) 的对角向量拖成 ×1.5
+        let anchor = app.session.scene.get_item(&id).unwrap().canvas_corners()[3];
+        let drag = app.session.scene.get_item(&id).unwrap().canvas_corners()[0];
+        let v = drag - anchor;
+        let target = CanvasPoint::new(anchor.x + v.x * 1.5, anchor.y + v.y * 1.5);
+        let screen = app.session.viewport.canvas_to_pos2(target);
+        app.update_drag_preview(screen, false, false);
+        app.end_drag();
+
+        {
+            let it = app.session.scene.get_item(&id).unwrap();
+            match &it.kind {
+                ItemKind::Text { font_size, .. } => assert!((*font_size - 30.0).abs() < 1e-3),
+                _ => panic!("expected Text"),
+            }
+        }
+        assert!(app.session.undo(), "应有一条 undo 记录");
+        {
+            let it = app.session.scene.get_item(&id).unwrap();
+            match &it.kind {
+                ItemKind::Text { font_size, .. } => assert!((*font_size - 20.0).abs() < 1e-4),
+                _ => panic!("expected Text"),
+            }
+            assert_eq!(it.transform, start_tf, "撤销后位置/旋转/scale 全回起始");
+        }
+        assert!(app.session.redo());
+        {
+            let it = app.session.scene.get_item(&id).unwrap();
+            match &it.kind {
+                ItemKind::Text { font_size, .. } => assert!((*font_size - 30.0).abs() < 1e-3),
+                _ => panic!("expected Text"),
+            }
+        }
+    }
+
+    /// P2：字号被钳在 [TEXT_FONT_SIZE_MIN, TEXT_FONT_SIZE_MAX]；拖到上限后
+    /// 状态停在边界（字号 == MAX，scale 仍 1）。
+    #[test]
+    fn text_handle_scale_clamps_font_size() {
+        let mut app = PReferZApp::new();
+        test_viewport(&mut app);
+        let item = free_text_with_size("Clamp", 20.0, (120.0, 30.0));
+        let id = item.id;
+        app.session.scene.add_item(item);
+        start_handle_drag(&mut app, id, Handle::ResizeBottomRight, Some(20.0));
+        // 对角向量拖成 ×50 → 字号应钳到上限
+        let screen = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(100.0 + 120.0 * 50.0, 100.0 + 30.0 * 50.0));
+        app.update_drag_preview(screen, false, false);
+        let it = app.session.scene.get_item(&id).unwrap();
+        match &it.kind {
+            ItemKind::Text { font_size, .. } => {
+                assert_eq!(*font_size, TEXT_FONT_SIZE_MAX, "应钳到字号上限");
+            }
+            _ => panic!("expected Text"),
+        }
+        assert_eq!(it.transform.scale, CanvasVector::new(1.0, 1.0));
     }
 
     // ───────── UI 级事件复现（真 egui Context + 合成 RawInput 驱动完整 App::ui） ─────────

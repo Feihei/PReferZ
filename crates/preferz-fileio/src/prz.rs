@@ -352,7 +352,7 @@ impl PrzFile {
 
                 let transform: Transform = serde_json::from_str(&transform_str)?;
 
-                let item = Item {
+                let mut item = Item {
                     id,
                     kind,
                     transform,
@@ -360,6 +360,10 @@ impl PrzFile {
                     group_id,
                     link,
                 };
+                // P2 迁移：文字以 `font_size` 为唯一尺寸源——把历史 Text 的
+                // `transform.scale` 烘焙进字号并清 flip（等价旧渲染公式
+                // `font_size × |scale.x|`）；非 Text 或无遗留缩放时无副作用。
+                item.normalize_text_transform();
                 // 保留 z（add_item_preserve_z 会推进 next_z）
                 scene.add_item_preserve_z(item);
             }
@@ -1431,6 +1435,39 @@ mod tests {
             ItemKind::Text { color, .. } => assert_eq!(*color, [0xe0, 0x31, 0x31, 255]),
             _ => panic!("expected Text"),
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// P2 旧档迁移：带 `transform.scale` / flip 的旧 Text 读盘后烘焙进字号
+    /// （`font_size × |scale.x|`）、scale 归一 (1,1)、flip 清零；同时再次保存
+    /// 不再带缩放（往返稳定）。
+    #[test]
+    fn legacy_text_scale_migrates_into_font_size_on_load() {
+        let path = tmp_path("legacy_text_scale.prz");
+        let mut scene = Scene::new();
+        let mut text = Item::new_text("legacy".to_string(), 12.0, 34.0, 24.0, [0, 0, 0, 255]);
+        let tid = text.id;
+        text.transform.scale = CanvasVector::new(2.5, 1.0);
+        text.transform.flip_h = true;
+        text.transform.rotation = 0.3;
+        scene.add_item(text);
+        {
+            let mut prz = PrzFile::create(&path).unwrap();
+            prz.save_scene(&scene, &HashMap::new(), ViewportMeta::default())
+                .unwrap();
+        }
+
+        let prz = PrzFile::open(&path).unwrap();
+        let (loaded, _, _) = prz.load_scene().unwrap();
+        let it = loaded.get_item(&tid).expect("text item 保留");
+        match &it.kind {
+            ItemKind::Text { font_size, .. } => assert_eq_float(*font_size, 60.0),
+            _ => panic!("expected Text"),
+        }
+        assert_eq!(it.transform.scale, CanvasVector::new(1.0, 1.0));
+        assert!(!it.transform.flip_h, "flip 应被清掉");
+        assert_eq_float(it.transform.rotation, 0.3);
+        assert_eq!(it.transform.pos, CanvasVector::new(12.0, 34.0));
         let _ = std::fs::remove_file(&path);
     }
 }

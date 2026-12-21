@@ -32,12 +32,12 @@ pub(crate) struct TextLayoutParams {
 ///
 /// - `container_screen_width`：绑定文本传容器屏幕矩形宽（换行宽 = 宽 - 12，下限 20）；
 ///   自由文本（或容器已丢失）传 `None`。
-/// - 绑定文本字号**不**乘自身 scale（容器缩放仅重排）；自由文本乘 `|scale.x|`
-///   （P2 起 Text.scale 恒 1，此项恒等）。
+/// - 字号只来自 `font_size`（P2 单一真相源）：绑定文本 `font_size × zoom`（容器
+///   缩放仅重排，不放大字号）；自由文本同样只是 `font_size × zoom`——文字不再有
+///   `transform.scale` 这一维（缩放通过改字号完成）。
 pub(crate) fn text_layout_params(
     font_size: f32,
     font_family: FontFamily,
-    scale_x: f32,
     zoom: f32,
     container_screen_width: Option<f32>,
 ) -> TextLayoutParams {
@@ -47,7 +47,7 @@ pub(crate) fn text_layout_params(
             wrap: Some((cw - 12.0).max(20.0)),
         },
         None => TextLayoutParams {
-            font_id: text_font_id(font_family, font_size * scale_x.abs() * zoom),
+            font_id: text_font_id(font_family, font_size * zoom),
             wrap: None,
         },
     }
@@ -140,7 +140,6 @@ impl PReferZApp {
         let layout_params = text_layout_params(
             *font_size,
             *font_family,
-            item.transform.scale.x,
             zoom,
             container_screen_rect.map(|r| r.width()),
         );
@@ -171,13 +170,13 @@ impl PReferZApp {
                 )
             }
             // 自由文本（或容器已丢失）：按自身 transform 定位（字号已由
-            // text_layout_params 乘入 |scale.x|）；对齐枚举不生效（单行无框，恒 top-left）。
+            // text_layout_params 乘入 zoom，P2 起字号即全部大小）；对齐枚举不生效
+            //（单行无框，恒 top-left）。
             //
             // 旋转（P1）：`local_to_canvas` 的顺序是 flip/scale（绕局部中点）→ 旋转
             // （绕局部原点）→ 平移到 `transform.pos`，所以字形的局部原点 (0,0) 落在
             // `transform.pos`，绕该点顺时针旋转 `rotation` 即与命中/手柄/边框同一变换。
-            // 不用 `canvas_corners()[0]`：flip 时它是镜像后的角（Text 的 flip 无意义，
-            // P2 会清掉标志；此处按未翻转原点绘制）。
+            // Text 的 scale/flip 已由 P2 不变量固定为 (1,1)/false，无镜像角问题。
             None => {
                 let origin = self
                     .session
