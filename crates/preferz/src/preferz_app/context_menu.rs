@@ -3,10 +3,40 @@
 use super::*;
 
 impl PReferZApp {
+    /// 在屏幕位置 `pos` 打开右键菜单（P0 命中语义）。
+    ///
+    /// - 命中元素：若它（按组扩展后）未完全在选区内，则替换选区为它；弹元素菜单。
+    /// - 命中空白：保留当前选区（对齐 Excalidraw，不因打开菜单丢选区）；弹画布菜单。
+    pub(crate) fn open_context_menu_at(&mut self, pos: egui::Pos2) {
+        let hit_id = interaction::get_item_at(pos, &self.session.scene, &self.session.viewport)
+            .map(|item| item.id);
+        match hit_id {
+            Some(id) => {
+                let hit_ids = self.session.scene.expand_to_groups(&[id]);
+                let fully_selected = hit_ids
+                    .iter()
+                    .all(|hid| self.session.scene.selection.contains(hid));
+                if !fully_selected {
+                    self.session.scene.deselect_all();
+                    for hid in hit_ids {
+                        self.session.scene.select(hid);
+                    }
+                }
+                self.context_menu_kind = ContextMenuKind::Element;
+            }
+            None => {
+                self.context_menu_kind = ContextMenuKind::Canvas;
+            }
+        }
+        self.context_menu_open = true;
+        self.context_menu_pos = pos;
+    }
+
     pub(crate) fn render_context_menu(&mut self, ctx: &egui::Context) {
         let menu_id = egui::Id::unique("context_menu");
         let pos = self.context_menu_pos;
         let has_selection = !self.session.scene.selection.is_empty();
+        let is_element_menu = self.context_menu_kind == ContextMenuKind::Element;
         let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
         let pointer_pos = ctx.input(|i| i.pointer.latest_pos());
 
@@ -126,7 +156,9 @@ impl PReferZApp {
                     );
                     ui.separator();
 
-                    if has_selection {
+                    // 元素菜单才显示选中项操作；画布菜单即使保留选区也不显示
+                    // （对齐 Excalidraw：canvas / element 两套菜单语义）。
+                    if is_element_menu && has_selection {
                         if ui
                             .button(format!("\u{1F4CB} {}", t(self.lang, T::Copy)))
                             .clicked()

@@ -325,6 +325,13 @@ const SNAP_THRESHOLD_PX: f32 = 10.0;
 /// 相对手感一致）。1.1 → 每击 ±10%，从 100% 到 200% 约 8 击。
 const ZOOM_BTN_FACTOR: f32 = 1.1;
 
+/// 右键菜单上下文类型（P0）：右键命中元素 = Element，命中空白 = Canvas。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContextMenuKind {
+    Canvas,
+    Element,
+}
+
 pub struct PReferZApp {
     /// 无头文档会话（Scene + ViewportState + UndoStack），定义在 preferz-core，
     /// UI 与 CLI 共享同一份领域状态与撤销语义。
@@ -342,6 +349,8 @@ pub struct PReferZApp {
     flash_seq: u64,
     context_menu_open: bool,
     context_menu_pos: egui::Pos2,
+    /// 右键菜单上下文类型（P0）：右键命中元素 = Element，命中空白 = Canvas。
+    context_menu_kind: ContextMenuKind,
     texture_cache: HashMap<u64, egui::TextureHandle>,
     /// 灰度纹理缓存（懒生成）。grayscale=true Pixmap 渲染时用此处的纹理
     grayscale_texture_cache: HashMap<u64, egui::TextureHandle>,
@@ -927,6 +936,7 @@ impl PReferZApp {
             zoom_hud_focused: false,
             flash_seq: 0,
             context_menu_open: false,
+            context_menu_kind: ContextMenuKind::Canvas,
             pending_endpoint_binding: None,
             snap_highlight: None,
             context_menu_pos: egui::Pos2::ZERO,
@@ -1988,8 +1998,7 @@ impl eframe::App for PReferZApp {
             // 右键菜单
             if response.clicked_by(egui::PointerButton::Secondary) {
                 if let Some(pos) = response.hover_pos() {
-                    self.context_menu_open = true;
-                    self.context_menu_pos = pos;
+                    self.open_context_menu_at(pos);
                 }
             }
         });
@@ -3202,10 +3211,10 @@ impl PReferZApp {
 
         // 显示右键菜单
         if self.keymap.pressed(Action::ContextMenu, ctx) && !self.context_menu_open {
-            self.context_menu_open = true;
-            self.context_menu_pos = ctx
+            let pos = ctx
                 .input(|i| i.pointer.latest_pos())
                 .unwrap_or_else(|| ctx.content_rect().center());
+            self.open_context_menu_at(pos);
         }
 
         // 取消键：关闭菜单 / 退出颜色采样
@@ -4497,6 +4506,83 @@ mod tests {
             })
             .unwrap();
         assert!(node_h > 60.0, "两行标签节点高应 > 60（实际 {}）", node_h);
+    }
+
+    // ───────── 右键菜单命中语义（P0） ─────────
+
+    fn add_rect_at(app: &mut PReferZApp, x: f32, y: f32) -> ItemId {
+        let it = Item::new_shape(
+            ShapeType::Rectangle,
+            (100.0, 60.0),
+            x,
+            y,
+            StrokeStyle::default(),
+            None,
+        );
+        let id = it.id;
+        app.session.scene.add_item(it);
+        id
+    }
+
+    #[test]
+    fn right_click_element_selects_it_and_opens_element_menu() {
+        let mut app = PReferZApp::new();
+        let a = add_rect_at(&mut app, 0.0, 0.0);
+        let b = add_rect_at(&mut app, 200.0, 0.0);
+        app.session.scene.select(b);
+        // A 的中心：画布 (50, 30)；默认视口 800×600、中心 (400,300)、zoom 1。
+        let pos = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(50.0, 30.0));
+        app.open_context_menu_at(pos);
+        assert!(app.context_menu_open);
+        assert_eq!(app.context_menu_kind, ContextMenuKind::Element);
+        assert!(
+            app.session.scene.selection.contains(&a),
+            "应选中右键命中的元素"
+        );
+        assert!(
+            !app.session.scene.selection.contains(&b),
+            "右键未选中元素应替换原选区"
+        );
+    }
+
+    #[test]
+    fn right_click_empty_opens_canvas_menu_and_keeps_selection() {
+        let mut app = PReferZApp::new();
+        let a = add_rect_at(&mut app, 0.0, 0.0);
+        app.session.scene.select(a);
+        let pos = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(-300.0, -200.0));
+        app.open_context_menu_at(pos);
+        assert_eq!(app.context_menu_kind, ContextMenuKind::Canvas);
+        assert!(
+            app.session.scene.selection.contains(&a),
+            "右键空白不丢选区（对齐 Excalidraw）"
+        );
+    }
+
+    #[test]
+    fn right_click_selected_element_preserves_multi_selection() {
+        let mut app = PReferZApp::new();
+        let a = add_rect_at(&mut app, 0.0, 0.0);
+        let b = add_rect_at(&mut app, 200.0, 0.0);
+        app.session.scene.select(a);
+        app.session.scene.select(b);
+        let pos = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(50.0, 30.0));
+        app.open_context_menu_at(pos);
+        assert_eq!(app.context_menu_kind, ContextMenuKind::Element);
+        assert_eq!(
+            app.session.scene.selection.len(),
+            2,
+            "右键已选中元素保留多选"
+        );
     }
 
     // ───────── 自动保存（plan #5） ─────────
