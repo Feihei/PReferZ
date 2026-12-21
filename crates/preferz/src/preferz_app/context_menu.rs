@@ -209,7 +209,8 @@ impl PReferZApp {
         }
     }
 
-    /// 画布空白处右键菜单：仅保留画布级操作（粘贴 + 视图/模式）。
+    /// 画布空白处右键菜单：只保留画布级操作（粘贴）。
+    /// 视图/模式项已迁到左下 HUD（适应画布）与工具栏开关组（取色器）。
     fn render_canvas_menu_items(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         // 粘贴：与 Ctrl+V 同一分发（应用内缓冲优先，空则回退系统剪贴板图片）
         if ui
@@ -222,48 +223,27 @@ impl PReferZApp {
             self.paste_at_pointer(ctx);
             self.context_menu_open = false;
         }
-        ui.separator();
-        if ui
-            .button(format!("\u{1F50D} {}", t(self.lang, T::FitToCanvas)))
-            .clicked()
-        {
-            self.fit_to_screen();
-            self.context_menu_open = false;
-        }
-        if ui
-            .button(format!("\u{1F504} {}", t(self.lang, T::ResetZoom)))
-            .clicked()
-        {
-            self.session.viewport.reset();
-            self.flash(t(self.lang, T::FlashResetZoom).to_string());
-            self.context_menu_open = false;
-        }
-        ui.separator();
-        // 颜色采样模式（spec §2.2）
-        let picker_label = if self.color_picker_active {
-            format!("\u{1F3A8} {}", t(self.lang, T::ExitColorPicker))
-        } else {
-            format!("\u{1F3A8} {}", t(self.lang, T::ColorPickerMode))
-        };
-        if ui.button(picker_label).clicked() {
-            self.color_picker_active = !self.color_picker_active;
-            self.context_menu_open = false;
-        }
     }
 
     /// 元素右键菜单：仅保留选中项上下文操作。
     /// 结构：剪贴板 | 对象操作 | 链接（单选）| 图片（单图）| 多选批量 | 删除（收底）。
     fn render_element_menu_items(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // —— 剪贴板：剪切 / 复制 / 粘贴（粘贴与 Ctrl+V 同源）——
+        // —— 剪贴板：剪切 / 复制 / 粘贴 / 创建副本（粘贴与 Ctrl+V 同源）——
         if ui
-            .button(format!("\u{2702} {}", t(self.lang, T::Cut)))
+            .button(format!(
+                "\u{2702} {}",
+                self.shortcut_hint(T::Cut, &[Action::Cut])
+            ))
             .clicked()
         {
             self.cut_selected();
             self.context_menu_open = false;
         }
         if ui
-            .button(format!("\u{1F4CB} {}", t(self.lang, T::Copy)))
+            .button(format!(
+                "\u{1F4CB} {}",
+                self.shortcut_hint(T::Copy, &[Action::Copy])
+            ))
             .clicked()
         {
             self.copy_selected();
@@ -279,9 +259,7 @@ impl PReferZApp {
             self.paste_at_pointer(ctx);
             self.context_menu_open = false;
         }
-        ui.separator();
-
-        // —— 对象操作：复制一份 / 编组 / 解组 / 转多段线 / 层级 ——
+        // 创建副本（Ctrl+D）：就地复制并偏移，不经过剪贴板
         if ui
             .button(format!(
                 "\u{1F4D1} {}",
@@ -292,18 +270,34 @@ impl PReferZApp {
             self.duplicate_in_place();
             self.context_menu_open = false;
         }
+        ui.separator();
+
+        // —— 对象操作：编组 / 解组 / 转多段线 / 层级 ——
         // 编组/解组（plan #13）：编组需 ≥2 项；解组需选区内有已编组项
         if self.session.scene.selection.len() >= 2
             && ui
-                .button(format!("\u{1F510} {}", t(self.lang, T::MenuGroup)))
+                .button(format!(
+                    "\u{1F510} {}",
+                    self.shortcut_hint(T::MenuGroup, &[Action::Group])
+                ))
                 .clicked()
         {
             self.group_selected();
             self.context_menu_open = false;
         }
-        if ui
-            .button(format!("\u{1F513} {}", t(self.lang, T::MenuUngroup)))
-            .clicked()
+        let has_grouped = self.session.scene.selection.iter().any(|id| {
+            self.session
+                .scene
+                .get_item(id)
+                .is_some_and(|it| it.group_id.is_some())
+        });
+        if has_grouped
+            && ui
+                .button(format!(
+                    "\u{1F513} {}",
+                    self.shortcut_hint(T::MenuUngroup, &[Action::Ungroup])
+                ))
+                .clicked()
         {
             self.ungroup_selected();
             self.context_menu_open = false;
@@ -332,7 +326,10 @@ impl PReferZApp {
         if ui
             .add_enabled(
                 reorderable,
-                egui::Button::new(format!("\u{23EB} {}", t(self.lang, T::BringToFront))),
+                egui::Button::new(format!(
+                    "\u{23EB} {}",
+                    self.shortcut_hint(T::BringToFront, &[Action::BringToFront])
+                )),
             )
             .clicked()
         {
@@ -342,7 +339,10 @@ impl PReferZApp {
         if ui
             .add_enabled(
                 reorderable,
-                egui::Button::new(format!("\u{2191} {}", t(self.lang, T::MoveForward))),
+                egui::Button::new(format!(
+                    "\u{2191} {}",
+                    self.shortcut_hint(T::MoveForward, &[Action::MoveForward])
+                )),
             )
             .clicked()
         {
@@ -352,7 +352,10 @@ impl PReferZApp {
         if ui
             .add_enabled(
                 reorderable,
-                egui::Button::new(format!("\u{2193} {}", t(self.lang, T::MoveBackward))),
+                egui::Button::new(format!(
+                    "\u{2193} {}",
+                    self.shortcut_hint(T::MoveBackward, &[Action::MoveBackward])
+                )),
             )
             .clicked()
         {
@@ -362,7 +365,10 @@ impl PReferZApp {
         if ui
             .add_enabled(
                 reorderable,
-                egui::Button::new(format!("\u{23EC} {}", t(self.lang, T::SendToBack))),
+                egui::Button::new(format!(
+                    "\u{23EC} {}",
+                    self.shortcut_hint(T::SendToBack, &[Action::SendToBack])
+                )),
             )
             .clicked()
         {
@@ -420,7 +426,10 @@ impl PReferZApp {
                 self.context_menu_open = false;
             }
             if ui
-                .button(format!("\u{1F4CF} {}", t(self.lang, T::CropMode)))
+                .button(format!(
+                    "\u{1F4CF} {}",
+                    self.shortcut_hint(T::CropMode, &[Action::Crop])
+                ))
                 .clicked()
             {
                 self.enter_crop_mode();
@@ -526,7 +535,10 @@ impl PReferZApp {
 
         // —— 破坏性操作收底（对齐 Excalidraw，避免夹在复制/剪切旁误触） ——
         if ui
-            .button(format!("\u{1F5D1} {}", t(self.lang, T::DeleteSelected)))
+            .button(format!(
+                "\u{1F5D1} {}",
+                self.shortcut_hint(T::DeleteSelected, &[Action::DeleteSelected])
+            ))
             .clicked()
         {
             self.delete_selected();

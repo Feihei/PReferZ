@@ -181,7 +181,7 @@ impl PReferZApp {
                             });
                             if has_reorderable {
                                 ui.label(t(lang, T::PropsSectionZOrder));
-                                self.render_zorder_section(ui, lang);
+                                self.render_zorder_section(ui);
                                 ui.separator();
                             }
 
@@ -537,17 +537,21 @@ impl PReferZApp {
     /// 叠放顺序按钮组：上移一层 / 置于顶层 / 下移一层 / 置于底层。
     ///
     /// Frame 不参与（调用前已过滤）。不显示 z 数值（z 是实现细节，对用户无意义）。
-    fn render_zorder_section(&mut self, ui: &mut egui::Ui, lang: Lang) {
+    fn render_zorder_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            const BUTTONS: [(&str, T); 4] = [
-                ("\u{2191}", T::MoveForward),
-                ("\u{23EB}", T::BringToFront),
-                ("\u{2193}", T::MoveBackward),
-                ("\u{23EC}", T::SendToBack),
+            const BUTTONS: [(&str, T, Action); 4] = [
+                ("\u{2191}", T::MoveForward, Action::MoveForward),
+                ("\u{23EB}", T::BringToFront, Action::BringToFront),
+                ("\u{2193}", T::MoveBackward, Action::MoveBackward),
+                ("\u{23EC}", T::SendToBack, Action::SendToBack),
             ];
-            for (icon, key) in BUTTONS {
+            for (icon, key, action) in BUTTONS {
                 let btn = egui::Button::new(icon).min_size(egui::vec2(34.0, 24.0));
-                if ui.add(btn).on_hover_text(t(lang, key)).clicked() {
+                if ui
+                    .add(btn)
+                    .on_hover_text(self.shortcut_hint(key, &[action]))
+                    .clicked()
+                {
                     match key {
                         T::MoveForward => self.move_forward(),
                         T::BringToFront => self.bring_to_front(),

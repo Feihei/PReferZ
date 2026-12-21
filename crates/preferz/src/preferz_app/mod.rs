@@ -2248,7 +2248,7 @@ impl PReferZApp {
     }
 
     /// 悬浮工具栏（左上角固定位置浮层）：9 个绘图工具垂直排列，圆角倒角 + 柔和阴影；
-    /// 其下分隔线接入全局开关组（语言/明暗/默认风格/MCP，2026-10-29 自左下 HUD
+    /// 其下分隔线接入全局开关组（语言/明暗/默认风格/取色器/MCP，2026-10-29 自左下 HUD
     /// 移入）与帮助按钮。缩放仍留在左下 HUD（见 `render_hud`）。
     ///
     /// Excalidraw 风格：`Area` + `Order::Foreground` 悬浮在画布之上，不占位、不推挤
@@ -2382,12 +2382,13 @@ impl PReferZApp {
                         ui.add_space(chrome::TOOL_BTN_GAP);
                     }
                     // —— 全局开关组（2026-10-29 自左下 HUD 移入，置于帮助按钮之上）：
-                    // 语言 / 明暗 / 默认风格 / MCP 桥接。四项与工具按钮同列竖排，
+                    // 语言 / 明暗 / 默认风格 / 取色器 / MCP 桥接。五项与工具按钮同列竖排，
                     // 分隔线区隔工具组；文字说明全部交给悬停提示。
                     ui.separator();
                     self.render_lang_switch(ui);
                     self.render_theme_switch(ui, ctx);
                     self.render_style_switch(ui);
+                    self.render_color_picker_switch(ui);
                     self.render_mcp_switch(ui);
                     // 帮助按钮（plan #25，自右下角 HUD 移入工具栏最下方）：
                     // 与工具按钮同风格，分隔线区隔；spawn 独立实例打开内嵌
@@ -2549,6 +2550,51 @@ impl PReferZApp {
             self.default_style = preset;
             preset.apply_to(&mut self.default_sloppiness, &mut self.default_font_family);
             self.persist_config();
+        }
+    }
+
+    /// 取色器模式开关（侧栏，自右键菜单迁入）：画笔/吸管图标，激活时图标用
+    /// 选中色高亮并在右上角点亮状态点。快捷键 `I`（与菜单/键位同源）。
+    fn render_color_picker_switch(&mut self, ui: &mut egui::Ui) {
+        let active = self.color_picker_active;
+        let hint = t(
+            self.lang,
+            if active {
+                T::ExitColorPicker
+            } else {
+                T::ColorPickerMode
+            },
+        )
+        .to_string();
+        let accent = ui.visuals().selection.stroke.color;
+        let resp = self.sidebar_switch_button(ui, hint, |p, rect, fg, _bg| {
+            let o = rect.center() - egui::vec2(10.0, 10.0);
+            let q = |x: f32, y: f32| o + egui::vec2(x, y);
+            let color = if active { accent } else { fg };
+            // 滴管：尖端 + 管身双线 + 尾部胶头
+            p.line_segment(
+                [q(4.0, 16.0), q(6.5, 13.5)],
+                egui::Stroke::new(1.8_f32, color),
+            );
+            p.line_segment(
+                [q(6.5, 13.5), q(13.0, 7.0)],
+                egui::Stroke::new(1.6_f32, color),
+            );
+            p.line_segment(
+                [q(8.6, 15.6), q(15.1, 9.1)],
+                egui::Stroke::new(1.6_f32, color),
+            );
+            p.line_segment(
+                [q(12.4, 5.2), q(14.8, 7.6)],
+                egui::Stroke::new(2.2_f32, color),
+            );
+            if active {
+                let dot = rect.right_top() + egui::vec2(-4.5, 4.5);
+                p.circle_filled(dot, 3.0, accent);
+            }
+        });
+        if resp.clicked() {
+            self.color_picker_active = !self.color_picker_active;
         }
     }
 
@@ -2751,6 +2797,42 @@ impl PReferZApp {
                                 .clicked()
                             {
                                 self.session.viewport.zoom_center_by(ZOOM_BTN_FACTOR);
+                            }
+                            // 适应画布（Shift+1）：与 −/+ 同款小按钮；四角取景框由
+                            // painter 绘制（内嵌字体无合适字形，手绘风格统一）。
+                            let fit_resp = ui
+                                .scope(|ui| {
+                                    chrome::use_tint_hover(ui);
+                                    ui.add(egui::Button::new("").min_size(egui::vec2(20.0, 18.0)))
+                                })
+                                .inner
+                                .on_hover_text(t(self.lang, T::FitToCanvas));
+                            if ui.is_rect_visible(fit_resp.rect) {
+                                let r = fit_resp.rect.shrink(5.0);
+                                let stroke = egui::Stroke::new(
+                                    1.4_f32,
+                                    ui.style().interact(&fit_resp).text_color(),
+                                );
+                                let l = 3.5_f32;
+                                let p = ui.painter();
+                                for (corner, sx, sy) in [
+                                    (r.left_top(), 1.0_f32, 1.0_f32),
+                                    (r.right_top(), -1.0, 1.0),
+                                    (r.left_bottom(), 1.0, -1.0),
+                                    (r.right_bottom(), -1.0, -1.0),
+                                ] {
+                                    p.line_segment(
+                                        [corner, corner + egui::vec2(sx * l, 0.0)],
+                                        stroke,
+                                    );
+                                    p.line_segment(
+                                        [corner, corner + egui::vec2(0.0, sy * l)],
+                                        stroke,
+                                    );
+                                }
+                            }
+                            if fit_resp.clicked() {
+                                self.fit_to_screen();
                             }
                         });
                     });
