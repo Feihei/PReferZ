@@ -573,7 +573,7 @@ impl RpcDoc for GuiDoc<'_> {
     fn open_path(&mut self, path: &Path) -> Result<usize, String> {
         // 同步加载（SQLite 读 + 图片解码在本线程）：MCP 调用频度低，
         // 换取响应即真实结果的简单语义。
-        let outcome = PrzFile::open(path)
+        let outcome = PrzFile::open_read_only(path)
             .and_then(|prz| prz.load_scene())
             .map_err(|e| format!("open failed: {e}"));
         match outcome {

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use preferz_core::item::{Item, ItemId, ItemKind};
@@ -47,6 +47,46 @@ impl PrzFile {
     pub fn open(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let conn = Connection::open(path)?;
         Self::open_connection(conn, Some(path))
+    }
+
+    /// 只读打开已存在的 `.prz` 文件（ADR-0009 / T4）：加载阶段用
+    /// `SQLITE_OPEN_READ_ONLY` 连接，避免 [`Self::open_connection`] 的旧文件
+    /// 补列迁移（`group_id`/`link`）或 SQLite 日志恢复试图拿写锁而干扰写作窗口。
+    ///
+    /// 旧文件缺列时退回普通 [`Self::open`]（仅缺列时才写，由它就地补列）；
+    /// 非 prz / 损坏文件同样退回普通 open，以得到标准格式错误。
+    /// 文件不存在时直接报错（只读连接不会创建空文件）。
+    pub fn open_read_only(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        // 只读连接上先探列：`group_id`/`link` 都在才走只读路径（不会触发 ALTER）
+        if Self::has_current_columns(&conn).unwrap_or(false) {
+            Self::open_connection(conn, Some(path))
+        } else {
+            // 释放只读连接再退回普通 open（缺列时由它补列；非法文件由它报格式错误）
+            drop(conn);
+            Self::open(path)
+        }
+    }
+
+    /// `items` 表是否已具备当前 schema 的全部可选列（`group_id` / `link`）。
+    /// 非 SQLite / 无 items 表 / 读取出错一律返回 `false`（由调用方退回普通 open）。
+    fn has_current_columns(conn: &Connection) -> rusqlite::Result<bool> {
+        let has_group_id: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = 'group_id'",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_link: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = 'link'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(has_group_id > 0 && has_link > 0)
     }
 
     /// 打开内存中的 `.prz` 字节（plan #25：内嵌帮助文档）。
@@ -1134,6 +1174,95 @@ mod tests {
         assert_eq!(scene.items[0].id, a_id);
         assert_eq!(scene.items[0].group_id, None, "旧文件加载后应未编组");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 只读打开（ADR-0009 / T4）：列完备文件走 SQLITE_OPEN_READ_ONLY，
+    /// 加载不改写文件、连接拒绝任何写入。
+    #[test]
+    fn open_read_only_loads_without_mutating_and_rejects_writes() {
+        let path = tmp_path("ro_ok.prz");
+        let mut scene = Scene::new();
+        scene.add_item(Item::new_text(
+            "只读".to_string(),
+            0.0,
+            0.0,
+            20.0,
+            [30, 30, 30, 255],
+        ));
+        {
+            let mut prz = PrzFile::create(&path).unwrap();
+            prz.save_scene(&scene, &HashMap::new(), ViewportMeta::default())
+                .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let mut prz = PrzFile::open_read_only(&path).unwrap();
+        let (loaded, _images, _vp) = prz.load_scene().unwrap();
+        assert_eq!(loaded.items.len(), 1);
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(before, after, "只读打开 + 加载不得改写文件");
+
+        // 连接确为只读：保存应被 SQLite 拒绝（不是静默写成功）
+        let err = prz
+            .save_scene(&scene, &HashMap::new(), ViewportMeta::default())
+            .expect_err("只读连接上保存应失败");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("readonly")
+                || err.to_string().to_ascii_lowercase().contains("read-only"),
+            "错误应为只读数据库错误，实际: {err}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 旧档缺 group_id / link 列：只读打开退回普通 open，由它就地补列并可加载。
+    #[test]
+    fn open_read_only_falls_back_to_migrate_legacy_columns() {
+        let path = tmp_path("ro_legacy.prz");
+        {
+            let mut prz = PrzFile::create(&path).unwrap();
+            prz.save_scene(&Scene::new(), &HashMap::new(), ViewportMeta::default())
+                .unwrap();
+            // 模拟旧档：去掉 group_id / link 列（SQLite 3.35+ DROP COLUMN）
+            prz.connection
+                .execute_batch(
+                    "ALTER TABLE items DROP COLUMN group_id; ALTER TABLE items DROP COLUMN link;",
+                )
+                .unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            let missing: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('items') WHERE name IN ('group_id','link')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(missing, 0, "前置：旧档应缺两列");
+        }
+
+        let prz = PrzFile::open_read_only(&path).unwrap();
+        let (loaded, _images, _vp) = prz.load_scene().unwrap();
+        assert!(loaded.items.is_empty());
+        drop(prz);
+
+        let conn = Connection::open(&path).unwrap();
+        let present: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('items') WHERE name IN ('group_id','link')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(present, 2, "缺列旧档应回退普通 open 并就地补列");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 只读打开不存在的文件应直接报错，不创建空文件（普通 open 语义不同）。
+    #[test]
+    fn open_read_only_missing_file_does_not_create() {
+        let path = tmp_path("ro_missing.prz");
+        assert!(PrzFile::open_read_only(&path).is_err());
+        assert!(!path.exists(), "只读打开不存在的文件不应创建空文件");
     }
 
     /// 历史版本把线类当成端点吸附目标写进存档（多个连接器共用起点时，

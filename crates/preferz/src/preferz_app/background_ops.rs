@@ -136,7 +136,8 @@ impl BackgroundOps {
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let result = (|| {
-                let prz = PrzFile::open(&path)?;
+                // 加载阶段只读连接（ADR-0009 / T4）：避免旧档补列迁移拿写锁
+                let prz = PrzFile::open_read_only(&path)?;
                 prz.load_scene()
             })();
             let outcome = LoadOutcome {
@@ -157,7 +158,8 @@ impl BackgroundOps {
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let result = (|| {
-                let prz = PrzFile::open(&path)?;
+                // 加载阶段只读连接（ADR-0009 / T4）：避免旧档补列迁移拿写锁
+                let prz = PrzFile::open_read_only(&path)?;
                 prz.load_scene()
             })();
             let outcome = LoadOutcome {
