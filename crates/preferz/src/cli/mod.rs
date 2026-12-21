@@ -12,7 +12,8 @@
 //!
 //! JSONL 协议：stdin 每行一个 JSON 请求 `{"cmd": "...", ...}`，stdout 每行一个
 //! JSON 响应。可选 `req_id`（任意 JSON 值）会原样回显，用于配对请求/响应。
-//! 命令失败只产生 `{"ok": false, ...}`，不退出会话。
+//! 命令失败只产生 `{"ok": false, ...}`，不退出会话。跨进程写锁（ADR-0009）
+//! 被占时，写操作返回结构化 `{"ok": false, "code": "document_busy", ...}`。
 //!
 //! MCP 模式：stdio JSON-RPC，双栈协议——新栈 2026-07-28 无状态 spec 与旧栈
 //! （≤2025-11-25 `initialize` 握手）按请求特征分流；18 个工具与 JSONL 命令
@@ -76,6 +77,10 @@ NOTES:
       (replaces the old get command).
     - select with an empty ids array deselects everything; select_all is a
       convenience wrapper.
+    - The first process that opens a document holds its exclusive write
+      lock. Saving from another process (or to a path locked elsewhere)
+      fails with {\"ok\": false, \"code\": \"document_busy\", \"error\": \"...\"};
+      reopen the file after the holder releases it, or save to a new path.
 
 Send `{\"cmd\":\"ping\"}` to verify the connection.
 ";

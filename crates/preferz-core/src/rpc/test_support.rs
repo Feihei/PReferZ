@@ -4,7 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
-use super::doc::{RpcDoc, RpcImage, ScreenshotReply};
+use super::doc::{RpcDoc, RpcError, RpcImage, ScreenshotReply};
+use crate::rpc::protocol::ERR_DOCUMENT_BUSY;
 use crate::session::Session;
 
 pub(crate) struct TestDoc {
@@ -15,6 +16,8 @@ pub(crate) struct TestDoc {
     pub canned_image: Option<RpcImage>,
     /// screenshot 测试用：预置的截图结果；None 时 capture_screenshot 报错。
     pub canned_screenshot: Option<ScreenshotReply>,
+    /// save 测试用：true 时模拟写锁被占，返回结构化 busy 错误。
+    pub busy_save: bool,
 }
 
 impl TestDoc {
@@ -24,6 +27,7 @@ impl TestDoc {
             path: None,
             canned_image: None,
             canned_screenshot: None,
+            busy_save: false,
         }
     }
 }
@@ -43,25 +47,31 @@ impl RpcDoc for TestDoc {
         self.canned_image = None;
     }
 
-    fn load_image(&mut self, _path: &Path) -> Result<RpcImage, String> {
+    fn load_image(&mut self, _path: &Path) -> Result<RpcImage, RpcError> {
         self.canned_image
             .clone()
-            .ok_or_else(|| "load_image is not available in core tests".to_string())
+            .ok_or_else(|| RpcError::new("load_image is not available in core tests"))
     }
 
-    fn open_path(&mut self, _path: &Path) -> Result<usize, String> {
-        Err("open is not available in core tests".to_string())
+    fn open_path(&mut self, _path: &Path) -> Result<usize, RpcError> {
+        Err(RpcError::new("open is not available in core tests"))
     }
 
-    fn save_path(&mut self, _target: Option<&Path>) -> Result<PathBuf, String> {
-        Err("save is not available in core tests".to_string())
+    fn save_path(&mut self, _target: Option<&Path>) -> Result<PathBuf, RpcError> {
+        if self.busy_save {
+            return Err(RpcError::coded(
+                ERR_DOCUMENT_BUSY,
+                "document is locked by another process",
+            ));
+        }
+        Err(RpcError::new("save is not available in core tests"))
     }
 
-    fn capture_screenshot(&mut self, max_width: Option<u32>) -> Result<ScreenshotReply, String> {
+    fn capture_screenshot(&mut self, max_width: Option<u32>) -> Result<ScreenshotReply, RpcError> {
         let mut shot = self
             .canned_screenshot
             .clone()
-            .ok_or_else(|| "screenshot is not available in core tests".to_string())?;
+            .ok_or_else(|| RpcError::new("screenshot is not available in core tests"))?;
         // max_width 降采样语义与 GUI 实现同源：仅宽度超限时等比缩小。
         if let Some(max_w) = max_width {
             if shot.width > max_w {

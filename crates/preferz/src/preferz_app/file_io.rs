@@ -239,16 +239,9 @@ impl PReferZApp {
     /// 先释放旧文档的锁句柄再尝试：同路径重新获取（如重载）时旧句柄未释放
     /// 会把自己的第二次获取判成 Busy。
     pub(crate) fn acquire_doc_lock(&mut self, path: &Path) {
+        // 先释放旧锁句柄再取新锁（同路径重开不会把自己判成 Busy）
         self.doc_lock = DocLockState::NoDocument;
-        let state = match DocLock::try_acquire_exclusive(path) {
-            Ok(lock) => DocLockState::Writable(lock),
-            Err(DocLockError::Busy { holder }) => DocLockState::ReadOnly { holder },
-            Err(DocLockError::Io(e)) => {
-                log::warn!("获取文档锁失败，按不加锁可写继续: {}: {e}", path.display());
-                DocLockState::Unavailable
-            }
-        };
-        self.doc_lock = state;
+        self.doc_lock = acquire_lock_state(path);
         if let DocLockState::ReadOnly { holder } = &self.doc_lock {
             log::warn!(
                 "文档写锁被另一进程持有，进入只读态: {} ({})",

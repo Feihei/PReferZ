@@ -8,6 +8,40 @@
 //! `use super::*;` 取 mod.rs 的模块级词汇与私有项（子模块可访问父模块私有）。
 use super::*;
 
+use preferz_core::rpc::{RpcError, ERR_DOCUMENT_BUSY};
+
+/// 尝试为路径取得跨进程排他写锁，映射为锁状态（ADR-0009 / T1+T5，GUI 与
+/// headless CLI 共用）。IO 错误降级为 `Unavailable`（不加锁可写，保持旧行为）。
+///
+/// 调用方负责先释放旧锁句柄（旧状态被替换时 Drop 自动释放）。
+pub(crate) fn acquire_lock_state(path: &Path) -> DocLockState {
+    match DocLock::try_acquire_exclusive(path) {
+        Ok(lock) => DocLockState::Writable(lock),
+        Err(DocLockError::Busy { holder }) => DocLockState::ReadOnly { holder },
+        Err(DocLockError::Io(e)) => {
+            log::warn!("获取文档锁失败，按不加锁可写继续: {}: {e}", path.display());
+            DocLockState::Unavailable
+        }
+    }
+}
+
+/// 文档写锁被另一进程持有时的结构化 busy 错误（ADR-0009 / T5）：
+/// `code = document_busy`，提示可等待释放后重开或另存为到其他路径。
+pub(crate) fn document_busy_error(path: &Path, holder: Option<LockOwner>) -> RpcError {
+    let detail = match holder {
+        Some(h) => format!(" ({h})"),
+        None => String::new(),
+    };
+    RpcError::coded(
+        ERR_DOCUMENT_BUSY,
+        format!(
+            "document is locked by another process{detail}: {}; reopen it after the other \
+             process releases the lock, or save to a different path",
+            path.display()
+        ),
+    )
+}
+
 /// 只读态弹窗（同一时刻至多一个）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ReadOnlyPrompt {

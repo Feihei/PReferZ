@@ -7,7 +7,7 @@
 use crate::arrange::{plan_arrange, ArrangeMode};
 use crate::commands::{AddItem, AddItems, ArrangeItems, DeleteItems, MoveItems};
 use crate::item::{ChartType, Item, ItemId, ItemKind};
-use crate::rpc::doc::{RpcDoc, RpcImage};
+use crate::rpc::doc::{RpcDoc, RpcError, RpcImage};
 use crate::rpc::protocol::{self, ok, opt_bool, opt_f32, opt_str, parse_color, req_f32, req_str};
 use crate::scene::Scene;
 use crate::shape::{FontFamily, Sloppiness, StrokeStyle};
@@ -22,11 +22,11 @@ pub fn dispatch(doc: &mut impl RpcDoc, req: &Value) -> Value {
     };
     match run(doc, cmd, req) {
         Ok(data) => ok(cmd, req, data),
-        Err(msg) => protocol::fail(cmd, req, msg),
+        Err(err) => protocol::fail_err(cmd, req, &err),
     }
 }
 
-fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, String> {
+fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, RpcError> {
     match cmd {
         "ping" => Ok(json!({ "pong": true, "version": env!("CARGO_PKG_VERSION") })),
         "version" => Ok(json!({
@@ -50,7 +50,7 @@ fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, String> {
         }
 
         "stats" => Ok(stats(doc)),
-        "list" => list(doc, req),
+        "list" => list(doc, req).map_err(RpcError::from),
 
         "select" => {
             let ids = protocol::opt_ids(req)?.ok_or_else(|| "missing 'ids' array".to_string())?;
@@ -75,18 +75,24 @@ fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, String> {
             Ok(json!({ "selected": 0 }))
         }
 
-        "add_shape" => add_shape(doc, req).map(|id| json!({ "id": id.to_string() })),
-        "add_text" => add_text(doc, req).map(|id| json!({ "id": id.to_string() })),
-        "add_item" => add_item_raw(doc, req).map(|id| json!({ "id": id.to_string() })),
-        "add_mermaid" => add_mermaid(doc, req),
-        "add_chart" => add_chart(doc, req),
+        "add_shape" => add_shape(doc, req)
+            .map(|id| json!({ "id": id.to_string() }))
+            .map_err(RpcError::from),
+        "add_text" => add_text(doc, req)
+            .map(|id| json!({ "id": id.to_string() }))
+            .map_err(RpcError::from),
+        "add_item" => add_item_raw(doc, req)
+            .map(|id| json!({ "id": id.to_string() }))
+            .map_err(RpcError::from),
+        "add_mermaid" => add_mermaid(doc, req).map_err(RpcError::from),
+        "add_chart" => add_chart(doc, req).map_err(RpcError::from),
         "add_image" => add_image(doc, req),
-        "arrange" => arrange(doc, req),
+        "arrange" => arrange(doc, req).map_err(RpcError::from),
 
         "delete" => {
-            let ids = target_ids(doc, req)?;
+            let ids = target_ids(doc, req).map_err(RpcError::from)?;
             if ids.is_empty() {
-                return Err("no ids given and selection is empty".to_string());
+                return Err(RpcError::new("no ids given and selection is empty"));
             }
             let n = ids.len();
             doc.session().push(Box::new(DeleteItems::new(ids)));
@@ -94,14 +100,14 @@ fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, String> {
         }
 
         "move" => {
-            let ids = target_ids(doc, req)?;
+            let ids = target_ids(doc, req).map_err(RpcError::from)?;
             if ids.is_empty() {
-                return Err("no ids given and selection is empty".to_string());
+                return Err(RpcError::new("no ids given and selection is empty"));
             }
             let dx = req_f32(req, "dx")?;
             let dy = req_f32(req, "dy")?;
             if !dx.is_finite() || !dy.is_finite() {
-                return Err("dx/dy must be finite numbers".to_string());
+                return Err(RpcError::new("dx/dy must be finite numbers"));
             }
             let n = ids.len();
             doc.session().push(Box::new(
@@ -119,7 +125,7 @@ fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, String> {
             let max_width = opt_number(req, "max_width")?.map(|v| v as u32);
             if let Some(w) = max_width {
                 if w == 0 {
-                    return Err("max_width must be a positive number".to_string());
+                    return Err(RpcError::new("max_width must be a positive number"));
                 }
             }
             let shot = doc.capture_screenshot(max_width)?;
@@ -130,7 +136,7 @@ fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, String> {
             }))
         }
 
-        other => Err(format!("unknown command '{other}'")),
+        other => Err(RpcError::new(format!("unknown command '{other}'"))),
     }
 }
 
@@ -506,12 +512,12 @@ fn add_chart(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, String> {
 /// - `w` / `h`：显示尺寸（画布 px）。默认原始尺寸；只给其一按宽高比推另一维。
 ///
 /// 解码由宿主 [`RpcDoc::load_image`] 同步完成；item 创建走 AddItem undo 通道。
-fn add_image(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, String> {
+fn add_image(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, RpcError> {
     let path = req_str(req, "path")?;
     let img: RpcImage = doc.load_image(std::path::Path::new(path))?;
     let (ow, oh) = (img.width as f32, img.height as f32);
     if !(ow > 0.0 && oh > 0.0) {
-        return Err("decoded image has invalid dimensions".to_string());
+        return Err(RpcError::new("decoded image has invalid dimensions"));
     }
     // w/h 缺省语义：都缺 = 原始尺寸；只给其一 = 按宽高比推另一维。
     let w_req = opt_number(req, "w")?;
@@ -523,7 +529,7 @@ fn add_image(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, String> {
         (None, None) => (ow, oh),
     };
     if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
-        return Err("w/h must be finite positive numbers".to_string());
+        return Err(RpcError::new("w/h must be finite positive numbers"));
     }
     let x = opt_f32(req, "x", 0.0)?;
     let y = opt_f32(req, "y", 0.0)?;
@@ -729,8 +735,23 @@ mod tests {
         let mut doc = TestDoc::new();
         let r = handle(&mut doc, json!({"cmd": "open", "path": "x.prz"}));
         assert!(!r["ok"].as_bool().unwrap());
+        // 普通错误不带 code 字段（保持旧响应形状）
+        assert!(r.get("code").is_none(), "{r}");
         let r = handle(&mut doc, json!({"cmd": "save"}));
         assert!(!r["ok"].as_bool().unwrap());
+        assert!(r.get("code").is_none(), "{r}");
+    }
+
+    /// 结构化错误码透传：RpcDoc 返回带 code 的 RpcError 时，失败响应带
+    /// `"code"` 字段（ADR-0009 / T5 busy 错误）。
+    #[test]
+    fn coded_doc_error_surfaces_code_field() {
+        let mut doc = TestDoc::new();
+        doc.busy_save = true;
+        let r = handle(&mut doc, json!({"cmd": "save"}));
+        assert!(!r["ok"].as_bool().unwrap());
+        assert_eq!(r["code"], crate::rpc::ERR_DOCUMENT_BUSY, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("locked"), "{r}");
     }
 
     #[test]

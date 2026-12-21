@@ -39,7 +39,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use egui::{ColorImage, Context};
-use preferz_core::rpc::{handle_message, RpcDoc, RpcImage, ScreenshotReply};
+use preferz_core::rpc::{handle_message, RpcDoc, RpcError, RpcImage, ScreenshotReply};
 use preferz_fileio::{PrzFile, ViewportMeta};
 use serde_json::{json, Value};
 
@@ -549,28 +549,11 @@ impl RpcDoc for GuiDoc<'_> {
     }
 
     fn reset(&mut self) {
-        // 与 reset_canvas 同语义的同步版（无 flash / 无视口 reset 以外的
-        // ctx 交互；视口同样归位，与「新建画布」一致）。
-        self.app.session = Session::new();
-        self.app.texture_cache.clear();
-        self.app.grayscale_texture_cache.clear();
-        self.app.image_data_cache.clear();
-        self.app.rgba_pixel_cache.clear();
-        self.app.rgba_size_cache.clear();
-        self.app.current_file = None;
-        self.app.dirty = false;
-        self.app.crop_mode = None;
-        self.app.editing_text = None;
-        self.app.color_picker_active = false;
-        self.app.color_sample = None;
-        self.app.pending_save_prompt = None;
-        self.app.pending_autosave_restore = None;
-        self.app.restoring_from_autosave = None;
-        self.app.autosave_dirty_since = None;
-        self.app.session.viewport.reset();
+        // 与 GUI「新建画布」完全同语义（含释放当前文档写锁、清只读/同步态）。
+        self.app.reset_canvas(&self.ctx);
     }
 
-    fn open_path(&mut self, path: &Path) -> Result<usize, String> {
+    fn open_path(&mut self, path: &Path) -> Result<usize, RpcError> {
         // 同步加载（SQLite 读 + 图片解码在本线程）：MCP 调用频度低，
         // 换取响应即真实结果的简单语义。
         let outcome = PrzFile::open_read_only(path)
@@ -596,20 +579,42 @@ impl RpcDoc for GuiDoc<'_> {
                         result: Err(e.clone()),
                     },
                 );
-                Err(e)
+                Err(RpcError::new(e))
             }
         }
     }
 
-    fn save_path(&mut self, target: Option<&Path>) -> Result<PathBuf, String> {
+    fn save_path(&mut self, target: Option<&Path>) -> Result<PathBuf, RpcError> {
         let target_path = match target {
             Some(p) => p.to_path_buf(),
             None => self
                 .app
                 .current_file
                 .clone()
-                .ok_or_else(|| "no current file; pass a path to save".to_string())?,
+                .ok_or_else(|| RpcError::new("no current file; pass a path to save"))?,
         };
+        // 写锁仲裁（ADR-0009 / T5）：只读窗口不能写回同一文档；另存为/新文档
+        // 先取目标路径的排他锁，被占则结构化 busy 拒绝（不覆盖对方）。
+        let same_doc = self.app.current_file.as_deref() == Some(target_path.as_path());
+        if same_doc {
+            if let DocLockState::ReadOnly { holder } = &self.app.doc_lock {
+                return Err(document_busy_error(&target_path, *holder));
+            }
+        }
+        let holds_target_lock = matches!(
+            &self.app.doc_lock,
+            DocLockState::Writable(lock) if lock.doc_path() == target_path.as_path()
+        );
+        // 锁文件不可用的降级态按旧行为直接写（同 GUI 保存路径）
+        let degraded = same_doc && matches!(&self.app.doc_lock, DocLockState::Unavailable);
+        let mut new_lock = None;
+        if !holds_target_lock && !degraded {
+            let state = acquire_lock_state(&target_path);
+            if let DocLockState::ReadOnly { holder } = &state {
+                return Err(document_busy_error(&target_path, *holder));
+            }
+            new_lock = Some(state);
+        }
         // 同 start_save_common 的图片收集（key 转字符串以匹配 sqlar name）。
         let mut images: HashMap<String, Vec<u8>> = HashMap::new();
         for item in &self.app.session.scene.items {
@@ -627,15 +632,18 @@ impl RpcDoc for GuiDoc<'_> {
         // 同后台保存的连接策略：文件已存在则接管，否则新建初始化 schema。
         let result = (|| {
             let mut prz = if target_path.exists() {
-                PrzFile::open(&target_path).map_err(|e| format!("open failed: {e}"))?
+                PrzFile::open(&target_path)
+                    .map_err(|e| RpcError::new(format!("open failed: {e}")))?
             } else {
-                PrzFile::create(&target_path).map_err(|e| format!("create failed: {e}"))?
+                PrzFile::create(&target_path)
+                    .map_err(|e| RpcError::new(format!("create failed: {e}")))?
             };
             prz.save_scene(&self.app.session.scene, &images, viewport)
-                .map_err(|e| format!("save failed: {e}"))
+                .map_err(|e| RpcError::new(format!("save failed: {e}")))
         })();
         match result {
             Ok(()) => {
+                let prev_current = self.app.current_file.clone();
                 self.app.flash(fill(
                     t(self.app.lang, T::FlashSaved),
                     &[target_path.display().to_string()],
@@ -643,13 +651,28 @@ impl RpcDoc for GuiDoc<'_> {
                 self.app.current_file = Some(target_path.clone());
                 self.app.dirty = false;
                 self.app.autosave_dirty_since = None;
+                // 另存为/新文档成功：写锁切到新文档，只读态与跟随同步态复位
+                if let Some(state) = new_lock {
+                    self.app.doc_lock = state;
+                    self.app.readonly_prompt = ReadOnlyPrompt::None;
+                    self.app.readonly_notice_seen = None;
+                }
+                self.app.doc_sync.reset();
+                self.app.doc_disk_sig = DiskSig::of(&target_path);
                 remove_stale_autosave(&target_path);
+                // 另存为换了路径：旧文档的本窗口只读草稿不再有意义
+                if let Some(prev) = prev_current
+                    .as_deref()
+                    .filter(|p| *p != target_path.as_path())
+                {
+                    let _ = std::fs::remove_file(readonly_autosave_path_for(prev));
+                }
                 Ok(target_path)
             }
             Err(e) => {
                 self.app.flash(fill(
                     t(self.app.lang, T::FlashSaveFailed),
-                    std::slice::from_ref(&e),
+                    std::slice::from_ref(&e.message),
                 ));
                 Err(e)
             }
@@ -660,9 +683,11 @@ impl RpcDoc for GuiDoc<'_> {
     /// （纹理 + bytes/rgba/size 三缓存），但不在宿主里创建 item——由
     /// dispatch 的 add_image 走 AddItem undo 通道创建。MCP 调用频度低，
     /// 同步解码可接受（open_path 同语义）。
-    fn load_image(&mut self, path: &Path) -> Result<RpcImage, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("read image failed: {e}"))?;
-        let img = image::load_from_memory(&bytes).map_err(|e| format!("decode failed: {e}"))?;
+    fn load_image(&mut self, path: &Path) -> Result<RpcImage, RpcError> {
+        let bytes =
+            std::fs::read(path).map_err(|e| RpcError::new(format!("read image failed: {e}")))?;
+        let img = image::load_from_memory(&bytes)
+            .map_err(|e| RpcError::new(format!("decode failed: {e}")))?;
         let (width, height) = img.dimensions();
         let rgba = img.to_rgba8().into_vec();
 
@@ -690,12 +715,11 @@ impl RpcDoc for GuiDoc<'_> {
     /// 同步 capture 契约下无法实现：截图回图要等渲染完成后的回调才到达。
     /// 真实截图请求由 `poll_mcp` 截获走两拍异步（MCP `tools/call`
     /// 框架）；裸 JSONL `{"cmd":"screenshot"}` 会落到这里，结构化报错指路。
-    fn capture_screenshot(&mut self, _max_width: Option<u32>) -> Result<ScreenshotReply, String> {
-        Err(
+    fn capture_screenshot(&mut self, _max_width: Option<u32>) -> Result<ScreenshotReply, RpcError> {
+        Err(RpcError::new(
             "screenshot is only available via the MCP 'screenshot' tool \
-             (tools/call framing)"
-                .to_string(),
-        )
+             (tools/call framing)",
+        ))
     }
 }
 
@@ -1651,5 +1675,124 @@ mod tests {
         assert_eq!(frame["id"], 43);
         assert_eq!(frame["result"]["isError"], true);
         assert_eq!(frame["result"]["content"][0]["text"], "boom");
+    }
+
+    // ───────── 跨进程写锁：MCP save 路径（ADR-0009 / T5） ─────────
+
+    /// GUI 窗口经 MCP `save` 同样受写锁仲裁：只读窗口写回同一文档返回结构化
+    /// busy；另存为到被占路径被拒；另存为新路径成功并切换写锁；`new` 释放锁。
+    #[test]
+    fn gui_doc_save_respects_document_lock() {
+        use preferz_core::rpc::ERR_DOCUMENT_BUSY;
+
+        let dir = std::env::temp_dir().join(format!(
+            "preferz-gui-mcp-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc_a = dir.join("a.prz");
+        let doc_b = dir.join("b.prz");
+        let doc_c = dir.join("c.prz");
+        for p in [&doc_a, &doc_b] {
+            let mut prz = PrzFile::create(p).unwrap();
+            prz.save_scene(
+                &Scene::new(),
+                &HashMap::new(),
+                ViewportMeta {
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                    zoom: 1.0,
+                },
+            )
+            .unwrap();
+        }
+
+        // 另一个持有者占住 b.prz（模拟第三个窗口）
+        let b_lock = DocLock::try_acquire_exclusive(&doc_b).expect("b 写锁应可取得");
+
+        let mut owner = PReferZApp::new();
+        let ctx = egui::Context::default();
+        {
+            let mut doc = GuiDoc {
+                app: &mut owner,
+                ctx: ctx.clone(),
+            };
+            doc.open_path(&doc_a).unwrap();
+        }
+        assert!(
+            matches!(owner.doc_lock, DocLockState::Writable(_)),
+            "先开 GUI 窗口应持排他写锁"
+        );
+
+        let mut viewer = PReferZApp::new();
+        let vctx = egui::Context::default();
+        {
+            let mut doc = GuiDoc {
+                app: &mut viewer,
+                ctx: vctx.clone(),
+            };
+            doc.open_path(&doc_a).unwrap();
+        }
+        assert!(
+            matches!(viewer.doc_lock, DocLockState::ReadOnly { .. }),
+            "后开 GUI 窗口应进入只读态"
+        );
+
+        let before_b = std::fs::read(&doc_b).unwrap();
+        {
+            let mut doc = GuiDoc {
+                app: &mut viewer,
+                ctx: vctx.clone(),
+            };
+            // 只读窗口写回当前文档 → 结构化 busy
+            let err = doc.save_path(None).unwrap_err();
+            assert_eq!(err.code, Some(ERR_DOCUMENT_BUSY), "{err:?}");
+            // 另存为到被占的 b.prz → busy，且不覆盖目标文件
+            let err = doc.save_path(Some(&doc_b)).unwrap_err();
+            assert_eq!(err.code, Some(ERR_DOCUMENT_BUSY), "{err:?}");
+        }
+        assert_eq!(std::fs::read(&doc_b).unwrap(), before_b);
+        assert!(matches!(viewer.doc_lock, DocLockState::ReadOnly { .. }));
+
+        // 另存为到新路径 c.prz → 成功，写锁切到 c，只读态复位
+        {
+            let mut doc = GuiDoc {
+                app: &mut viewer,
+                ctx: vctx.clone(),
+            };
+            doc.save_path(Some(&doc_c)).unwrap();
+        }
+        assert!(
+            matches!(&viewer.doc_lock, DocLockState::Writable(lock) if lock.doc_path() == doc_c.as_path()),
+            "另存为成功后应持新路径写锁"
+        );
+        assert_eq!(viewer.current_file, Some(doc_c.clone()));
+        assert!(matches!(viewer.readonly_prompt, ReadOnlyPrompt::None));
+
+        // MCP `new` 走 reset_canvas：释放写锁
+        {
+            let mut doc = GuiDoc {
+                app: &mut owner,
+                ctx: ctx.clone(),
+            };
+            doc.reset();
+        }
+        assert!(matches!(owner.doc_lock, DocLockState::NoDocument));
+        let again = DocLock::try_acquire_exclusive(&doc_a);
+        assert!(
+            again.is_ok(),
+            "reset 后 a.prz 写锁应已释放: {:?}",
+            again.err().map(|e| e.to_string())
+        );
+        drop(again);
+
+        drop(b_lock);
+        drop(owner);
+        drop(viewer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

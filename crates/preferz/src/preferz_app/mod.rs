@@ -81,7 +81,7 @@ mod svg_export;
 mod text_edit;
 mod update_check;
 pub(crate) use doc_sync::DocSyncState;
-pub(crate) use readonly::{DiskSig, ReadOnlyPrompt};
+pub(crate) use readonly::{acquire_lock_state, document_busy_error, DiskSig, ReadOnlyPrompt};
 pub(crate) use update_check::UpdateStatus;
 
 /// 画布压力测试（手动 `--ignored` 运行，只测 CPU 两段：run_ui + tessellate）。

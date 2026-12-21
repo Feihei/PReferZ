@@ -4,6 +4,54 @@ use std::path::{Path, PathBuf};
 
 use crate::session::Session;
 
+/// RPC 层的结构化错误：稳定错误码 + 人类可读消息（ADR-0009 / T5）。
+///
+/// `code` 是协议稳定字面量（如 [`crate::rpc::ERR_DOCUMENT_BUSY`]），agent 可
+/// 据此分支处理；`None` 表示普通错误，失败响应保持旧形状（只有 `error`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcError {
+    pub code: Option<&'static str>,
+    pub message: String,
+}
+
+impl RpcError {
+    /// 普通错误（无稳定错误码）。
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+        }
+    }
+
+    /// 带稳定错误码的结构化错误。
+    pub fn coded(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code: Some(code),
+            message: message.into(),
+        }
+    }
+}
+
+impl From<String> for RpcError {
+    fn from(message: String) -> Self {
+        Self::new(message)
+    }
+}
+
+impl From<&str> for RpcError {
+    fn from(message: &str) -> Self {
+        Self::new(message.to_string())
+    }
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RpcError {}
+
 /// 一次图片资产加载的结果：宿主分配的纹理句柄 + 解码出的尺寸。
 ///
 /// `texture_id` 是宿主侧的资产键（GUI = egui 纹理 + 四张缓存的键，
@@ -47,17 +95,18 @@ pub trait RpcDoc {
     /// 读取并解码一张图片资产（同步；MCP 调用频度低，与 open 同语义）。
     /// 实现方负责把字节保存在可持久化的资产缓存里（保存时写 sqlar）。
     /// 解码 / 读文件失败返回结构化错误。
-    fn load_image(&mut self, path: &Path) -> Result<RpcImage, String>;
+    fn load_image(&mut self, path: &Path) -> Result<RpcImage, RpcError>;
 
     /// 打开 `.prz`：加载场景、图片字节与视口状态并替换当前会话；
     /// 返回元素数。实现方负责纹理/图片资产接线（GUI 侧）或字节保真（CLI 侧）。
-    fn open_path(&mut self, path: &Path) -> Result<usize, String>;
+    fn open_path(&mut self, path: &Path) -> Result<usize, RpcError>;
 
     /// 保存。`None` = 存回当前文件（从未保存过则报错，要求显式路径）；
     /// `Some(p)` 且与当前路径不同 = 另存为。返回实际保存路径。
-    fn save_path(&mut self, target: Option<&Path>) -> Result<PathBuf, String>;
+    /// 写锁被另一进程持有时返回 `code = document_busy` 的结构化错误（ADR-0009）。
+    fn save_path(&mut self, target: Option<&Path>) -> Result<PathBuf, RpcError>;
 
     /// 截取当前视口为 PNG。渲染依赖宿主（GUI = egui 窗口截图；headless 无
     /// 渲染器恒报错）。`max_width`（可选）：输出宽度上限，超出按比例降采样。
-    fn capture_screenshot(&mut self, max_width: Option<u32>) -> Result<ScreenshotReply, String>;
+    fn capture_screenshot(&mut self, max_width: Option<u32>) -> Result<ScreenshotReply, RpcError>;
 }

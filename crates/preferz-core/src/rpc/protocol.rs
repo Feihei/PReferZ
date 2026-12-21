@@ -11,7 +11,12 @@
 //! 单条命令失败不杀死会话，agent 可在下一条命令中恢复。
 
 use crate::item::ItemId;
+use crate::rpc::doc::RpcError;
 use serde_json::{json, Value};
+
+/// 结构化错误码：目标文档的跨进程写锁被另一进程持有（ADR-0009 / T5）。
+/// 写操作（save / 换路径保存）在只读宿主上返回该码，agent 可据此改走另存为。
+pub const ERR_DOCUMENT_BUSY: &str = "document_busy";
 
 /// 构造成功响应：把 `data`（对象）与 ok/cmd/回显 id 合并。
 pub fn ok(cmd: &str, req: &Value, data: Value) -> Value {
@@ -32,6 +37,22 @@ pub fn fail(cmd: &str, req: &Value, error: impl Into<String>) -> Value {
         json!({ "ok": false, "cmd": cmd, "error": error.into() }),
         req,
     )
+}
+
+/// 构造带稳定错误码的失败响应：`{"ok": false, "cmd", "code": "<code>", "error": "<msg>"}`。
+pub fn fail_coded(cmd: &str, req: &Value, code: &str, error: impl Into<String>) -> Value {
+    attach_id(
+        json!({ "ok": false, "cmd": cmd, "code": code, "error": error.into() }),
+        req,
+    )
+}
+
+/// 由 [`RpcError`] 构造失败响应：带 `code` 时附加 `"code"` 字段，否则保持旧形状。
+pub fn fail_err(cmd: &str, req: &Value, err: &RpcError) -> Value {
+    match err.code {
+        Some(code) => fail_coded(cmd, req, code, err.message.clone()),
+        None => fail(cmd, req, err.message.clone()),
+    }
 }
 
 /// 把请求中的可选 `req_id` 原样带回响应（agent 用它配对请求 / 响应）。
