@@ -2373,3 +2373,72 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   logo、思源黑体 + 851 手写体字形与多字号混排渲染、TextEdit 单行垂直居中/像素网格吸附、
   文字密集文档缩放与字号量化手感、MCP `screenshot` 回图、离屏导出（PNG/SVG）与预览、
   `.prz` 打开/保存/内嵌 help 加载。
+
+---
+
+## 多进程同文档防护：先开者持写权 + 后开软只读 + 跟随同步（ADR-0009，2026-12-21）
+
+> 决策见 [`adr/0009-multiprocess-same-document-readonly.md`](adr/0009-multiprocess-same-document-readonly.md)
+> （`fbe018e` 落文档）。背景：两个 PReferZ 进程打开同一 `.prz` 时没有任何保护，
+> `save_scene` 事务内全量重写后写者静默覆盖先写者，`.prz.autosave` 也被两进程互踩。
+> 方案：写权归先开者（OS advisory 锁），后开者**软只读**（本地可编辑、保存被拦）并对
+> 磁盘变化跟随同步；headless/MCP 同仲裁；保存前再用磁盘签名兜底。分 T1–T6 实施：
+> `b193c63` → `514d043` → `692a85f` → `55eeb95` → `95f772f` → `1910489`。
+
+- **T1 边车锁基础**（`b193c63`）：`preferz-fileio/src/doc_lock.rs` 新增 `DocLock`
+  （`std::fs::File::try_lock` 排他 / `try_lock_shared` 共享，零新依赖），锁文件为同目录
+  `foo.prz.lock`，**不锁 `.prz` 本体**（Windows `LockFileEx` 是强制锁，跨句柄锁整文件
+  可能卡死 SQLite 读写）；锁文件内容只写 `pid` / `since` 用于提示文案，是否持锁只看 OS
+  锁本身，**任何代码都不删锁文件**（删锁 = 破坏锁）。Windows 上排他锁会挡住对锁文件的
+  读取，`holder` 退化为 `None`，调用方准备通用文案。锁句柄由 App 会话级持有
+  （`DocLockState { NoDocument, Writable, ReadOnly{holder}, Unavailable }`）——
+  当前保存每次重开连接，挂连接上等于没锁；崩溃由 OS 自动释放，无陈旧锁清理。
+- **T2 后开软只读 UI**（`514d043`）：新增 `preferz_app/readonly.rs`——顶部只读横幅
+  （文案 +「另存为 / 重新检测」）、打开时一次性提示、`Ctrl+S` 拦截弹窗三选一
+  （另存为 / 放弃改动 / 重新检测）；只读期间本地仍可编辑，但写不回原文件。对方释放锁后
+  「重新检测」就地升级可写；若只读期间磁盘已变且本地 dirty，先弹升级门控（重新加载 /
+  另存为），不得直接保存覆盖对方最后一次写入。`acquire_doc_lock` **先释放旧锁再取新锁**
+  （修复同路径重载把自己判成 Busy）。只读窗口的草稿 autosave 写 pid 区分的边车
+  `.prz.ro-autosave-<pid>`，`newer_autosave_for` 只认规范 `.autosave`，不认只读草稿
+  （两窗口互不踩）。i18n 中英键补齐（英文表无 CJK 单测把关）。
+- **T3 跟随同步**（`692a85f`）：只读窗口镜像磁盘——`DiskSig` = mtime + size + SQLite
+  文件头 offset 24 的 4 字节 change counter（大端；给 FAT/网络盘 2s mtime 粒度兜底）。
+  1s 轮询节流 + 窗口获焦即时补查，`ctx.request_repaint_after` 安排空闲唤醒（空闲窗口不
+  出帧则轮询不会发生）；候选签名连续两次一致且间隔 ≥250ms 防抖才触发。后台走独立
+  `sync_load_rx` 通道（不占进度条），失败（如 `SQLITE_BUSY`）退避 1s、不破坏当前画面；
+  干净窗口自动重载，dirty 弹三选一（重新加载 / 另存为 / 稍后，稍后记住当前签名直到磁盘
+  再变）；保留当前视口、选中项按 UUID 过滤保留、清 undo 栈、**保持只读不自动升级**；
+  重载基线取触发时签名防止加载期间再变漏更新；拖拽/文本编辑进行中延后到空闲帧应用。
+- **T4 只读打开**（`55eeb95`）：`PrzFile::open_read_only` 用
+  `SQLITE_OPEN_READ_ONLY | URI | NO_MUTEX`；先探 `items` 表是否已有 `group_id` / `link`
+  列，齐备才走只读连接，缺列旧档 / 非 prz 文件退回普通 `open`（仅缺列时才补列写入），
+  文件不存在直接报错不建空文件。GUI 加载、跟随重载、GUI MCP open、headless 加载统一走
+  只读加载；保存仍走普通连接。连接上再 `save_scene` 被 SQLite 以 readonly 拒绝（单测钉死）。
+- **T5 headless / MCP 同仲裁**（`95f772f`）：rpc 层新增 `RpcError { code, message }`，
+  失败响应带稳定 `"code"` 字段（普通错误保持旧形状）；`ERR_DOCUMENT_BUSY = "document_busy"`。
+  `CliDoc` 打开即取排他写锁并持有到 `new` / 切文档 / 进程退出，被占→只读态（读命令照常
+  放行；`save` 写回当前文档或另存为到被占路径返回结构化 busy、不覆盖不改写文件）；另存为
+  新路径先取目标锁、成功后才切锁；保存改每次重开连接（去掉常驻 `PrzFile` 字段）。GUI 侧
+  `GuiDoc::save_path` 同仲裁（只读窗口写回 busy、另存为先取目标锁、成功后切锁并复位只读
+  / 同步态），`GuiDoc::reset` 改调 `reset_canvas`（补上释放写锁）；`acquire_lock_state`
+  / `document_busy_error` 抽到 `readonly.rs` 共用。**备注**：会话持锁模型下写者持排他锁
+  期间共享锁必不可得，故只读观察者不额外持共享锁，读盘走 `SQLITE_OPEN_READ_ONLY`。
+- **T6 保存前磁盘签名兜底**（`1910489`）：写回当前文档前比对 `DiskSig` 与基线（打开 /
+  上次保存 / 跟随重载 / autosave 恢复时记录）。GUI `save_file` 命中变化弹 `SaveConflict`
+  三选一「覆盖保存 / 另存为 / 放弃并重载」（覆盖绕过校验直接保存；重载取消挂在保存流程上
+  的关闭/新建请求；Esc 取消并清 `pending_save_prompt`；其它弹窗打开时隐藏保存提示避免
+  叠窗）；保存成功后基线推进到新写入文件。headless `save` 与 GUI MCP `save_path` 命中返回
+  结构化 `ERR_DOCUMENT_CHANGED = "document_changed"`（提示重开或另存为）；基线缺失（未知）
+  不拦截。兜住锁覆盖不到的路径：git checkout、云同步、绕过锁的外部改写与锁失效。
+- **测试**：各阶段新增单测覆盖同进程双句柄互斥/释放再获、共享锁兼容、busy 不破坏
+  holder 提示、双窗口只读/升级/门控、跟随同步防抖/失败退避/脏提示 snooze、change
+  counter 读取、只读打开拒绝保存与缺列回退、headless 只读 + busy + 另存为切锁、GUI MCP
+  锁仲裁、保存冲突弹窗与基线推进、CLI/GuiDoc 外部修改拒写与恢复。
+- **质量门**：`cargo fmt --all --check` 通过、`clippy --workspace --all-targets -D warnings`
+  零告警、`cargo test --workspace` 全绿（preferz 197 / main 4 / mcp 8 / core 278 /
+  fileio 23）。
+- **已人工复验**（2026-12-21，Feihei）：双开同一 `.prz`——后开者只读横幅与一次性提示、
+  `Ctrl+S` 拦截三选一弹窗、只读编辑后另存为/放弃/升级路径；先开者保存后只读窗口自动刷新
+  并保留视口与选中；只读窗口 dirty 时不被静默重载而是弹三选一；先开者退出后「重新检测」
+  升级可写；两进程 autosave 互不覆盖；外部改写后保存触发「覆盖保存 / 另存为 / 放弃并重载」
+  三选一弹窗行为正确。
