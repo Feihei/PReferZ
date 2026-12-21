@@ -2023,7 +2023,9 @@ impl eframe::App for PReferZApp {
                 if let Some(pos) = pointer_pos {
                     let selected = self.selected_items_snapshot();
                     // 多选时只支持统一移动，不检测单独手柄（手柄不可见却有 hover 会造成混乱）
-                    if selected.len() == 1 {
+                    // 裁剪模式下变换手柄隐藏（见 render_scene），同样不更新 hover，改由
+                    // crop_hover_cursor 负责裁剪角点的缩放光标。
+                    if selected.len() == 1 && self.crop_mode.is_none() {
                         self.transform_handles.update_hover(
                             pos,
                             &self.session.scene,
@@ -2033,16 +2035,24 @@ impl eframe::App for PReferZApp {
                     } else {
                         self.transform_handles.hover_handle = Handle::None;
                     }
+                    let crop_cursor = self.crop_hover_cursor(pos);
                     let cursor = if over_link_badge {
                         egui::CursorIcon::PointingHand
+                    } else if let Some(c) = crop_cursor {
+                        c
                     } else {
                         match self.transform_handles.hover_handle {
-                            Handle::ResizeTopLeft | Handle::ResizeBottomRight => {
-                                egui::CursorIcon::ResizeNorthEast
-                            }
-                            Handle::ResizeTopRight | Handle::ResizeBottomLeft => {
-                                egui::CursorIcon::ResizeNorthWest
-                            }
+                            Handle::ResizeTopLeft
+                            | Handle::ResizeTopRight
+                            | Handle::ResizeBottomLeft
+                            | Handle::ResizeBottomRight => match selected.first() {
+                                Some(item) => resize_handle_cursor(
+                                    item,
+                                    self.transform_handles.hover_handle,
+                                    &self.session.viewport,
+                                ),
+                                None => egui::CursorIcon::Default,
+                            },
                             Handle::Rotate => egui::CursorIcon::Grab,
                             Handle::Endpoint(_) | Handle::SegmentMid(_) => egui::CursorIcon::Grab,
                             Handle::ElbowSegment(_) => egui::CursorIcon::Grab,
@@ -3317,6 +3327,39 @@ fn apply_text_scale_drag(
     let r_y = sin * nx + cos * ny;
     item.transform.rotation = start_transform.rotation;
     item.transform.pos = CanvasVector::new(anchor_canvas.x - r_x, anchor_canvas.y - r_y);
+}
+
+/// 角点缩放光标：按**屏幕空间**的对角线方向在 ↖↘ / ↗↙ 之间选。
+///
+/// 规则：角点与对角点构成的屏幕向量 `dx*dy >= 0` → 左上-右下对角线（↖↘，
+/// `ResizeNorthWest`）；否则为右上-左下（↗↙，`ResizeNorthEast`）。这样既修掉
+/// 此前 NE/NW 写反的镜像问题，也自动适配旋转后的元素（视觉方位与局部角点标签
+/// 不再一致）。
+fn diagonal_resize_cursor(corner: egui::Pos2, opposite: egui::Pos2) -> egui::CursorIcon {
+    if (opposite.x - corner.x) * (opposite.y - corner.y) >= 0.0 {
+        egui::CursorIcon::ResizeNorthWest
+    } else {
+        egui::CursorIcon::ResizeNorthEast
+    }
+}
+
+/// 变换手柄的缩放光标（`Resize*` 角点；其余手柄返回 `Default` 交由调用方兜底）。
+///
+/// `item.canvas_corners()` 顺序为 `[TL, TR, BL, BR]`，与 `TransformHandles` 的
+/// 角点句柄一一对应；取被 hover 角点与其对角点的屏幕位置算对角线方向。
+fn resize_handle_cursor(item: &Item, handle: Handle, viewport: &ViewportState) -> egui::CursorIcon {
+    let corners = item.canvas_corners();
+    let (i, j) = match handle {
+        Handle::ResizeTopLeft => (0, 3),
+        Handle::ResizeTopRight => (1, 2),
+        Handle::ResizeBottomLeft => (2, 1),
+        Handle::ResizeBottomRight => (3, 0),
+        _ => return egui::CursorIcon::Default,
+    };
+    diagonal_resize_cursor(
+        viewport.canvas_to_pos2(corners[i]),
+        viewport.canvas_to_pos2(corners[j]),
+    )
 }
 
 /// 旋转手柄：以拖拽前的 4 角点中心为锚点旋转
@@ -6332,5 +6375,85 @@ mod tests {
         assert!(app.perform_undo());
         assert!(!follows(&app));
         assert_eq!(size(&app), square);
+    }
+
+    // ───────── 缩放光标方向（按屏幕对角线，而非局部角点标签） ─────────
+
+    #[test]
+    fn resize_cursor_follows_screen_diagonal_and_rotation() {
+        let (mut app, id) = app_with_rect((10.0, 10.0), (120.0, 80.0));
+        test_viewport(&mut app);
+        let viewport = app.session.viewport.clone();
+        let item = app.session.scene.get_item(&id).unwrap().clone();
+        use egui::CursorIcon::{ResizeNorthEast, ResizeNorthWest};
+
+        // 轴对齐：左上/右下 → ↖↘（ResizeNorthWest），右上/左下 → ↗↙（ResizeNorthEast）
+        assert_eq!(
+            resize_handle_cursor(&item, Handle::ResizeTopLeft, &viewport),
+            ResizeNorthWest
+        );
+        assert_eq!(
+            resize_handle_cursor(&item, Handle::ResizeBottomRight, &viewport),
+            ResizeNorthWest
+        );
+        assert_eq!(
+            resize_handle_cursor(&item, Handle::ResizeTopRight, &viewport),
+            ResizeNorthEast
+        );
+        assert_eq!(
+            resize_handle_cursor(&item, Handle::ResizeBottomLeft, &viewport),
+            ResizeNorthEast
+        );
+
+        // 旋转 90°：局部 TopLeft 跑到屏幕右上 → 光标跟着视觉方位换成 ↗↙
+        let mut rotated = item.clone();
+        rotated.transform.rotation = std::f32::consts::FRAC_PI_2;
+        assert_eq!(
+            resize_handle_cursor(&rotated, Handle::ResizeTopLeft, &viewport),
+            ResizeNorthEast
+        );
+        assert_eq!(
+            resize_handle_cursor(&rotated, Handle::ResizeTopRight, &viewport),
+            ResizeNorthWest
+        );
+    }
+
+    #[test]
+    fn crop_corner_cursor_matches_screen_diagonal() {
+        let mut app = PReferZApp::new();
+        let item = Item::new_pixmap(1, None, (200, 100), 10.0, 20.0, 1.0, 1.0);
+        let id = item.id;
+        app.session.scene.add_item(item);
+        app.session.scene.select(id);
+        test_viewport(&mut app);
+        app.enter_crop_mode();
+        assert!(app.crop_mode.is_some());
+
+        let cursor_at = |app: &PReferZApp, which: usize| {
+            let crop = app.crop_mode.as_ref().unwrap();
+            let item = app.session.scene.get_item(&crop.item_id).unwrap();
+            let quad = item.crop_corners(crop.rect).unwrap();
+            let pos = app.session.viewport.canvas_to_pos2(quad[which]);
+            app.crop_hover_cursor(pos)
+        };
+        use egui::CursorIcon::{ResizeNorthEast, ResizeNorthWest};
+        // 角点顺序 TL → TR → BR → BL
+        assert_eq!(cursor_at(&app, 0), Some(ResizeNorthWest));
+        assert_eq!(cursor_at(&app, 1), Some(ResizeNorthEast));
+        assert_eq!(cursor_at(&app, 2), Some(ResizeNorthWest));
+        assert_eq!(cursor_at(&app, 3), Some(ResizeNorthEast));
+
+        // 非手柄位置不返回缩放光标
+        assert_eq!(app.crop_hover_cursor(egui::pos2(400.0, 300.0)), None);
+
+        // 旋转 90°：裁剪框随图旋转，光标按屏幕视觉对角线选
+        app.session
+            .scene
+            .get_item_mut(&id)
+            .unwrap()
+            .transform
+            .rotation = std::f32::consts::FRAC_PI_2;
+        assert_eq!(cursor_at(&app, 0), Some(ResizeNorthEast));
+        assert_eq!(cursor_at(&app, 1), Some(ResizeNorthWest));
     }
 }

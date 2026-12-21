@@ -854,6 +854,27 @@ impl PReferZApp {
         None
     }
 
+    /// 裁剪角点悬停时的缩放光标（未命中返回 `None`）。
+    ///
+    /// 按**屏幕空间**的对角线方向选 ↖↘ / ↗↙：裁剪框随图片旋转后，局部角点标签
+    /// （TopLeft 等）与视觉方位不再对应，不能按标签硬编码方向。
+    pub(crate) fn crop_hover_cursor(&self, screen_pos: egui::Pos2) -> Option<egui::CursorIcon> {
+        let handle = self.crop_handle_hit_test(screen_pos)?;
+        let crop_state = self.crop_mode.as_ref()?;
+        let item = self.session.scene.get_item(&crop_state.item_id)?;
+        let quad = item
+            .crop_corners(crop_state.rect)?
+            .map(|p| self.session.viewport.canvas_to_pos2(p));
+        // crop_corners 角点顺序：TL → TR → BR → BL
+        let (i, j) = match handle {
+            CropHandle::TopLeft => (0, 2),
+            CropHandle::TopRight => (1, 3),
+            CropHandle::BottomRight => (2, 0),
+            CropHandle::BottomLeft => (3, 1),
+        };
+        Some(diagonal_resize_cursor(quad[i], quad[j]))
+    }
+
     /// 拖拽裁剪手柄时更新 crop 矩形（屏幕坐标 → 原图像素坐标）。
     pub(crate) fn update_crop_drag(&mut self, screen_pos: egui::Pos2, handle: CropHandle) {
         // 先取一份 crop_state，避免 &mut self.crop_mode 与 &self.session.scene 借用冲突
