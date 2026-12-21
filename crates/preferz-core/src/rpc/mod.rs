@@ -21,7 +21,7 @@ mod tools;
 pub use dispatch::dispatch;
 pub use doc::{RpcDoc, RpcError, RpcImage, ScreenshotReply};
 pub use mcp::{handle_message, PROTOCOL_VERSION};
-pub use protocol::ERR_DOCUMENT_BUSY;
+pub use protocol::{ERR_DOCUMENT_BUSY, ERR_DOCUMENT_CHANGED};
 pub use tools::tools_list_result;
 
 /// 测试专用：内存版 [`RpcDoc`]（core 无法依赖 preferz-fileio，open/save 不可用）。

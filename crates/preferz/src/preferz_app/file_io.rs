@@ -156,6 +156,8 @@ impl PReferZApp {
                 // 恢复的内容尚未写回原文件 → 视作未保存（dirty）。
                 match self.restoring_from_autosave.take() {
                     Some(orig) => {
+                        // 记录恢复时刻原文件签名（T6：之后原文件再被外部改写仍能拦住）
+                        self.doc_disk_sig = DiskSig::of(&orig);
                         self.current_file = Some(orig);
                         self.dirty = true;
                     }
@@ -197,7 +199,8 @@ impl PReferZApp {
     }
 
     /// 保存到当前文件；若没有则调用 save_file_as 弹出对话框。
-    /// 只读态（写锁被另一窗口持有）下拦截保存，弹三选一（ADR-0009 / T2）。
+    /// 只读态（写锁被另一窗口持有）下拦截保存，弹三选一（ADR-0009 / T2）；
+    /// 打开后磁盘被外部改写时先弹保存冲突三选一（ADR-0009 / T6）。
     pub(crate) fn save_file(&mut self, ctx: &egui::Context) {
         if self.is_read_only() {
             self.readonly_prompt = ReadOnlyPrompt::SaveBlocked;
@@ -205,10 +208,21 @@ impl PReferZApp {
             return;
         }
         if let Some(path) = self.current_file.clone() {
+            if self.disk_changed_since_open(&path) {
+                self.readonly_prompt = ReadOnlyPrompt::SaveConflict;
+                ctx.request_repaint();
+                return;
+            }
             self.start_save(ctx, path);
         } else {
             self.save_file_as(ctx);
         }
+    }
+
+    /// 保存前兜底校验（ADR-0009 / T6）：当前文档磁盘签名相对基线是否已变化
+    /// （外部修改、云同步、锁失效等）。基线缺失时视为未知、不拦截。
+    pub(crate) fn disk_changed_since_open(&self, path: &Path) -> bool {
+        disk_changed_since(self.doc_disk_sig.as_ref(), path)
     }
 
     /// 另存为：弹出对话框选择路径

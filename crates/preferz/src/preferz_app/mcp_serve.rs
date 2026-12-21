@@ -601,6 +601,11 @@ impl RpcDoc for GuiDoc<'_> {
                 return Err(document_busy_error(&target_path, *holder));
             }
         }
+        // 保存前兜底校验（ADR-0009 / T6）：写回当前文档前对比磁盘签名，
+        // 外部修改命中则结构化 `document_changed`（不覆盖对方写入）。
+        if same_doc && self.app.disk_changed_since_open(&target_path) {
+            return Err(document_changed_error(&target_path));
+        }
         let holds_target_lock = matches!(
             &self.app.doc_lock,
             DocLockState::Writable(lock) if lock.doc_path() == target_path.as_path()
@@ -1793,6 +1798,92 @@ mod tests {
         drop(b_lock);
         drop(owner);
         drop(viewer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GUI MCP `save` 同样走保存前磁盘签名兜底（ADR-0009 / T6）：外部改写后
+    /// 写回当前文档返回结构化 `document_changed` 且不改写磁盘；另存为新路径后恢复。
+    #[test]
+    fn gui_doc_save_detects_external_disk_change() {
+        use preferz_core::rpc::ERR_DOCUMENT_CHANGED;
+
+        let dir = std::env::temp_dir().join(format!(
+            "preferz-gui-mcp-t6-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc_a = dir.join("a.prz");
+        let doc_c = dir.join("c.prz");
+        {
+            let mut prz = PrzFile::create(&doc_a).unwrap();
+            prz.save_scene(
+                &Scene::new(),
+                &HashMap::new(),
+                ViewportMeta {
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                    zoom: 1.0,
+                },
+            )
+            .unwrap();
+        }
+
+        let mut app = PReferZApp::new();
+        let ctx = egui::Context::default();
+        {
+            let mut doc = GuiDoc {
+                app: &mut app,
+                ctx: ctx.clone(),
+            };
+            doc.open_path(&doc_a).unwrap();
+        }
+        assert!(matches!(app.doc_lock, DocLockState::Writable(_)));
+
+        // 模拟外部修改：绕过本窗口直接重写文件
+        {
+            let mut prz = PrzFile::open(&doc_a).unwrap();
+            prz.save_scene(
+                &Scene::new(),
+                &HashMap::new(),
+                ViewportMeta {
+                    pan_x: 7.0,
+                    pan_y: 0.0,
+                    zoom: 1.0,
+                },
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(&doc_a).unwrap();
+        {
+            let mut doc = GuiDoc {
+                app: &mut app,
+                ctx: ctx.clone(),
+            };
+            let err = doc.save_path(None).unwrap_err();
+            assert_eq!(err.code, Some(ERR_DOCUMENT_CHANGED), "{err:?}");
+        }
+        assert_eq!(
+            std::fs::read(&doc_a).unwrap(),
+            before,
+            "命中兜底校验不得改写磁盘"
+        );
+
+        // 另存为到新路径 → 成功；基线切到新文件后可正常保存
+        {
+            let mut doc = GuiDoc {
+                app: &mut app,
+                ctx: ctx.clone(),
+            };
+            doc.save_path(Some(&doc_c)).unwrap();
+            doc.save_path(None).unwrap();
+        }
+        assert_eq!(app.current_file, Some(doc_c.clone()));
+
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

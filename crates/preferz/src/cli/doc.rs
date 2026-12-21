@@ -19,7 +19,10 @@ use preferz_core::spaces::CanvasVector;
 use preferz_core::{Session, ViewportState};
 use preferz_fileio::{PrzFile, ViewportMeta};
 
-use crate::preferz_app::{acquire_lock_state, document_busy_error, DocLockState};
+use crate::preferz_app::{
+    acquire_lock_state, disk_changed_since, document_busy_error, document_changed_error, DiskSig,
+    DocLockState,
+};
 
 pub(crate) struct CliDoc {
     /// 领域会话：场景 + 视口 + undo 栈（preferz-core L1）。
@@ -31,6 +34,8 @@ pub(crate) struct CliDoc {
     path: Option<PathBuf>,
     /// 当前文档的跨进程写锁状态（ADR-0009 / T5）；`Writable` 持句柄到切文档。
     doc_lock: DocLockState,
+    /// 打开 / 上次保存时的磁盘签名基线（ADR-0009 / T6 保存前兜底校验）。
+    doc_disk_sig: Option<DiskSig>,
 }
 
 impl Default for CliDoc {
@@ -46,6 +51,7 @@ impl CliDoc {
             images: HashMap::new(),
             path: None,
             doc_lock: DocLockState::NoDocument,
+            doc_disk_sig: None,
         }
     }
 
@@ -59,6 +65,7 @@ impl CliDoc {
         self.images.clear();
         self.path = None;
         self.doc_lock = DocLockState::NoDocument;
+        self.doc_disk_sig = None;
     }
 
     /// 打开 `.prz`：加载场景、图片字节与视口状态；替换当前会话并尝试取得写锁。
@@ -83,6 +90,8 @@ impl CliDoc {
         self.session = Session::with_loaded(scene, viewport);
         self.images = images;
         self.path = Some(path.to_path_buf());
+        // 记录打开完成时的磁盘签名基线（ADR-0009 / T6）
+        self.doc_disk_sig = DiskSig::of(path);
 
         // 写锁仲裁（ADR-0009 / T5）：先释放旧文档锁，再为新文档试排他锁。
         // 被另一进程持有时进入只读态：读命令照常，save 返回结构化 busy。
@@ -125,6 +134,10 @@ impl CliDoc {
             if let DocLockState::ReadOnly { holder } = &self.doc_lock {
                 return Err(document_busy_error(&target_path, *holder));
             }
+            // 保存前兜底校验（ADR-0009 / T6）：打开后磁盘被外部改写则拒绝覆盖
+            if disk_changed_since(self.doc_disk_sig.as_ref(), &target_path) {
+                return Err(document_changed_error(&target_path));
+            }
         }
         let holds_target_lock = matches!(
             &self.doc_lock,
@@ -161,6 +174,8 @@ impl CliDoc {
             self.doc_lock = state;
         }
         self.path = Some(target_path.clone());
+        // 基线推进到刚写入的文件（T6 兜底校验）
+        self.doc_disk_sig = DiskSig::of(&target_path);
         Ok(target_path)
     }
 
@@ -233,7 +248,8 @@ impl RpcDoc for CliDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use preferz_core::rpc::{dispatch, ERR_DOCUMENT_BUSY};
+    use preferz_core::rpc::{dispatch, ERR_DOCUMENT_BUSY, ERR_DOCUMENT_CHANGED};
+    use preferz_core::Scene;
     use preferz_fileio::DocLock;
     use serde_json::json;
 
@@ -401,6 +417,64 @@ mod tests {
         drop(c);
         drop(b);
         drop(a);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 打开后磁盘被外部改写：写回当前文档返回结构化 `document_changed`
+    /// （不覆盖外部修改）；另存为新路径 / 重新 open 后恢复正常（ADR-0009 / T6）。
+    #[test]
+    fn save_after_external_change_requires_reopen_or_save_as() {
+        let dir = tmp_dir("changed");
+        let doc_path = dir.join("board.prz");
+        let doc_new = dir.join("copy.prz");
+        seed_prz(&doc_path);
+
+        let mut doc = CliDoc::new();
+        let r = open(&mut doc, &doc_path);
+        assert_eq!(r["ok"], true, "{r}");
+        // 模拟外部修改（绕过边车锁直接重写文件，如 git checkout / 云同步）
+        {
+            let mut prz = PrzFile::open(&doc_path).unwrap();
+            prz.save_scene(
+                &Scene::new(),
+                &HashMap::new(),
+                ViewportMeta {
+                    pan_x: 5.0,
+                    pan_y: 5.0,
+                    zoom: 1.5,
+                },
+            )
+            .unwrap();
+        }
+        assert_ne!(DiskSig::of(&doc_path), doc.doc_disk_sig);
+
+        let before = std::fs::read(&doc_path).unwrap();
+        let r = dispatch(&mut doc, &json!({"cmd": "save"}));
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(r["code"], ERR_DOCUMENT_CHANGED, "{r}");
+        assert_eq!(
+            std::fs::read(&doc_path).unwrap(),
+            before,
+            "命中兜底校验不得改写磁盘"
+        );
+
+        // 另存为到新路径允许（保留本地版本），基线切到新文件后可正常保存
+        let r = dispatch(
+            &mut doc,
+            &json!({"cmd": "save", "path": doc_new.to_string_lossy()}),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        let r = dispatch(&mut doc, &json!({"cmd": "save"}));
+        assert_eq!(r["ok"], true, "{r}");
+
+        // 另一个会话重新打开原文件（载入最新内容）后可以正常保存
+        let mut fresh = CliDoc::new();
+        assert_eq!(open(&mut fresh, &doc_path)["ok"], true);
+        let r = dispatch(&mut fresh, &json!({"cmd": "save"}));
+        assert_eq!(r["ok"], true, "{r}");
+
+        drop(fresh);
+        drop(doc);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -81,6 +81,9 @@ NOTES:
       lock. Saving from another process (or to a path locked elsewhere)
       fails with {\"ok\": false, \"code\": \"document_busy\", \"error\": \"...\"};
       reopen the file after the holder releases it, or save to a new path.
+    - Saving over the current file also checks its on-disk signature; if
+      the file changed externally since it was opened, save fails with
+      {\"code\": \"document_changed\"} — reopen it or save to a new path.
 
 Send `{\"cmd\":\"ping\"}` to verify the connection.
 ";

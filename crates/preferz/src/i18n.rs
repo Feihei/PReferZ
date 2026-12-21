@@ -506,6 +506,15 @@ pub enum T {
     DocSyncLater,
     /// flash：只读窗口已自动同步到磁盘最新内容。
     FlashDocSynced,
+    // ── 保存前磁盘签名校验兜底（ADR-0009 / T6）──
+    /// 弹窗标题：打开后文件被外部修改。
+    SaveConflictTitle,
+    /// 弹窗正文：保存会覆盖磁盘上的外部修改。
+    SaveConflictBody,
+    /// 「覆盖保存」按钮。
+    SaveConflictOverwrite,
+    /// 「放弃并重载」按钮（丢弃本地改动并载入磁盘内容）。
+    SaveConflictReload,
 }
 
 /// 查表翻译。未命中的 key 返回 debug 字符串（开发期易发现遗漏）。
@@ -890,6 +899,12 @@ fn translate_en(key: T) -> &'static str {
         }
         T::DocSyncLater => "Later",
         T::FlashDocSynced => "Updated to the latest content",
+        T::SaveConflictTitle => "File changed on disk",
+        T::SaveConflictBody => {
+            "This file was modified on disk after it was opened here (by another program, sync, or version control). Overwrite it with your version, Save As to keep a copy, or Discard && Reload to load the disk content."
+        }
+        T::SaveConflictOverwrite => "Overwrite",
+        T::SaveConflictReload => "Discard && Reload",
     }
 }
 
@@ -1261,6 +1276,12 @@ fn translate_zh(key: T) -> &'static str {
         }
         T::DocSyncLater => "稍后",
         T::FlashDocSynced => "已同步到最新内容",
+        T::SaveConflictTitle => "文件已被外部修改",
+        T::SaveConflictBody => {
+            "该文件在本窗口打开后已被外部修改（其他程序、同步工具或版本控制）。可选择：覆盖保存（用本窗口内容覆盖磁盘）、另存为（保留你的版本）或放弃并重载（丢弃本地改动并载入磁盘内容）。"
+        }
+        T::SaveConflictOverwrite => "覆盖保存",
+        T::SaveConflictReload => "放弃并重载",
     }
 }
 

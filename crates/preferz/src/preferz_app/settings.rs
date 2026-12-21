@@ -9,6 +9,10 @@ impl PReferZApp {
         if self.pending_save_prompt.is_none() {
             return;
         }
+        // 另一弹窗（只读态 / 保存冲突 T6）开着时先隐藏保存提示，避免双层弹窗
+        if self.readonly_prompt != ReadOnlyPrompt::None {
+            return;
+        }
         // 保存进行中：等待完成（poll_background 会自动执pending action
         if self.bg_ops.save_rx.is_some() {
             return;

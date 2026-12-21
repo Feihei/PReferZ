@@ -18,6 +18,10 @@ use serde_json::{json, Value};
 /// 写操作（save / 换路径保存）在只读宿主上返回该码，agent 可据此改走另存为。
 pub const ERR_DOCUMENT_BUSY: &str = "document_busy";
 
+/// 结构化错误码：文档磁盘内容在打开/上次保存后被外部改写（ADR-0009 / T6）。
+/// 保存前 mtime+size+change counter 兜底校验命中时返回，agent 可据此重开或另存为。
+pub const ERR_DOCUMENT_CHANGED: &str = "document_changed";
+
 /// 构造成功响应：把 `data`（对象）与 ok/cmd/回显 id 合并。
 pub fn ok(cmd: &str, req: &Value, data: Value) -> Value {
     let mut resp = json!({ "ok": true, "cmd": cmd });

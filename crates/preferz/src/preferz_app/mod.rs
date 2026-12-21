@@ -81,7 +81,10 @@ mod svg_export;
 mod text_edit;
 mod update_check;
 pub(crate) use doc_sync::DocSyncState;
-pub(crate) use readonly::{acquire_lock_state, document_busy_error, DiskSig, ReadOnlyPrompt};
+pub(crate) use readonly::{
+    acquire_lock_state, disk_changed_since, document_busy_error, document_changed_error, DiskSig,
+    ReadOnlyPrompt,
+};
 pub(crate) use update_check::UpdateStatus;
 
 /// 画布压力测试（手动 `--ignored` 运行，只测 CPU 两段：run_ui + tessellate）。
@@ -1299,6 +1302,8 @@ impl PReferZApp {
                         }
                         // 保存落盘后当前文档为写作态（不再是只读镜像），复位同步态
                         self.doc_sync.reset();
+                        // 保存成功：磁盘签名基线推进到刚写入的文件（T6 兜底校验）
+                        self.doc_disk_sig = DiskSig::of(&outcome.path);
                         // 保存成功，原文件已落盘：清掉过期的备份旁车
                         remove_stale_autosave(&outcome.path);
                         // 另存为换了路径：旧文档的本窗口只读草稿不再有意义
@@ -5159,6 +5164,99 @@ mod tests {
 
         drop(owner);
         drop(viewer);
+        let _ = std::fs::remove_file(DocLock::lock_path_for(&doc));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ───────── 保存前磁盘签名兜底校验（ADR-0009 / T6） ─────────
+
+    /// 打开后磁盘被外部改写 → `save_file` 弹 SaveConflict 且不启动保存；
+    /// 覆盖路径保存成功后基线推进到新签名，后续保存不再误报。
+    #[test]
+    fn save_conflict_prompt_on_external_disk_change_and_overwrite() {
+        let dir = std::env::temp_dir().join(format!("pz_t6_conflict_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("doc.prz");
+        {
+            let mut prz = PrzFile::create(&doc).unwrap();
+            prz.save_scene(
+                &Scene::new(),
+                &HashMap::new(),
+                ViewportMeta {
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                    zoom: 1.0,
+                },
+            )
+            .unwrap();
+        }
+
+        let mut app = PReferZApp::new();
+        let ctx = egui::Context::default();
+        app.acquire_doc_lock(&doc);
+        app.current_file = Some(doc.clone());
+        app.doc_disk_sig = DiskSig::of(&doc);
+        app.dirty = true;
+        assert!(
+            !app.disk_changed_since_open(&doc),
+            "刚打开未改动时不应报磁盘变化"
+        );
+
+        // 模拟外部修改：绕过本窗口直接重写文件（git checkout / 云同步等）
+        {
+            let mut prz = PrzFile::open(&doc).unwrap();
+            prz.save_scene(
+                &Scene::new(),
+                &HashMap::new(),
+                ViewportMeta {
+                    pan_x: 42.0,
+                    pan_y: 0.0,
+                    zoom: 1.0,
+                },
+            )
+            .unwrap();
+        }
+        assert_ne!(DiskSig::of(&doc), app.doc_disk_sig);
+
+        app.save_file(&ctx);
+        assert_eq!(app.readonly_prompt, ReadOnlyPrompt::SaveConflict);
+        assert!(
+            app.bg_ops.save_rx.is_none(),
+            "外部修改命中兜底校验时不应直接启动保存"
+        );
+
+        // 选择「覆盖保存」：绕过校验启动真实后台保存，等待完成
+        app.readonly_prompt = ReadOnlyPrompt::None;
+        app.start_save(&ctx, doc.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.dirty && std::time::Instant::now() < deadline {
+            app.poll_background(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.dirty, "覆盖保存应成功落盘");
+        assert_eq!(
+            app.doc_disk_sig,
+            DiskSig::of(&doc),
+            "保存成功后磁盘签名基线应推进"
+        );
+
+        // 基线已推进：再次保存不再弹冲突
+        app.dirty = true;
+        app.save_file(&ctx);
+        assert_eq!(app.readonly_prompt, ReadOnlyPrompt::None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.dirty && std::time::Instant::now() < deadline {
+            app.poll_background(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.dirty);
+
+        // 基线缺失（未知）时不拦截
+        app.doc_disk_sig = None;
+        assert!(!app.disk_changed_since_open(&doc));
+
+        drop(app);
         let _ = std::fs::remove_file(DocLock::lock_path_for(&doc));
         let _ = std::fs::remove_dir_all(&dir);
     }
