@@ -271,6 +271,15 @@ impl PReferZApp {
         }
     }
 
+    /// Ctrl+V 与右键菜单「粘贴」的统一入口：应用内缓冲优先，空则回退
+    /// 系统剪贴板图片（避免菜单粘贴绕过复制元素后的内部缓冲）。
+    pub(crate) fn paste_at_pointer(&mut self, ctx: &egui::Context) {
+        let mouse = ctx.input(|i| i.pointer.latest_pos());
+        if !self.paste_internal(mouse) {
+            self.paste_from_clipboard(ctx);
+        }
+    }
+
     /// 从剪贴板粘贴图片到画布（spec §2.1 剪贴板粘贴）。
     /// UI 线程：读剪贴板（毫秒级，arboard 同步访问）。
     /// 后台线程：PNG 编码（几十~几百毫秒，大图会卡 UI）。

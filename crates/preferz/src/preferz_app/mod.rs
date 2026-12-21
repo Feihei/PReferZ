@@ -325,6 +325,9 @@ const SNAP_THRESHOLD_PX: f32 = 10.0;
 /// 相对手感一致）。1.1 → 每击 ±10%，从 100% 到 200% 约 8 击。
 const ZOOM_BTN_FACTOR: f32 = 1.1;
 
+/// 主菜单 ☰ 与下方工具栏之间的垂直间距（px）。
+const MAIN_MENU_TOOLBAR_GAP: f32 = 6.0;
+
 /// 右键菜单上下文类型（P0）：右键命中元素 = Element，命中空白 = Canvas。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContextMenuKind {
@@ -2025,6 +2028,8 @@ impl eframe::App for PReferZApp {
 
         // 悬浮工具栏（左上，Excalidraw 风格固定位置浮层 + 圆角倒角）：
         // Area + Order::Foreground 悬浮在画布之上，不占位、不推挤画布。
+        // 主菜单 ☰ 独立固定在更左上（工具栏隐藏时仍可用）。
+        self.render_main_menu(ctx);
         self.render_toolbar(ctx);
 
         // 悬浮属性栏（右侧，无选中时自动隐藏或显示默认样式栏）。
@@ -2259,11 +2264,13 @@ impl PReferZApp {
         let width = chrome::TOOL_BTN_SIZE + 2.0 * chrome::BAR_INNER_MARGIN as f32;
         let slide_dist = width + chrome::BAR_MARGIN + 16.0;
         let offset_x = chrome::BAR_MARGIN - (1.0 - self.toolbar_anim) * slide_dist;
+        // 主菜单 ☰ 占左上角一行（独立 Area），工具栏整体下移避让。
+        let toolbar_top = chrome::BAR_MARGIN
+            + chrome::TOOL_BTN_SIZE
+            + 2.0 * chrome::BAR_INNER_MARGIN as f32
+            + MAIN_MENU_TOOLBAR_GAP;
         egui::Area::new(egui::Id::unique("toolbar"))
-            .anchor(
-                egui::Align2::LEFT_TOP,
-                egui::vec2(offset_x, chrome::BAR_MARGIN),
-            )
+            .anchor(egui::Align2::LEFT_TOP, egui::vec2(offset_x, toolbar_top))
             .order(egui::Order::Foreground)
             .constrain(false)
             .interactable(true)
@@ -3342,10 +3349,7 @@ impl PReferZApp {
         // 粘贴必须用释放沿，见 keymap 模块文档第 1 条。
         // 分流：应用内缓冲非空 → 粘缓冲到鼠标位置；空 → 回退系统剪贴板图片。
         if self.keymap.pressed(Action::Paste, ctx) {
-            let mouse = ctx.input(|i| i.pointer.latest_pos());
-            if !self.paste_internal(mouse) {
-                self.paste_from_clipboard(ctx);
-            }
+            self.paste_at_pointer(ctx);
         }
 
         // 适应画布（Excalidraw Shift+1 = Zoom to fit all）
@@ -4583,6 +4587,19 @@ mod tests {
             2,
             "右键已选中元素保留多选"
         );
+    }
+
+    #[test]
+    fn paste_at_pointer_uses_internal_clipboard_before_system_clipboard() {
+        // 右键菜单「粘贴」与 Ctrl+V 共用入口：复制元素后应粘贴内部缓冲，
+        // 而不是去系统剪贴板找图片（后者为空会直接失败）。
+        let mut app = PReferZApp::new();
+        let id = add_rect_at(&mut app, 0.0, 0.0);
+        app.session.scene.select(id);
+        app.copy_selected();
+        let ctx = egui::Context::default();
+        app.paste_at_pointer(&ctx);
+        assert_eq!(app.session.scene.items.len(), 2, "应粘贴内部缓冲副本");
     }
 
     // ───────── 自动保存（plan #5） ─────────

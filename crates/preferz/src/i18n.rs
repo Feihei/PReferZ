@@ -52,6 +52,7 @@ pub enum T {
     SaveAs,
     ExportScene,
     ExportImagesToDir,
+    MenuExport, // 主菜单：导出（合并场景/图片两个子菜单）
     DeleteSelected,
     Copy, // 复制选中（右键菜单，有选中时才显示）
     Cut,  // 剪切选中（右键菜单，有选中时才显示）
@@ -393,6 +394,8 @@ pub enum T {
     FlashUngrouped,
     /// 右键菜单：编组。
     MenuGroup,
+    /// 右键菜单：复制一份（Ctrl+D）。
+    MenuDuplicate,
     /// 右键菜单：解组。
     MenuUngroup,
     /// 右键菜单：elbow 连接器烘焙为多段线（plan #24 DP-3）。
@@ -484,11 +487,12 @@ fn translate_en(key: T) -> &'static str {
         T::NewCanvas => "New Canvas",
         T::OpenProject => "Open Project...",
         T::LoadImage => "Load Image...",
-        T::PasteImage => "Paste Image ({0})",
+        T::PasteImage => "Paste ({0})",
         T::Save => "Save",
         T::SaveAs => "Save As...",
         T::ExportScene => "Export Scene",
         T::ExportImagesToDir => "Export Images to Folder",
+        T::MenuExport => "Export",
         T::Copy => "Copy",
         T::Cut => "Cut",
         T::DeleteSelected => "Delete Selected",
@@ -639,7 +643,7 @@ fn translate_en(key: T) -> &'static str {
         // 欢迎页
         T::WelcomeTitle => "PReferZ",
         T::WelcomeRecentFiles => "Recent Files",
-        T::WelcomeHint => "Right-click → Open Project / Load Image / Paste Image",
+        T::WelcomeHint => "Top-left menu → New / Open / Save / Load Image · Right-click → Paste",
         // 设置面板
         T::SettingsTitle => "Settings",
         T::AboutTitle => "About",
@@ -779,6 +783,7 @@ fn translate_en(key: T) -> &'static str {
         T::FlashGrouped => "Grouped",
         T::FlashUngrouped => "Ungrouped",
         T::MenuGroup => "Group",
+        T::MenuDuplicate => "Duplicate",
         T::MenuUngroup => "Ungroup",
         T::MenuConvertToPolyline => "Convert to polyline",
         T::FlashConvertedToPolyline => "Converted to polyline (route baked as vertices)",
@@ -834,11 +839,12 @@ fn translate_zh(key: T) -> &'static str {
         T::NewCanvas => "新建画布",
         T::OpenProject => "打开项目...",
         T::LoadImage => "载入图片...",
-        T::PasteImage => "粘贴图片 ({0})",
+        T::PasteImage => "粘贴 ({0})",
         T::Save => "保存",
         T::SaveAs => "另存为...",
         T::ExportScene => "导出场景",
         T::ExportImagesToDir => "导出图片到目录",
+        T::MenuExport => "导出",
         T::Copy => "复制",
         T::Cut => "剪切",
         T::DeleteSelected => "删除选中",
@@ -989,7 +995,7 @@ fn translate_zh(key: T) -> &'static str {
         // 欢迎页
         T::WelcomeTitle => "PReferZ",
         T::WelcomeRecentFiles => "最近文件",
-        T::WelcomeHint => "右键 → 打开项目 / 载入图片 / 粘贴图片",
+        T::WelcomeHint => "左上菜单 → 新建 / 打开 / 保存 / 载入图片 · 右键 → 粘贴",
         // 设置面板
         T::SettingsTitle => "设置",
         T::AboutTitle => "关于",
@@ -1123,6 +1129,7 @@ fn translate_zh(key: T) -> &'static str {
         T::FlashGrouped => "已编组",
         T::FlashUngrouped => "已解组",
         T::MenuGroup => "编组",
+        T::MenuDuplicate => "复制一份",
         T::MenuUngroup => "解组",
         T::MenuConvertToPolyline => "转为多段线",
         T::FlashConvertedToPolyline => "已转为多段线（路由固化为顶点）",
