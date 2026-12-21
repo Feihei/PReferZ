@@ -523,8 +523,8 @@ impl PReferZApp {
     pub(crate) fn update_drag_preview(
         &mut self,
         screen_pos: egui::Pos2,
-        free_scale: bool,
-        axis_lock: bool,
+        modifier_ctrl: bool,
+        modifier_shift: bool,
     ) {
         // 裁剪模式拖拽：直接更crop_mode.rect，不进入 DragState
         if let Some(crop) = self.crop_mode.as_mut() {
@@ -603,6 +603,7 @@ impl PReferZApp {
                 if let Some(item) = self.session.scene.get_item_mut(&item_id) {
                     match handle {
                         Handle::Rotate => {
+                            // Ctrl 吸附 45° 整数倍（绝对角）
                             apply_rotate_drag(
                                 &self.session.viewport,
                                 item,
@@ -610,6 +611,7 @@ impl PReferZApp {
                                 start_corners,
                                 start_screen,
                                 screen_pos,
+                                modifier_ctrl,
                             );
                         }
                         Handle::ResizeTopLeft
@@ -634,7 +636,7 @@ impl PReferZApp {
                                     start_transform,
                                     start_corners,
                                     mouse_canvas,
-                                    free_scale,
+                                    modifier_ctrl,
                                 );
                             }
                         },
@@ -657,7 +659,7 @@ impl PReferZApp {
             } => {
                 let current_canvas = self.session.viewport.pos2_to_canvas(screen_pos);
                 let mut delta = current_canvas - *start_canvas;
-                if axis_lock {
+                if modifier_shift {
                     // Shift 轴约束：只保留位移较大的那一轴，另一轴清零
                     // （PowerPoint / Excalidraw 同款）。视口只有平移与缩放、无旋转，
                     // 画布轴与屏幕轴同向，故在画布空间取轴即可。
@@ -1071,7 +1073,7 @@ impl PReferZApp {
         if let DragState::CreatingShape { current, ctrl, .. } = &mut self.drag {
             *current = self.session.viewport.pos2_to_canvas(screen_pos);
             // 拖动中实时更新 Ctrl 状态（椭圆正圆/自由宽高比切换）
-            *ctrl = free_scale;
+            *ctrl = modifier_ctrl;
         }
         if let DragState::CreatingFrame {
             start,
@@ -1082,9 +1084,9 @@ impl PReferZApp {
             *current = self.session.viewport.pos2_to_canvas(screen_pos);
             // 全局比例锁定（所见即所得）：拖拽全程把 current 钳到比例上（长边跟
             // 主方向），Shift 临时解除。全局为「自由」时保持自由矩形。
-            *shift = axis_lock;
+            *shift = modifier_shift;
             if let Some(r) = self.frame_ratio {
-                if !axis_lock {
+                if !modifier_shift {
                     *current = constrain_drag_to_ratio(*start, *current, (r.0 as f32, r.1 as f32));
                 }
             }
@@ -1101,6 +1103,68 @@ impl PReferZApp {
                 raw.push(p);
             }
         }
+    }
+
+    /// 双击旋转手柄：把选中项的旋转复位为 0°，保持 4 角点中心不动，入一条 undo。
+    /// 命中旋转手柄返回 `true`（消费该双击，不再落到下层元素的「双击编辑文本 /
+    /// 适配视口」）；未命中或选中数 ≠ 1 返回 `false`。
+    pub(crate) fn reset_rotation_at_handle(&mut self, screen_pos: egui::Pos2) -> bool {
+        let selected = self.selected_items_snapshot();
+        if selected.len() != 1 {
+            return false;
+        }
+        let item = &selected[0];
+        let route = self.session.scene.elbow_route_local(item);
+        let h = self.transform_handles.hit_test(
+            screen_pos,
+            item,
+            &route,
+            &self.session.viewport,
+            should_show_flip(item),
+            should_show_rotate(item),
+        );
+        if h != Handle::Rotate {
+            return false;
+        }
+        let id = item.id;
+        let Some(old_tf) = self.session.scene.get_item(&id).map(|it| it.transform) else {
+            return true;
+        };
+        if old_tf.rotation.abs() < 1e-6 {
+            return true; // 已复位：消费双击但不造空命令
+        }
+        let center_of = |corners: [CanvasPoint; 4]| {
+            CanvasPoint::new(
+                (corners[0].x + corners[1].x + corners[2].x + corners[3].x) * 0.25,
+                (corners[0].y + corners[1].y + corners[2].y + corners[3].y) * 0.25,
+            )
+        };
+        let center_before = match self.session.scene.get_item(&id) {
+            Some(it) => center_of(it.canvas_corners()),
+            None => return true,
+        };
+        if let Some(it) = self.session.scene.get_item_mut(&id) {
+            it.transform.rotation = 0.0;
+        }
+        let center_after = match self.session.scene.get_item(&id) {
+            Some(it) => center_of(it.canvas_corners()),
+            None => return true,
+        };
+        if let Some(it) = self.session.scene.get_item_mut(&id) {
+            // local_to_canvas 的旋转绕局部原点，直接清 rotation 会让元素跳位：
+            // 按中心差补偿 pos（同 apply_rotate_drag 的补偿思路）。
+            let delta = center_before - center_after;
+            it.transform.pos += delta;
+        }
+        let Some(new_tf) = self.session.scene.get_item(&id).map(|it| it.transform) else {
+            return true;
+        };
+        if new_tf != old_tf {
+            // 预览已直接应用 → TransformItem::new 默认 skip_first_redo=true
+            self.push_cmd(Box::new(TransformItem::new(id, old_tf, new_tf)));
+            self.flash(t(self.lang, T::FlashRotationReset).to_string());
+        }
+        true
     }
 
     pub(crate) fn end_drag(&mut self) {

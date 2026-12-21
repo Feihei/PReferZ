@@ -230,7 +230,7 @@ impl TransformHandles {
         // 从顶层（最后一个）往底层查
         for item in selected_items.iter().rev() {
             let show_flip = should_show_flip(item);
-            // 文字元素不需要旋转，去掉旋转手柄
+            // 旋转手柄可见性由 should_show_rotate 决定（Pixmap 与自由文本；绑定文字/Shape 无）
             let show_rotate = should_show_rotate(item);
             // elbow 路由与渲染/命中同源（非 elbow 返回空）。
             let route = scene.elbow_route_local(item);

@@ -1955,43 +1955,55 @@ impl eframe::App for PReferZApp {
                     // 多边形绘制中：双击 = 收尾闭合，优先于文本便签（绘制工具下不该建文本）
                     self.finish_create_polygon();
                 } else if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
-                    // 一次性取全命中信息（id + 是否图片 + 包围盒），避免借用冲突
-                    let hit =
-                        interaction::get_item_at(pos, &self.session.scene, &self.session.viewport)
-                            .map(|item| {
-                                (
-                                    item.id,
-                                    matches!(item.kind, ItemKind::Pixmap { .. }),
-                                    item.bounding_rect(),
-                                )
-                            });
-                    match hit {
-                        // 双击图片：已处于该图片的适配视图 → 回到上一视图；否则适配视口。
-                        Some((_, true, rect)) => {
-                            let (target_zoom, target_pan) = self.compute_fit(rect);
-                            let already_fit = (self.session.viewport.zoom - target_zoom).abs()
-                                < 1e-3
-                                && (self.session.viewport.pan - target_pan).length() < 1e-2;
-                            if already_fit {
-                                if let Some((z, p)) = self.view_fit_prev.take() {
-                                    self.session.viewport.zoom = z;
-                                    self.session.viewport.pan = p;
-                                    self.flash(t(self.lang, T::FlashFitRestore).to_string());
+                    // 双击旋转手柄 → 复位旋转（优先于下层元素的文本编辑/适配视口；
+                    // 第二次按下沿已进入 HandleTransform 拖拽，需顺手清掉手柄状态）。
+                    if self.reset_rotation_at_handle(pos) {
+                        self.drag = DragState::Idle;
+                        self.transform_handles.end_drag();
+                    } else {
+                        // 一次性取全命中信息（id + 是否图片 + 包围盒），避免借用冲突
+                        let hit = interaction::get_item_at(
+                            pos,
+                            &self.session.scene,
+                            &self.session.viewport,
+                        )
+                        .map(|item| {
+                            (
+                                item.id,
+                                matches!(item.kind, ItemKind::Pixmap { .. }),
+                                item.bounding_rect(),
+                            )
+                        });
+                        match hit {
+                            // 双击图片：已处于该图片的适配视图 → 回到上一视图；否则适配视口。
+                            Some((_, true, rect)) => {
+                                let (target_zoom, target_pan) = self.compute_fit(rect);
+                                let already_fit = (self.session.viewport.zoom - target_zoom).abs()
+                                    < 1e-3
+                                    && (self.session.viewport.pan - target_pan).length() < 1e-2;
+                                if already_fit {
+                                    if let Some((z, p)) = self.view_fit_prev.take() {
+                                        self.session.viewport.zoom = z;
+                                        self.session.viewport.pan = p;
+                                        self.flash(t(self.lang, T::FlashFitRestore).to_string());
+                                    }
+                                } else {
+                                    self.view_fit_prev = Some((
+                                        self.session.viewport.zoom,
+                                        self.session.viewport.pan,
+                                    ));
+                                    self.session.viewport.fit_to_content(rect);
+                                    self.flash(t(self.lang, T::FlashFitToCanvas).to_string());
                                 }
-                            } else {
-                                self.view_fit_prev =
-                                    Some((self.session.viewport.zoom, self.session.viewport.pan));
-                                self.session.viewport.fit_to_content(rect);
-                                self.flash(t(self.lang, T::FlashFitToCanvas).to_string());
                             }
+                            // 命中可承载文本的 item → 编辑/新建其绑定文本
+                            Some((id, false, _)) if self.start_text_edit(id) => {}
+                            // 其余（线/箭头/空白）→ 无事发生：plan #22 起双击不再建
+                            // 自由文本（改由文字工具 Num8），双击留给元素编辑
+                            _ => {}
                         }
-                        // 命中可承载文本的 item → 编辑/新建其绑定文本
-                        Some((id, false, _)) if self.start_text_edit(id) => {}
-                        // 其余（线/箭头/空白）→ 无事发生：plan #22 起双击不再建
-                        // 自由文本（改由文字工具 Num8），双击留给元素编辑
-                        _ => {}
+                        self.drag = DragState::Idle;
                     }
-                    self.drag = DragState::Idle;
                 }
             }
 
@@ -3311,7 +3323,10 @@ fn apply_text_scale_drag(
 ///
 /// 由于 `local_to_canvas` 的旋转绕局部原点（左上角），单纯改 `rotation` 会让图片
 /// 围绕左上角旋转。这里在更新 rotation 后补pos，让旋转后的 4 角点中心等于
-/// 旋转前的中心，从而视觉上围绕中心旋转
+/// 旋转前的中心，从而视觉上围绕中心旋转。
+///
+/// `snap_45`（Ctrl 按住）= 最终角度吸附到 45°（`FRAC_PI_4`）的整数倍（绝对角：
+/// 0°/45°/90°…，便于把歪掉的元素转正）。
 fn apply_rotate_drag(
     viewport: &ViewportState,
     item: &mut Item,
@@ -3319,6 +3334,7 @@ fn apply_rotate_drag(
     start_corners: [CanvasPoint; 4],
     start_screen: egui::Pos2,
     current_screen: egui::Pos2,
+    snap_45: bool,
 ) {
     let center_canvas = CanvasPoint::new(
         (start_corners[0].x + start_corners[1].x + start_corners[2].x + start_corners[3].x) * 0.25,
@@ -3329,7 +3345,12 @@ fn apply_rotate_drag(
     let current_angle =
         (current_screen.y - center_screen.y).atan2(current_screen.x - center_screen.x);
     let delta = current_angle - start_angle;
-    item.transform.rotation = start_transform.rotation + delta;
+    let mut rotation = start_transform.rotation + delta;
+    if snap_45 {
+        const STEP: f32 = std::f32::consts::FRAC_PI_4;
+        rotation = (rotation / STEP).round() * STEP;
+    }
+    item.transform.rotation = rotation;
 
     // 补偿 pos：让旋转后的 4 角点中心 = 旋转前中心（center_canvas）    // local_to_canvas 的旋转绕局部原点，所以改 rotation 后中心会偏移    // 需把偏移量加回 pos
     let new_corners = item.canvas_corners();
@@ -4129,6 +4150,120 @@ mod tests {
             _ => panic!("expected Text"),
         }
         assert_eq!(it.transform.scale, CanvasVector::new(1.0, 1.0));
+    }
+
+    /// 旋转手柄拖拽：默认自由角度；按住 Ctrl 吸附到 45°（`FRAC_PI_4`）的整数倍
+    ///（绝对角 0°/45°/90°…，便于把歪掉的元素转正）；两种模式都保持 4 角点中心不动。
+    #[test]
+    fn rotate_drag_snaps_to_45_degree_steps_with_ctrl() {
+        let mut app = PReferZApp::new();
+        test_viewport(&mut app);
+        let item = free_text_with_size("Rotate", 20.0, (120.0, 30.0));
+        let id = item.id;
+        app.session.scene.add_item(item);
+        let it = app.session.scene.get_item(&id).unwrap();
+        let start_tf = it.transform;
+        let start_corners = it.canvas_corners();
+        let center_of = |c: [CanvasPoint; 4]| {
+            CanvasPoint::new(
+                (c[0].x + c[1].x + c[2].x + c[3].x) * 0.25,
+                (c[0].y + c[1].y + c[2].y + c[3].y) * 0.25,
+            )
+        };
+        let center_canvas = center_of(start_corners);
+        let center_screen = app.session.viewport.canvas_to_pos2(center_canvas);
+        let start_screen = center_screen + egui::vec2(100.0, 0.0);
+        app.drag = DragState::HandleTransform {
+            item_id: id,
+            handle: Handle::Rotate,
+            start_screen,
+            start_transform: start_tf,
+            start_corners,
+            start_font_size: None,
+        };
+        // 拖到 40°：无 Ctrl → 自由 40°
+        let a40 = 40.0_f32.to_radians();
+        let target40 = center_screen + egui::vec2(100.0 * a40.cos(), 100.0 * a40.sin());
+        app.update_drag_preview(target40, false, false);
+        let r_free = app.session.scene.get_item(&id).unwrap().transform.rotation;
+        assert!(
+            (r_free - a40).abs() < 1e-3,
+            "无 Ctrl 应为自由角度 40°: {r_free}"
+        );
+
+        // Ctrl → 吸附到最近 45° 整数倍（45°）
+        app.update_drag_preview(target40, true, false);
+        let it = app.session.scene.get_item(&id).unwrap();
+        let step = std::f32::consts::FRAC_PI_4;
+        assert!(
+            (it.transform.rotation - step).abs() < 1e-4,
+            "Ctrl 应吸附 45°: {}",
+            it.transform.rotation
+        );
+        // 两种模式都保持 4 角点中心不动
+        assert!(
+            (center_of(it.canvas_corners()) - center_canvas).length() < 1e-2,
+            "旋转吸附后中心应保持不动"
+        );
+
+        // 拖到 -30° + Ctrl → 吸附 -45°（0°/±45° 对称）
+        let a_neg = (-30.0_f32).to_radians();
+        let target_neg = center_screen + egui::vec2(100.0 * a_neg.cos(), 100.0 * a_neg.sin());
+        app.update_drag_preview(target_neg, true, false);
+        let r = app.session.scene.get_item(&id).unwrap().transform.rotation;
+        assert!((r + step).abs() < 1e-4, "Ctrl 应吸附到 -45°: {r}");
+    }
+
+    /// 双击旋转手柄：旋转复位为 0°，4 角点中心不动，入一条 undo（可撤销/重做）。
+    #[test]
+    fn reset_rotation_at_rotate_handle_keeps_center_and_undo() {
+        let mut app = PReferZApp::new();
+        test_viewport(&mut app);
+        let mut item = free_text_with_size("Reset", 20.0, (120.0, 80.0));
+        item.transform.rotation = 0.7;
+        let id = item.id;
+        app.session.scene.add_item(item);
+        app.session.scene.select(id);
+
+        // 旋转手柄屏幕位置：视觉顶边中点上方 20px（同 transform_handles::handle_screen_positions）
+        let corners = app.session.scene.get_item(&id).unwrap().canvas_corners();
+        let mut pts: Vec<egui::Pos2> = corners
+            .iter()
+            .map(|c| app.session.viewport.canvas_to_pos2(*c))
+            .collect();
+        pts.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+        let top_mid = egui::pos2((pts[0].x + pts[1].x) * 0.5, (pts[0].y + pts[1].y) * 0.5);
+        let rotate_pos = top_mid + egui::vec2(0.0, -20.0);
+        let center_of = |c: [CanvasPoint; 4]| {
+            CanvasPoint::new(
+                (c[0].x + c[1].x + c[2].x + c[3].x) * 0.25,
+                (c[0].y + c[1].y + c[2].y + c[3].y) * 0.25,
+            )
+        };
+        let center_before = center_of(corners);
+
+        // 远离手柄的点击不命中、不改旋转
+        assert!(!app.reset_rotation_at_handle(egui::pos2(5.0, 5.0)));
+        assert!((app.session.scene.get_item(&id).unwrap().transform.rotation - 0.7).abs() < 1e-6);
+
+        assert!(app.reset_rotation_at_handle(rotate_pos), "应命中旋转手柄");
+        let it = app.session.scene.get_item(&id).unwrap();
+        assert_eq!(it.transform.rotation, 0.0, "旋转应复位为 0");
+        assert!(
+            (center_of(it.canvas_corners()) - center_before).length() < 1e-2,
+            "复位后 4 角点中心应保持不动"
+        );
+
+        assert!(app.session.undo(), "应有一条 undo 记录");
+        assert!(
+            (app.session.scene.get_item(&id).unwrap().transform.rotation - 0.7).abs() < 1e-6,
+            "撤销应恢复原旋转"
+        );
+        assert!(app.session.redo());
+        assert_eq!(
+            app.session.scene.get_item(&id).unwrap().transform.rotation,
+            0.0
+        );
     }
 
     // ───────── UI 级事件复现（真 egui Context + 合成 RawInput 驱动完整 App::ui） ─────────
