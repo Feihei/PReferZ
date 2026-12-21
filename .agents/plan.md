@@ -77,8 +77,8 @@
 > 当前现状：无任何锁/mtime 检查，`save_scene` 全量重写后写者静默覆盖先写者；`.prz.autosave` 两进程互踩。
 
 - [x] **T1 锁基础**（`b193c63`）：`preferz-fileio` 新增边车锁（`File::try_lock` 排他 / `try_lock_shared` 共享，内容仅写 pid/时间戳供文案）；App 会话级持有锁句柄至关闭/切文件；单测覆盖同进程双句柄互斥、释放后可再获
-- [x] **T2 后开软只读 UI**（`514d043`）：只读横幅 + 一次性提示（i18n 中英）；`Ctrl+S` 拦截弹窗「另存为 / 放弃改动 / 重新检测」；释放后就地升级可写，但只读期间磁盘已变且本地 dirty 时升级前先提示（重新加载 / 另存为）；只读窗口本地草稿 autosave 写 `.prz.ro-autosave-<pid>`，`newer_autosave_for` 不认它（待人工复验）
-- [ ] **T3 跟随同步**：签名检测（mtime+size+SQLite 文件头 offset 24 change counter，1s tick + 获焦即时）；签名词连续两次稳定（~200–500ms）才重载；后台走完整 load 管线，失败退避不破坏画面；clean 自动重载 / dirty 弹三选一；保留 viewport 与仍在的选中项、清 undo 栈、避让拖拽/文本编辑
+- [x] **T2 后开软只读 UI**（`514d043`）：只读横幅 + 一次性提示（i18n 中英）；`Ctrl+S` 拦截弹窗「另存为 / 放弃改动 / 重新检测」；释放后就地升级可写，但只读期间磁盘已变且本地 dirty 时升级前先提示（重新加载 / 另存为）；只读窗口本地草稿 autosave 写 `.prz.ro-autosave-<pid>`，`newer_autosave_for` 不认它（2026-12-21 人工复验通过：弹窗行为正确）
+- [x] **T3 跟随同步**（`692a85f`）：签名检测（mtime+size+SQLite 文件头 offset 24 change counter，1s tick + 获焦即时）；签名词连续两次稳定（~200–500ms）才重载；后台走完整 load 管线，失败退避不破坏画面；clean 自动重载 / dirty 弹三选一；保留 viewport 与仍在的选中项、清 undo 栈、避让拖拽/文本编辑（待人工复验）
 - [ ] **T4 只读打开**：只读窗口用 `SQLITE_OPEN_READ_ONLY`，旧文件缺 `group_id`/`link` 列时退回普通 open
 - [ ] **T5 headless/MCP**：写操作持排他锁、被占返回结构化 busy 错误；只读命令持共享锁
 - [ ] **T6（兜底，可拆）保存前 mtime+size 校验**：变了弹「覆盖 / 另存为 / 放弃并重载」，兜外部修改与锁失效
