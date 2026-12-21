@@ -1,6 +1,36 @@
 //! text_edit — 从 preferz_app 拆出的视图/交互方法段（架构整固 Step 3b）。
 //! 方法体逐字搬迁；`use super::*;` 取 mod.rs 的模块级词汇与私有项（子模块可访问父模块私有）。
+use super::render::{layout_text, text_layout_params};
 use super::*;
+use std::hash::{Hash, Hasher};
+
+/// 文字测量缓存键（P0）：一次排版结果的**全部输入**。
+///
+/// 与上帧键相等且 `measured_size` 非空 → 跳过排版；否则重排并回写。
+/// 旧实现把正确性寄托在"每个写入路径都记得清 `measured_size = None`"上，
+/// 但面板改字号/字体族走连续编辑预览（直接改字段）+ `skip_first_redo`
+/// （不跑 `set_text_style`），永远不清缓存，边框因此停在创建时的尺寸。
+/// 键控后任何写入路径（面板、拖动预览、RPC、undo/redo、加载迁移）都自动重测。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextMeasureKey {
+    /// 内容哈希（仅作同进程逐帧比较；不进存档、不跨进程解释）。
+    content_hash: u64,
+    /// 量化后的屏幕字号（`TextLayoutParams::font_id.size` 的位模式）。
+    screen_font_bits: u32,
+    /// 字体族（0 = Normal，1 = Handwriting）。
+    family: u8,
+    /// 换行宽位模式（0 = 自由文本不换行；绑定文本恒 ≥ 20）。
+    wrap_bits: u32,
+    /// 自由文本折算回"未缩放基尺寸"时的 `|scale.x|`（绑定文本恒 1.0；P2 起恒 1.0）。
+    base_div_bits: u32,
+}
+
+/// 内容哈希（逐帧对比用，仅要求同内容同值；不跨进程稳定）。
+fn hash_content(content: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut h);
+    h.finish()
+}
 
 /// 进入「编辑已有文字」时预置全选选区：直接输入即可整段替换，不必先手动
 /// Ctrl+A / 逐字删（Enter 改形状内绑定文字的主要场景）。
@@ -158,14 +188,20 @@ impl PReferZApp {
         }
     }
 
-    /// 测量所有 Text item 的实际文字尺寸并更新 `measured_size`（修 B6）。
-    /// 仅在 `measured_size` 为 None 时测量（content 变化会清空 measured_size）；
-    /// 绑定文本例外——它随容器宽度换行，需每帧重测。
+    /// 测量所有 Text item 的实际排版尺寸并写入 `measured_size`（P0：键控缓存）。
+    ///
+    /// 每帧对每个 Text 计算 [`TextMeasureKey`]（内容 + 内容哈希、量化后屏幕字号、
+    /// 字体族、换行宽）并与上帧缓存键比较：相等且 `measured_size` 仍在 → 跳过；
+    /// 否则用与渲染同一个 `text_layout_params` + `layout_text` 重排。边框/命中
+    /// 因此恒等于渲染字形，且**不依赖任何写入路径手工清缓存**。
     pub(crate) fn update_text_measured_sizes(&mut self, ctx: &egui::Context) {
         let zoom = self.session.viewport.zoom;
         let mut updates: Vec<(ItemId, (f32, f32))> = Vec::new();
+        let mut next_keys: HashMap<ItemId, TextMeasureKey> =
+            HashMap::with_capacity(self.text_measure_cache.len());
+
         for item in &self.session.scene.items {
-            if let ItemKind::Text {
+            let ItemKind::Text {
                 content,
                 font_size,
                 measured_size,
@@ -173,57 +209,74 @@ impl PReferZApp {
                 font_family,
                 ..
             } = &item.kind
-            {
-                let font_id = |size: f32| {
-                    if *font_family == FontFamily::Handwriting {
-                        egui::FontId::new(
-                            size,
-                            egui::FontFamily::Name(HANDWRITING_FONT_FAMILY.into()),
-                        )
-                    } else {
-                        egui::FontId::proportional(size)
-                    }
-                };
-                if let Some(cid) = container_id {
-                    // 绑定文本：换行到容器宽度，随容器 resize 每帧重测。
-                    if let Some(container) = self.session.scene.get_item(cid) {
-                        let cw = self
-                            .session
-                            .viewport
-                            .canvas_to_screen_rect(container.bounding_rect())
-                            .width();
-                        let wrap = (cw - 12.0).max(20.0);
-                        let job = egui::text::LayoutJob::simple(
-                            content.clone(),
-                            font_id(*font_size * zoom),
-                            egui::Color32::WHITE,
-                            wrap,
-                        );
-                        let gal = ctx.fonts_mut(|f| f.layout_job(job));
-                        updates.push((item.id, (gal.size().x / zoom, gal.size().y / zoom)));
-                        continue;
-                    }
+            else {
+                continue;
+            };
+            // 与渲染同一筛选：容器存在才按绑定文本换行；容器已丢失退化为自由文本。
+            let container_screen_width = container_id
+                .filter(|cid| self.session.scene.get_item(cid).is_some())
+                .map(|cid| {
+                    let container = self
+                        .session
+                        .scene
+                        .get_item(&cid)
+                        .expect("filter 已保证存在");
+                    self.session
+                        .viewport
+                        .canvas_rect_to_egui(container.bounding_rect())
+                        .width()
+                });
+            let params = text_layout_params(
+                *font_size,
+                *font_family,
+                item.transform.scale.x,
+                zoom,
+                container_screen_width,
+            );
+            // 自由文本的 measured_size 是"未应用 scale 的基尺寸"（bounding_rect 会
+            // 再乘 scale）；测量按含 scale 的屏幕字号排版，需除回 |scale.x|。
+            // 绑定文本不除。P2 起 Text.scale 恒 1，此除数恒 1。
+            let base_div = if params.wrap.is_none() {
+                let sx = item.transform.scale.x.abs();
+                if sx < 0.01 {
+                    1.0
+                } else {
+                    sx
                 }
-                if measured_size.is_none() {
-                    // 自由文本：仅在未测量时测（content 变化会清空触发重测）。
-                    let gal = ctx.fonts_mut(|fonts| {
-                        fonts.layout_no_wrap(
-                            content.clone(),
-                            font_id(*font_size),
-                            egui::Color32::WHITE,
-                        )
-                    });
-                    updates.push((item.id, (gal.size().x, gal.size().y)));
-                }
+            } else {
+                1.0
+            };
+            let key = TextMeasureKey {
+                content_hash: hash_content(content),
+                screen_font_bits: params.font_id.size.to_bits(),
+                family: u8::from(*font_family == FontFamily::Handwriting),
+                wrap_bits: params.wrap.unwrap_or(0.0).to_bits(),
+                base_div_bits: base_div.to_bits(),
+            };
+            if measured_size.is_some() && self.text_measure_cache.get(&item.id) == Some(&key) {
+                next_keys.insert(item.id, key);
+                continue;
             }
+            let galley = layout_text(ctx, content, &params, egui::Color32::WHITE);
+            let size = galley.size();
+            updates.push((
+                item.id,
+                (size.x / zoom / base_div, size.y / zoom / base_div),
+            ));
+            next_keys.insert(item.id, key);
         }
         for (id, (w, h)) in updates {
             if let Some(item) = self.session.scene.get_item_mut(&id) {
                 if let ItemKind::Text { measured_size, .. } = &mut item.kind {
-                    *measured_size = Some((w, h));
+                    let next = Some((w, h));
+                    if *measured_size != next {
+                        *measured_size = next;
+                    }
                 }
             }
         }
+        // 整表替换：已删除 item 的陈旧键自然淘汰。
+        self.text_measure_cache = next_keys;
     }
 
     /// 渲染文本便签编辑 overlay（spec L243 P2-5）    /// 创建中的文本不在 scene 中；Enter/失焦时提交（非空→AddItem），Esc 取消
@@ -535,5 +588,147 @@ mod tests {
                 "新建文本不应预置全选"
             );
         }
+    }
+
+    fn test_ctx_with_fonts() -> egui::Context {
+        let ctx = egui::Context::default();
+        // 与 启动路径一致：装上应用字体（思源黑体 / 851 手写体）
+        ctx.set_fonts(crate::app_font_definitions());
+        ctx
+    }
+
+    /// 跑一帧测量（包在 `run_ui` 里：字体布局需要已注册的字体与有效 pass）。
+    fn measure_frame(app: &mut PReferZApp, ctx: &egui::Context) {
+        let mut out = ctx.run_ui(test_raw_input(), |ui| {
+            app.update_text_measured_sizes(ui.ctx());
+        });
+        // 无渲染器：字体图集等纹理增量无法上 GPU，显式清掉避免 Drop panic
+        out.textures_delta.clear();
+    }
+
+    fn measured_size_of(app: &PReferZApp, id: ItemId) -> (f32, f32) {
+        match &app.session.scene.get_item(&id).expect("item 存在").kind {
+            ItemKind::Text { measured_size, .. } => measured_size.expect("应已测出尺寸"),
+            _ => panic!("expected Text"),
+        }
+    }
+
+    /// 回归 P0「自由文本边框停在创建时尺寸」：面板改字号走连续编辑预览
+    /// （`apply_continuous` 直接改 `font_size`，**不清** `measured_size`），
+    /// 随后结算命令又因 `skip_first_redo` 不跑 `set_text_style`。
+    /// 键控测量后：即使没人清缓存，下一帧也必须按新字号重测并让边框跟上。
+    #[test]
+    fn free_text_border_follows_font_size_without_cache_clear() {
+        use preferz_core::item::Item;
+        let ctx = test_ctx_with_fonts();
+        let mut app = PReferZApp::new();
+        let item = Item::new_text(
+            "Hello 文字".to_string(),
+            100.0,
+            100.0,
+            24.0,
+            [20, 20, 20, 255],
+        );
+        let id = item.id;
+        app.session.scene.add_item(item);
+
+        measure_frame(&mut app, &ctx);
+        let m1 = measured_size_of(&app, id);
+
+        // 模拟面板改字号：直接改字段（与 apply_continuous 预览一致），不清缓存
+        if let ItemKind::Text { font_size, .. } =
+            &mut app.session.scene.get_item_mut(&id).unwrap().kind
+        {
+            *font_size = 72.0;
+        }
+        measure_frame(&mut app, &ctx);
+        let m2 = measured_size_of(&app, id);
+        assert!(
+            m2.0 > m1.0 * 2.0 && m2.1 > m1.1 * 2.0,
+            "字号 24→72 后边框应跟随变大: m1={m1:?} m2={m2:?}"
+        );
+        let rect = app.session.scene.get_item(&id).unwrap().bounding_rect();
+        assert!(
+            (rect.width() - m2.0).abs() < 0.01 && (rect.height() - m2.1).abs() < 0.01,
+            "bounding_rect 应等于重测后的文字尺寸（scale=1）: rect={rect:?} m2={m2:?}"
+        );
+
+        // 直接改内容（不经 EditTextContent，即不清 measured_size）也要自动重测
+        if let ItemKind::Text { content, .. } =
+            &mut app.session.scene.get_item_mut(&id).unwrap().kind
+        {
+            *content = "Hello 文字 加长很多很多".to_string();
+        }
+        measure_frame(&mut app, &ctx);
+        let m3 = measured_size_of(&app, id);
+        assert!(
+            m3.0 > m2.0 + 10.0,
+            "内容变长后边框应跟随变宽: m2={m2:?} m3={m3:?}"
+        );
+
+        // 改回去应回到初始尺寸（键再次变化 → 重测，不是粘住旧值）
+        if let ItemKind::Text {
+            content, font_size, ..
+        } = &mut app.session.scene.get_item_mut(&id).unwrap().kind
+        {
+            *content = "Hello 文字".to_string();
+            *font_size = 24.0;
+        }
+        measure_frame(&mut app, &ctx);
+        let m4 = measured_size_of(&app, id);
+        assert_eq!(m4, m1, "改回原字号与内容应得到与首帧一致的尺寸");
+    }
+
+    /// 绑定文本：字号变化后按容器宽重新换行，尺寸随行数增长（同一键控路径）。
+    #[test]
+    fn bound_text_reflows_on_font_size_change() {
+        use preferz_core::item::Item;
+        let ctx = test_ctx_with_fonts();
+        let mut app = PReferZApp::new();
+        app.session
+            .viewport
+            .set_screen_rect_egui(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            ));
+        let rect = Item::new_shape(
+            ShapeType::Rectangle,
+            (200.0, 120.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let cid = rect.id;
+        app.session.scene.add_item(rect);
+        let text = Item::new_text_in(
+            "这是一段绑定到矩形的比较长的文字需要按容器宽度换行".to_string(),
+            100.0,
+            60.0,
+            18.0,
+            [20, 20, 20, 255],
+            cid,
+        );
+        let tid = text.id;
+        app.session.scene.add_item(text);
+
+        measure_frame(&mut app, &ctx);
+        let m1 = measured_size_of(&app, tid);
+        assert!(
+            m1.0 <= 190.0,
+            "绑定文本应按容器宽度换行（不超出容器宽）: m1={m1:?}"
+        );
+
+        if let ItemKind::Text { font_size, .. } =
+            &mut app.session.scene.get_item_mut(&tid).unwrap().kind
+        {
+            *font_size = 36.0;
+        }
+        measure_frame(&mut app, &ctx);
+        let m2 = measured_size_of(&app, tid);
+        assert!(
+            m2.1 > m1.1 + 20.0,
+            "字号 18→36 后绑定文本应换更多行、高度显著增长: m1={m1:?} m2={m2:?}"
+        );
     }
 }

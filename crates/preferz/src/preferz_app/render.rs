@@ -17,6 +17,75 @@ fn quantized_font_size(size: f32) -> f32 {
     BASE * RATIO.powf((size / BASE).log(RATIO).round())
 }
 
+/// 文字排版的唯一参数推导入口（P0）：边框测量（`update_text_measured_sizes`）
+/// 与渲染（`draw_text_item`）都从这里取字号与换行宽，**禁止各自推导**——
+/// 历史 bug 正是两条链路各自演化（测量按 canvas 字号、渲染按屏幕量化字号），
+/// 且缓存靠手工失效，导致自由文本边框停在创建时的尺寸。
+pub(crate) struct TextLayoutParams {
+    /// 已按字体族选好、并做 1% 对数栅格量化的 FontId（屏幕像素字号）。
+    pub font_id: egui::FontId,
+    /// `Some(px)` = 绑定文本按容器宽换行；`None` = 自由文本不换行。
+    pub wrap: Option<f32>,
+}
+
+/// 由 item 字段 + 容器屏幕宽推导排版参数。
+///
+/// - `container_screen_width`：绑定文本传容器屏幕矩形宽（换行宽 = 宽 - 12，下限 20）；
+///   自由文本（或容器已丢失）传 `None`。
+/// - 绑定文本字号**不**乘自身 scale（容器缩放仅重排）；自由文本乘 `|scale.x|`
+///   （P2 起 Text.scale 恒 1，此项恒等）。
+pub(crate) fn text_layout_params(
+    font_size: f32,
+    font_family: FontFamily,
+    scale_x: f32,
+    zoom: f32,
+    container_screen_width: Option<f32>,
+) -> TextLayoutParams {
+    match container_screen_width {
+        Some(cw) => TextLayoutParams {
+            font_id: text_font_id(font_family, font_size * zoom),
+            wrap: Some((cw - 12.0).max(20.0)),
+        },
+        None => TextLayoutParams {
+            font_id: text_font_id(font_family, font_size * scale_x.abs() * zoom),
+            wrap: None,
+        },
+    }
+}
+
+/// 字体族 + 屏幕字号 → 量化后的 FontId：Handwriting 用内嵌 851 手写体，
+/// Normal 用 Proportional（思源黑体）。
+fn text_font_id(font_family: FontFamily, screen_size: f32) -> egui::FontId {
+    let size = quantized_font_size(screen_size);
+    if font_family == FontFamily::Handwriting {
+        egui::FontId::new(size, egui::FontFamily::Name(HANDWRITING_FONT_FAMILY.into()))
+    } else {
+        egui::FontId::proportional(size)
+    }
+}
+
+/// 按 [`TextLayoutParams`] 布局一段文字（测量与渲染共用同一 job 构造，返回同一 galley）。
+pub(crate) fn layout_text(
+    ctx: &egui::Context,
+    content: &str,
+    params: &TextLayoutParams,
+    color: egui::Color32,
+) -> std::sync::Arc<egui::Galley> {
+    match params.wrap {
+        Some(wrap) => ctx.fonts_mut(|f| {
+            f.layout_job(egui::text::LayoutJob::simple(
+                content.to_owned(),
+                params.font_id.clone(),
+                color,
+                wrap,
+            ))
+        }),
+        None => {
+            ctx.fonts_mut(|f| f.layout_no_wrap(content.to_owned(), params.font_id.clone(), color))
+        }
+    }
+}
+
 impl PReferZApp {
     /// 绘制 Text item：可选背景色 + 文字。Edit 与 Present 两条渲染路径共用。
     ///
@@ -54,81 +123,66 @@ impl PReferZApp {
         let [tr, tg, tb, ta] = preferz_core::color_space::themed_rgba(*color, dark);
         let text_color = egui::Color32::from_rgba_premultiplied(tr, tg, tb, ta);
         let zoom = self.session.viewport.zoom;
-        // 字体族：Handwriting → 内嵌 851远星夜行手写体；Normal → Proportional（思源黑体）
-        // 字号先量化再排版：缩放中相邻帧尽量复用同一字号，见 `quantized_font_size`。
-        let make_font_id = |size: f32| {
-            let size = quantized_font_size(size);
-            if *font_family == FontFamily::Handwriting {
-                egui::FontId::new(size, egui::FontFamily::Name(HANDWRITING_FONT_FAMILY.into()))
-            } else {
-                egui::FontId::proportional(size)
-            }
-        };
+        // 排版参数（字号量化 / 字体族 / 换行宽）统一由 `text_layout_params` 推导，
+        // 与边框测量同源（P0）。
+        let container_screen_rect = container_id
+            .filter(|cid| self.session.scene.get_item(cid).is_some())
+            .map(|cid| {
+                let container = self
+                    .session
+                    .scene
+                    .get_item(&cid)
+                    .expect("filter 已保证存在");
+                self.session
+                    .viewport
+                    .canvas_rect_to_egui(container.bounding_rect())
+            });
+        let layout_params = text_layout_params(
+            *font_size,
+            *font_family,
+            item.transform.scale.x,
+            zoom,
+            container_screen_rect.map(|r| r.width()),
+        );
 
         // 统一产出 (字形 galley, 绝对屏幕位置) 列表 + 文字内容包围矩形。
-        let (pieces, content_rect) =
-            match container_id.filter(|cid| self.session.scene.get_item(cid).is_some()) {
-                // 绑定文本：换行到容器宽度，按对齐枚举定位（plan #1；默认居中 = 历史行为）
-                Some(cid) => {
-                    let container = self
-                        .session
-                        .scene
-                        .get_item(&cid)
-                        .expect("filter 已保证存在");
-                    let cr = self
-                        .session
-                        .viewport
-                        .canvas_rect_to_egui(container.bounding_rect());
-                    let wrap = (cr.width() - 12.0).max(20.0);
-                    let pad = 6.0 * zoom;
-                    let galley = ui.ctx().fonts_mut(|f| {
-                        f.layout_job(egui::text::LayoutJob::simple(
-                            content.clone(),
-                            make_font_id(*font_size * zoom),
-                            text_color,
-                            wrap,
-                        ))
-                    });
-                    let size = galley.size();
-                    let dx = match align_h {
-                        TextAlignH::Left => pad,
-                        TextAlignH::Center => (cr.width() - size.x) * 0.5,
-                        TextAlignH::Right => cr.width() - size.x - pad,
-                    };
-                    let dy = match align_v {
-                        TextAlignV::Top => pad,
-                        TextAlignV::Middle => (cr.height() - size.y) * 0.5,
-                        TextAlignV::Bottom => cr.height() - size.y - pad,
-                    };
-                    let top_left = cr.min + egui::vec2(dx, dy);
-                    (
-                        vec![(galley, top_left)],
-                        egui::Rect::from_min_size(top_left, size),
-                    )
-                }
-                // 自由文本（或容器已丢失）：按自身 transform 定位，字号叠加 scale；
-                // 对齐枚举不生效（单行无框，恒 top-left）
-                None => {
-                    let origin = self
-                        .session
-                        .viewport
-                        .canvas_to_pos2(item.canvas_corners()[0]);
-                    // scale.x（等比缩放场景下 scale.y 相同；非等比 egui text 不支持非均匀缩放）
-                    let effective_font_size = *font_size * item.transform.scale.x.abs() * zoom;
-                    let galley = ui.ctx().fonts_mut(|f| {
-                        f.layout_no_wrap(
-                            content.clone(),
-                            make_font_id(effective_font_size),
-                            text_color,
-                        )
-                    });
-                    let size = galley.size();
-                    (
-                        vec![(galley, origin)],
-                        egui::Rect::from_min_size(origin, size),
-                    )
-                }
-            };
+        let (pieces, content_rect) = match container_screen_rect {
+            // 绑定文本：换行到容器宽度，按对齐枚举定位（plan #1；默认居中 = 历史行为）
+            Some(cr) => {
+                let pad = 6.0 * zoom;
+                let galley = layout_text(ui.ctx(), content, &layout_params, text_color);
+                let size = galley.size();
+                let dx = match align_h {
+                    TextAlignH::Left => pad,
+                    TextAlignH::Center => (cr.width() - size.x) * 0.5,
+                    TextAlignH::Right => cr.width() - size.x - pad,
+                };
+                let dy = match align_v {
+                    TextAlignV::Top => pad,
+                    TextAlignV::Middle => (cr.height() - size.y) * 0.5,
+                    TextAlignV::Bottom => cr.height() - size.y - pad,
+                };
+                let top_left = cr.min + egui::vec2(dx, dy);
+                (
+                    vec![(galley, top_left)],
+                    egui::Rect::from_min_size(top_left, size),
+                )
+            }
+            // 自由文本（或容器已丢失）：按自身 transform 定位（字号已由
+            // text_layout_params 乘入 |scale.x|）；对齐枚举不生效（单行无框，恒 top-left）
+            None => {
+                let origin = self
+                    .session
+                    .viewport
+                    .canvas_to_pos2(item.canvas_corners()[0]);
+                let galley = layout_text(ui.ctx(), content, &layout_params, text_color);
+                let size = galley.size();
+                (
+                    vec![(galley, origin)],
+                    egui::Rect::from_min_size(origin, size),
+                )
+            }
+        };
 
         if let Some(bg) = background {
             let pad = 4.0 * zoom;

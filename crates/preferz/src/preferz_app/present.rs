@@ -159,6 +159,10 @@ impl PReferZApp {
         let frame_rect = frame.bounding_rect();
         self.present_apply_fit(ctx, screen_rect, frame_rect);
         let frame_screen_rect = self.session.viewport.canvas_rect_to_egui(frame_rect);
+        // 演示模式同样跑文字测量（P0）：进演示后 viewport.zoom 变了，自由文本的
+        // 字形按 `font_size × zoom` 渲染，边框/裁剪矩形必须同步（此前只有编辑
+        // 路径测量，演示下 measured_size 可能是打开文件后未测的估算值）。
+        self.update_text_measured_sizes(ctx);
 
         // 画布背景跟随主题（D2）；Present 为不透明演示背景。
         let present_bg = self.theme.canvas_bg(ctx);

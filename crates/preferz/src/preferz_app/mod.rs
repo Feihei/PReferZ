@@ -504,6 +504,9 @@ pub struct PReferZApp {
     /// 属性侧栏里进行中的连续编辑（滑块/取色器拖动中的旧值快照，Phase H）。
     /// `Some` 表示有一段尚未入栈的连续改动，见 [`PropEdit`]。
     prop_edit_pending: Option<PropEdit>,
+    /// 文字测量缓存键（P0）：`update_text_measured_sizes` 每帧与当前排版输入比较，
+    /// 相等才跳过重排。键控取代"写入路径手工清 measured_size"（见 `text_edit.rs`）。
+    text_measure_cache: HashMap<ItemId, text_edit::TextMeasureKey>,
     /// 本帧是否有属性控件在变更（Phase H）。面板末尾据此决定是否提交
     /// 待合并的连续编辑——必须整帧没人变才提交，否则同一帧内后一个
     /// 未变化的控件会把前一个控件的编辑提前结算掉。
@@ -1080,6 +1083,7 @@ impl PReferZApp {
             logo_texture: None,
             prop_edit_pending: None,
             prop_changed_this_frame: false,
+            text_measure_cache: HashMap::new(),
             export_dialog: ExportDialogState::default(),
             export_fonts: None,
             link_badge_rects: Vec::new(),
