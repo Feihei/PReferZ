@@ -1,6 +1,6 @@
 # ADR-0009: 多进程同文档——先开者持写权，后开者软只读并跟随同步
 
-- 状态：已接受（待实施，清单见 [plan.md](../plan.md)）
+- 状态：已接受（T1–T6 已实施，提交与人工复验清单见 [plan.md](../plan.md)）
 - 日期：2026-12-21
 - 参考：[ADR-0004](0004-prz-sole-format.md)、[ADR-0007](0007-keymap-no-customization.md)、MCP 天选窗口三态状态机（`mcp-endpoint.json` + `McpServe::tick`，见 AGENTS.md 与 CHANGELOG §MCP 多实例归属）
 
