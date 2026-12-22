@@ -4,11 +4,13 @@
 //!
 //! 帮助页按基色空间设计：元素颜色存亮色基值，暗色主题由绘制期
 //! `apply_dark_mode_filter` 整体翻转（文本/形状一致），无需垫纸张底版。
-//! 上面排版警示横幅 + 七张功能卡片。画布文本为单行 Text item，逐行摆放。
+//! 上面排版警示横幅 + 九张功能卡片（八张双列 + 一张全宽 CLI·MCP）。
+//! 画布文本为单行 Text item，逐行摆放。
 //!
 //! **两种语言共用同一套版位**（[`SLOTS`]），只有文案在 [`ZH`] / [`EN`] 里分开：
 //! 翻译不会把布局改歪，改版式也只需动一处。因此两张卡片允许的条目数由版位高度
 //! 决定（普通卡最多 6 行、`y + 52 + 5 * 30` 仍留白），改文案时别加行。
+//! 行宽上限：普通卡文本区约 368px、全宽卡约 824px（17px 字号），改完建议实测。
 //!
 //! 不要再手工在 PReferZ 里改画布然后「另存为」覆盖这两个文件——那样下次跑
 //! 生成器就会被冲掉，而且中文版改了英文版不会跟着改。
@@ -84,7 +86,7 @@ fn add_rect(
     scene.add_item(item);
 }
 
-/// 卡片的版位（两种语言共用）。第 7 张是全宽 CLI·MCP 卡。
+/// 卡片的版位（两种语言共用）。前 8 张是双列普通卡，第 9 张是全宽 CLI·MCP 卡。
 struct Slot {
     x: f32,
     y: f32,
@@ -92,7 +94,7 @@ struct Slot {
     h: f32,
 }
 
-const SLOTS: [Slot; 7] = [
+const SLOTS: [Slot; 9] = [
     Slot {
         x: 48.0,
         y: 264.0,
@@ -132,6 +134,18 @@ const SLOTS: [Slot; 7] = [
     Slot {
         x: 48.0,
         y: 1116.0,
+        w: 408.0,
+        h: 260.0,
+    },
+    Slot {
+        x: 504.0,
+        y: 1116.0,
+        w: 408.0,
+        h: 260.0,
+    },
+    Slot {
+        x: 48.0,
+        y: 1400.0,
         w: 864.0,
         h: 350.0,
     },
@@ -153,7 +167,7 @@ struct LangCopy {
     /// 主键修饰的换算说明。帮助文档编译期烘进二进制、全平台共用一份，
     /// 所以这里不能写 `⌘`（Windows 用户看不懂），只能说明换算关系。
     platform_note: &'static str,
-    cards: [CardCopy; 7],
+    cards: [CardCopy; 9],
     footer: &'static str,
 }
 
@@ -169,7 +183,7 @@ const ZH: LangCopy = LangCopy {
             lines: &[
                 "滚轮 缩放 · 中键拖拽 平移",
                 "触控板 双指平移 · 捏合缩放",
-                "Shift+1 适应画布内容",
+                "Shift+1 / 左下取景框按钮 适应画布内容",
                 "Shift+2 缩放到选中 · Shift+3 缩放 100%",
                 "F5 演示模式 · 方向键翻页",
                 "Home / End 演示跳到首尾页",
@@ -180,7 +194,7 @@ const ZH: LangCopy = LangCopy {
             lines: &[
                 "V/1 选择 · R/2 矩形 · D/3 菱形",
                 "O/4 椭圆 · A/5 直角箭头 · L/6 直线",
-                "Shift+P 多边形 · P 徒手画",
+                "Shift+P 多边形 · P/7 徒手画",
                 "8 文字 · F 画框",
                 "C 裁剪 · I 取色器",
             ],
@@ -208,12 +222,14 @@ const ZH: LangCopy = LangCopy {
             ],
         },
         CardCopy {
-            title: "撤销 · 层级",
+            title: "撤销 · 层级 · 变换",
             lines: &[
                 "Ctrl+Z 撤销 · Ctrl+Shift+Z / Ctrl+Y 重做",
                 "Ctrl+] / Ctrl+[ 上移 / 下移一层",
                 "Ctrl+Shift+] / Ctrl+Shift+[ 置顶 / 置底",
-                "拖拽、缩放、改色都可撤销，放心试验",
+                "拖旋转手柄 · Ctrl 吸附 45° · 双击复位",
+                "文字随对象旋转 · 缩放手柄改字号",
+                "文字无拉伸/镜像 · Ctrl 自由缩放无效",
             ],
         },
         CardCopy {
@@ -225,6 +241,28 @@ const ZH: LangCopy = LangCopy {
                 "点击元素右上 ↗ 角标打开其链接",
                 "T 工具栏显隐 · N 属性栏显隐",
                 "文件与应用操作在左上角菜单",
+            ],
+        },
+        CardCopy {
+            title: "主菜单 · 关于",
+            lines: &[
+                "左上角菜单：新建 / 打开 / 保存 / 另存为",
+                "载入图片 · 导出 PNG/JPG · 图片到文件夹",
+                "Mermaid · 演示 · 设置 · 关于 · 退出",
+                "关于 → 检查更新（手动查 GitHub 最新版）",
+                "Ctrl+Shift+P 在指针处打开右键菜单",
+                "右键只剩元素操作；画布右键只有粘贴",
+            ],
+        },
+        CardCopy {
+            title: "多窗口 · 只读",
+            lines: &[
+                "同一 .prz 双开：先开者可写，后开者只读",
+                "只读窗口仍可本地编辑，Ctrl+S 被拦截",
+                "弹窗：另存为 / 放弃改动 / 重新检测",
+                "磁盘变化自动刷新；有本地改动先询问",
+                "对方关闭后点「重新检测」升级为可写",
+                "保存撞外部改动：覆盖 / 另存为 / 放弃重载",
             ],
         },
         CardCopy {
@@ -249,7 +287,7 @@ const ZH: LangCopy = LangCopy {
 const EN: LangCopy = LangCopy {
     file: "help-en.prz",
     title: "PReferZ Help",
-    banner: "※ This window is the built-in help: edits here are not saved — reopen to restore the original.",
+    banner: "※ This window is the built-in help: edits are not saved — reopen to restore the original.",
     banner_sub: "To keep changes: top-left menu → Save As (Ctrl+Shift+S) stores it as a regular .prz project.",
     platform_note:
         "On macOS: Ctrl means Cmd, Alt means Option. Trackpad: two-finger pan, pinch to zoom.",
@@ -259,7 +297,7 @@ const EN: LangCopy = LangCopy {
             lines: &[
                 "Wheel zoom · Middle-drag pan",
                 "Trackpad two-finger pan · pinch zoom",
-                "Shift+1 zoom to fit content",
+                "Shift+1 / bottom-left fit button zooms to fit",
                 "Shift+2 zoom to selection · Shift+3 100%",
                 "F5 present mode · Arrows turn pages",
                 "Home / End jump to first/last page",
@@ -270,7 +308,7 @@ const EN: LangCopy = LangCopy {
             lines: &[
                 "V/1 select · R/2 rectangle · D/3 diamond",
                 "O/4 ellipse · A/5 arrow · L/6 line",
-                "Shift+P polygon · P freedraw",
+                "Shift+P polygon · P/7 freedraw",
                 "8 text · F frame",
                 "C crop · I eyedropper",
             ],
@@ -298,12 +336,14 @@ const EN: LangCopy = LangCopy {
             ],
         },
         CardCopy {
-            title: "Undo · Z-order",
+            title: "Undo · Z-order · Transform",
             lines: &[
                 "Ctrl+Z undo · Ctrl+Shift+Z / Ctrl+Y redo",
                 "Ctrl+] / Ctrl+[ raise / lower one",
                 "Ctrl+Shift+] / Ctrl+Shift+[ front / back",
-                "Drag, resize, recolor — all undoable",
+                "Rotate: Ctrl snaps 45° · double-click resets",
+                "Text resizes by font size · rotates with item",
+                "No stretch/mirror for text; Ctrl free-scale off",
             ],
         },
         CardCopy {
@@ -315,6 +355,28 @@ const EN: LangCopy = LangCopy {
                 "Click the ↗ badge to open an item's link",
                 "T toggle toolbar · N toggle props",
                 "Top-left menu: files & app actions",
+            ],
+        },
+        CardCopy {
+            title: "Main menu · About",
+            lines: &[
+                "Top-left menu: New / Open / Save / Save As",
+                "Load Image · Export PNG/JPG · Folders",
+                "Mermaid · Present · Settings · About",
+                "About: manual GitHub latest-release check",
+                "Ctrl+Shift+P opens context menu at pointer",
+                "Right-click: elements only; canvas = Paste",
+            ],
+        },
+        CardCopy {
+            title: "Multi-window · Read-only",
+            lines: &[
+                ".prz twice: first writable, next read-only",
+                "Read-only edits locally; Ctrl+S is blocked",
+                "Dialog: Save As / Discard / Recheck",
+                "Disk changes reload; local edits ask first",
+                "Click Recheck to upgrade after it closes",
+                "External change: Overwrite / Save As / Reload",
             ],
         },
         CardCopy {
@@ -349,6 +411,18 @@ fn build_scene(copy: &LangCopy) -> Scene {
         44.0,
         INK,
         FontFamily::Handwriting,
+    );
+    // 版本号在标题右侧：两种语言的手写体标题实测均为 264px 宽（48 → 312），
+    // 20px 版本文本约 55px 宽，x=336 留出 24px 间距；y=40 使两者垂直居中对齐。
+    // 版本号取自编译期 Cargo.toml，bump 版本后重跑生成器即可同步。
+    add_text(
+        &mut scene,
+        &format!("v{}", env!("CARGO_PKG_VERSION")),
+        336.0,
+        40.0,
+        20.0,
+        FAINT,
+        FontFamily::Normal,
     );
 
     // —— 警示横幅 ——
@@ -392,7 +466,7 @@ fn build_scene(copy: &LangCopy) -> Scene {
         FontFamily::Normal,
     );
 
-    // —— 功能卡片（2 列 × 3 行 + 1 张全宽 CLI·MCP 卡）——
+    // —— 功能卡片（2 列 × 4 行 + 1 张全宽 CLI·MCP 卡）——
     for (slot, card) in SLOTS.iter().zip(copy.cards.iter()) {
         add_rect(
             &mut scene,
@@ -433,7 +507,7 @@ fn build_scene(copy: &LangCopy) -> Scene {
         &mut scene,
         copy.footer,
         48.0,
-        1496.0,
+        1780.0,
         17.0,
         FAINT,
         FontFamily::Normal,
