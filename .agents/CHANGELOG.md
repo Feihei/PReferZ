@@ -2442,3 +2442,41 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   并保留视口与选中；只读窗口 dirty 时不被静默重载而是弹三选一；先开者退出后「重新检测」
   升级可写；两进程 autosave 互不覆盖；外部改写后保存触发「覆盖保存 / 另存为 / 放弃并重载」
   三选一弹窗行为正确。
+
+---
+
+## 关于对话框 + 更新检查 + 自动保存档位 / 批量导入修复（2026-12-21，`50c83e4`）
+
+- **关于对话框**：新增 `preferz_app/update_check.rs`——手写 semver 风格比较（含预发布后缀、`v` 前缀、两段版本号补齐），零新依赖；「检查更新」走系统 `curl` 拉 GitHub 最新 release 标签，给出已是最新 / 发现新版本（可前往下载）/ 检查失败三态；关于框展示当前版本（`CARGO_PKG_VERSION`）、简介与仓库链接。
+- **自动保存间隔**：设置面板从滑块改为固定分钟档位按钮（`AUTOSAVE_INTERVAL_PRESETS_MIN = [1, 10, 30, 60, 120]`，默认 1 分钟）；`normalize_autosave_interval` 把旧配置按最近档位归一；顺带修复滑块改动从未被持久化的问题。
+- **批量图片导入**：多文件拖入 / 粘贴共用同一个导入通道，逐张全部导入并在结束时清除进度提示（修复只有第一张成功、进度条残留）。
+- 新增/调整 i18n 键（关于对话框、自动保存档位相关，中英齐备）。
+
+## 主菜单 + 右键菜单瘦身 + 右键选中（2026-12-21，`0eab50c` / `d9baa23` / `e4eb9f7`）
+
+- **右键命中语义**（`0eab50c`）：右键先命中测试——命中元素且未完全在选区内时选中它（按组扩展），弹元素菜单；命中空白保留当前选区弹画布菜单（Excalidraw 同款）；键盘菜单键走同一路径；补回归测试。
+- **左上角主菜单**（`d9baa23`）：文档 / 应用级操作集中到左上角 ☰ 菜单——新建、打开、保存、另存为、载入图片、导出合并子菜单（PNG/JPG 全部/选中 + 图片到文件夹全部/选中）、Mermaid、演示、设置、关于、退出；主菜单独立于工具栏，工具栏隐藏时仍可用；☰ 图标用 painter 画（字形不在内嵌字体 cmap）；同步更新欢迎页提示。
+- **右键菜单分层**：画布右键只剩「粘贴」；元素菜单只放元素操作（删除移到底部，新增创建副本 `Ctrl+D`，调整层级顺序，给剪切/复制/创建副本/编组/解组/删除/链接/裁剪/层级补快捷键提示，「解组」仅在选区含编组项时显示）；修复条件分组之间重复分隔线；粘贴入口统一（优先应用内剪贴板元素，否则系统剪贴板图片）。
+- **视图控件挪位**（`e4eb9f7`）：左下缩放 HUD 新增适应画布按钮（`Shift+1`）；取色器开关移入工具栏全局开关；属性面板层级按钮提示补快捷键。
+
+## 文字尺寸模型：字号单一来源 + 自由文本旋转（P0–P2，2026-12-21，`34762b6` / `8008631` / `e6af006`）
+
+> 决策：字号是文字视觉大小的唯一来源（类 Office / Illustrator），文字不允许非等比拉伸；分 P0 键控测量 → P1 自由文本旋转 → P2 `scale` 恒 1。
+
+- **P0 键控测量**（`34762b6`）：`render.rs` 新增 `TextLayoutParams` / `text_layout_params()` / `text_font_id()` / `layout_text()`，测量与渲染共用同一份 galley 参数；`update_text_measured_sizes` 改为 `TextMeasureKey` 键控缓存（内容哈希 + 量化屏幕字号 + 字体族 + 换行宽 + 自由文本 base 除数），每帧对比、`measured_size.is_none()` 强制重测——修掉属性面板改字号/字体后边框停在创建尺寸的根因（`apply_continuous` 走 `preview_applied`，`SetTextStyle` 首次 redo 被跳过，旧的手动清缓存永不触发）；Present 模式在 fit 改变 zoom 后补测量。
+- **P1 自由文本旋转**（`8008631`）：`draw_text_item` 改用 `TextShape::with_angle(transform.rotation)`（枢轴=局部原点 `transform.pos`，与 core `local_to_canvas` 同手性）；背景色块随旋转；绑定文本角度恒 0；旋转手柄对自由文本开放（`should_show_rotate` 扩为 Pixmap + 自由文本）。已知限制：旋转自由文本的编辑覆盖层仍轴对齐。
+- **P2 字号单一尺寸源**（`e6af006`）：core `Item::normalize_text_transform()`（旧档 `font_size *= |scale.x|` 烘焙、scale→(1,1)、清 flip，幂等）+ `TEXT_FONT_SIZE_MIN/MAX = 6/200`；`TransformItem` 对 Text 只应用 pos + 旋转、`FlipItems` 跳过 Text；加载 `.prz` 时跑迁移；拖动自由文本手柄改 `font_size`（对角投影等比、锚点角保持、每帧从起始态重算），提交 `MultiCommand(SetTextStyle + TransformItem)` 一条 undo + `FlashFontSize` 提示；Ctrl 自由缩放对文字无效；`text_layout_params` 去掉 scale 因子。
+- 测试：键控重测（边框跟字号 / 绑定文本重排）、旋转角度与手性、旋转手柄可见性、归一化幂等与 undo 对称、旧档迁移、拖动改字号锚点不动与单条 undo。
+
+## 旋转易用性 + 缩放光标修复（2026-12-21，`b7282d0` / `0ba60c0`）
+
+- **Ctrl 吸附 45° + 双击复位**（`b7282d0`）：`apply_rotate_drag(snap_45)` 按住 Ctrl 时最终角度吸附 `FRAC_PI_4` 的整数倍、包围盒中心保持不动；双击旋转手柄调 `reset_rotation_at_handle` 绕当前中心归 0，一条 `TransformItem` undo，并消费双击不再触发下层双击动作（仅单选，`TransformHandles::hit_test` 命中）；`update_drag_preview` 修饰键参数改名 `modifier_ctrl` / `modifier_shift`。
+- **缩放光标方向**（`0ba60c0`）：原先角点标签到光标的方向映射写反（两条对角线镜像）；改为按悬停角点与对角的屏幕空间对角线选 `ResizeNorthWest` / `ResizeNorthEast`（旋转元素也正确）；裁剪模式不再更新隐藏手柄的 hover，由裁剪角点自己的对角线光标负责。
+- 测试：40° 自由 / 45° 吸附 / -30°→-45° 且中心不动、双击复位保持中心并可 undo、轴对齐与旋转 90° 的角点光标、裁剪四角光标。
+
+## 工具栏图标统一 + 内置帮助扩充（2026-12-21 ~ 12-22，`c41c169` / `e21f691` / `88fcdbc`）
+
+- **图标与按钮统一**（`c41c169`）：全部工具图标（含取色器）用 painter 画在共享 24×24 网格、1.5px 线宽；取色器移入绘制工具组并带选中填充与快捷键角标；主菜单、工具、取色器、开关、帮助按钮统一 28px；工具栏行间距收敛为单一 2px gap。
+- **帮助文档同步**（`e21f691`）：修正失效指引——不存在的「文件」菜单改为「左上角菜单」、右键菜单不再列全部功能、MCP 接管需确认；重新生成中英 `assets/help.prz` / `help-en.prz`。
+- **帮助扩充**（`88fcdbc`）：版位 7 卡扩为 9 卡（2×4 + 全宽 CLI·MCP 卡），新增「主菜单 · 关于」「多窗口 · 只读」两张卡，补旋转吸附/双击复位、文字缩放手柄语义、左下取景框按钮、`P/7` 徒手画、Ctrl+Shift+P 右键菜单键；标题右侧写入 `v{CARGO_PKG_VERSION}`（**bump 版本后需重跑 `gen_help_doc` 才能同步版本号**）；修掉英文版 banner 首行溢出警示框。
+- 质量门：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -D warnings`、`cargo test --workspace` 全绿。
