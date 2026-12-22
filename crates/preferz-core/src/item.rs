@@ -422,8 +422,9 @@ pub struct Item {
     /// `#[serde(default)]`：旧存档无此字段按未编组加载。
     #[serde(default)]
     pub group_id: Option<Uuid>,
-    /// 元素超链接（plan #6，决策 H1）：web URL（http/https）或本地 `.prz`
-    /// 项目文件路径。`None` = 无链接。
+    /// 元素超链接（plan #6，决策 H1；issue #1 扩展本地文件/文件夹）：
+    /// web URL（http/https）、本地 `.prz` 项目文件或任意本地文件/文件夹路径。
+    /// `None` = 无链接。
     /// `#[serde(default)]`：旧存档无此字段按无链接加载。
     #[serde(default)]
     pub link: Option<String>,
@@ -2021,16 +2022,105 @@ pub enum LinkTarget {
     Web(String),
     /// 本地 `.prz` 项目文件（已解析为绝对路径），spawn 新窗口打开（H2）。
     LocalPrz(std::path::PathBuf),
-    /// 无法识别或目标不存在（空串 / 非 http(s) 协议的 URL 形态 / 路径不存在 /
-    /// 存在但不是 `.prz`），UI 层提示后放弃。
+    /// 本地普通文件 / 文件夹（已解析路径），交系统默认程序打开（issue #1）。
+    LocalPath(std::path::PathBuf),
+    /// 策略 B 拦截：高危可执行/脚本/快捷方式/安装包后缀，或 UNC/远程路径。
+    Blocked,
+    /// 无法识别或目标不存在（空串 / 非白名单协议 / 路径不存在）。
     Invalid,
 }
 
+/// 高危链接后缀（策略 B，issue #1）：小写、无前导点。本地目标命中即
+/// [`LinkTarget::Blocked`]，不交 OS 默认程序（防 `.prz` 被当启动器）。
+const BLOCKED_LINK_EXTENSIONS: &[&str] = &[
+    // Windows：可执行 / 脚本 / 快捷方式 / 安装包 / 管理单元
+    "exe",
+    "com",
+    "bat",
+    "cmd",
+    "btm",
+    "pif",
+    "scr",
+    "cpl",
+    "hta",
+    "msi",
+    "msp",
+    "mst",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "ps1",
+    "psm1",
+    "psd1",
+    "ps1xml",
+    "reg",
+    "inf",
+    "ins",
+    "isp",
+    "lnk",
+    "url",
+    "scf",
+    "chm",
+    "hlp",
+    "job",
+    "diagcab",
+    "diagpkg",
+    "appref-ms",
+    "application",
+    "appx",
+    "appxbundle",
+    "msix",
+    "msixbundle",
+    "xll",
+    "dll",
+    "ocx",
+    "sys",
+    "drv",
+    "msc",
+    "gadget",
+    "library-ms",
+    "search-ms",
+    "searchconnector-ms",
+    "settingcontent-ms",
+    "website",
+    "workflow",
+    // macOS：应用包 / 脚本 / 自动化 / 安装包
+    "app",
+    "command",
+    "tool",
+    "scpt",
+    "scptd",
+    "pkg",
+    "mpkg",
+    "action",
+    // Linux / 通用：shell 脚本 / 桌面启动器 / 软件包
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "csh",
+    "ksh",
+    "run",
+    "desktop",
+    "appimage",
+    "deb",
+    "rpm",
+    // 在宿主解释器中运行的包
+    "jar",
+    "jnlp",
+];
+
 /// 清洗用户输入的链接文本（Excalidraw `normalizeLink` 的极简对应物）：
-/// 去首尾空白；空串归 `None`。不做协议改写——协议合法性由
-/// [`classify_link`] 按「http(s) = web，其余 = 本地路径」二元判定。
+/// 去首尾空白、去掉成对包裹的双引号（Windows「复制为路径」产物）；空串归
+/// `None`。不做协议改写——协议合法性由 [`classify_link`] 判定。
 pub fn sanitize_link(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
     if trimmed.is_empty() {
         None
     } else {
@@ -2038,14 +2128,18 @@ pub fn sanitize_link(raw: &str) -> Option<String> {
     }
 }
 
-/// 链接分类（决策 H3：web URL 走浏览器；其余视为本地路径，相对路径优先按
-/// `base_dir` 解析，不存在再按绝对路径——已绝对则直接判定）。
+/// 链接分类（决策 H3 + issue #1 扩展）：web URL 走浏览器；本地 `.prz` spawn
+/// 新窗口；其余本地文件 / 文件夹交系统默认程序；高危后缀与远程路径按
+/// 策略 B 拦截（[`LinkTarget::Blocked`]）。相对路径按 `base_dir` 解析。
 ///
-/// - `http://` / `https://` 前缀（大小写不敏感）→ [`LinkTarget::Web`]；
-///   其它协议形态（`javascript:`、`file://` 等）一律不识别为 web，落入本地
-///   路径分支后因不存在而 `Invalid`——天然拒绝协议注入。
-/// - 本地路径：相对输入经 `base_dir.join()` 解析；要求目标存在且扩展名为
-///   `prz`，否则 `Invalid`。
+/// - `http://` / `https://` → [`LinkTarget::Web`]；
+/// - `file://` URI（`file:///…`、`file://localhost/…`，路径支持 `%XX` UTF-8
+///   编码）→ 本地路径；带其它 host 的 `file://server/…` 视为网络路径拦截；
+/// - 其它协议形态（`javascript:`、`data:` 等）一律 `Invalid`——天然拒绝协议
+///   注入；
+/// - 本地路径：相对输入经 `base_dir.join()` 解析；必须存在，命中高危后缀或
+///   UNC/设备路径 → `Blocked`，`.prz` 文件 → `LocalPrz`，其余文件/目录 →
+///   `LocalPath`。
 pub fn classify_link(link: &str, base_dir: Option<&std::path::Path>) -> LinkTarget {
     let Some(link) = sanitize_link(link) else {
         return LinkTarget::Invalid;
@@ -2054,10 +2148,13 @@ pub fn classify_link(link: &str, base_dir: Option<&std::path::Path>) -> LinkTarg
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return LinkTarget::Web(link);
     }
-    // 本地路径：拒绝 URL 形态里可能被 shell 消费的协议头（file: 等）。
+    if lower.starts_with("file://") {
+        return classify_file_uri(&link);
+    }
+    // 本地路径：拒绝 URL 形态里可能被 shell 消费的协议头（javascript: 等）。
     if link.contains(':') && !std::path::Path::new(&link).is_absolute() {
-        // 形如 "file://..." / "javascript:..." 的带协议串（Windows 盘符
-        // "C:\..." 是绝对路径，已在 is_absolute 分支放行）。
+        // 形如 "javascript:..." 的带协议串（Windows 盘符 "C:\..." 是绝对
+        // 路径，已在 is_absolute 分支放行）。
         return LinkTarget::Invalid;
     }
     let path = std::path::Path::new(&link);
@@ -2069,10 +2166,132 @@ pub fn classify_link(link: &str, base_dir: Option<&std::path::Path>) -> LinkTarg
             None => path.to_path_buf(),
         }
     };
-    if resolved.extension().and_then(|e| e.to_str()) == Some("prz") && resolved.is_file() {
-        LinkTarget::LocalPrz(resolved)
+    classify_local_path(resolved)
+}
+
+/// 本地路径终判（[`classify_link`] 的绝对路径分支与 `file://` 共用）：
+/// 网络/设备命名空间 → `Blocked`；不存在 → `Invalid`；`.prz` 文件 →
+/// `LocalPrz`；高危后缀 → `Blocked`；其余文件或目录 → `LocalPath`。
+fn classify_local_path(path: std::path::PathBuf) -> LinkTarget {
+    if is_blocked_network_path(&path) {
+        return LinkTarget::Blocked;
+    }
+    if !path.exists() {
+        return LinkTarget::Invalid;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if path.is_file() && ext.as_deref() == Some("prz") {
+        return LinkTarget::LocalPrz(path);
+    }
+    if ext
+        .as_deref()
+        .is_some_and(|e| BLOCKED_LINK_EXTENSIONS.contains(&e))
+    {
+        return LinkTarget::Blocked;
+    }
+    if path.is_file() || path.is_dir() {
+        LinkTarget::LocalPath(path)
     } else {
         LinkTarget::Invalid
+    }
+}
+
+/// `file://` URI 转本地目标：空 authority 或 `localhost` 视为本机；其它
+/// host（`file://server/share/…`）属远程路径，按策略 B 直接拦截。
+/// 路径部分做 `%XX` 字节解码（UTF-8）。
+fn classify_file_uri(link: &str) -> LinkTarget {
+    let rest = &link["file://".len()..];
+    let (authority, raw_path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return LinkTarget::Blocked;
+    }
+    let Some(decoded) = percent_decode(raw_path) else {
+        return LinkTarget::Invalid;
+    };
+    match file_uri_path_to_local(&decoded) {
+        Some(path) => classify_local_path(path),
+        None => LinkTarget::Invalid,
+    }
+}
+
+/// `file://` 解码后的路径部分 → 本地路径（平台规则不同）：
+/// Windows 只认 `/X:/…` 盘符形式（去前导 `/`）；Unix 要求绝对 `/…`。
+#[cfg(windows)]
+fn file_uri_path_to_local(decoded: &str) -> Option<std::path::PathBuf> {
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes[3] == b'/' || bytes[3] == b'\\')
+    {
+        Some(std::path::PathBuf::from(&decoded[1..]))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn file_uri_path_to_local(decoded: &str) -> Option<std::path::PathBuf> {
+    if decoded.starts_with('/') {
+        Some(std::path::PathBuf::from(decoded))
+    } else {
+        None
+    }
+}
+
+/// 网络 / 设备命名空间路径判定：Windows 的 UNC（`\\server\share`）、
+/// `\\?\UNC\…` 与设备路径（`\\.\…`）按策略 B 拦截；Unix 无此形态。
+fn is_blocked_network_path(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => matches!(
+                prefix.kind(),
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
+            ),
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// `%XX` 百分号解码（按字节解，结果须为合法 UTF-8）；非法转义返回 `None`。
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -2108,8 +2327,13 @@ mod tests {
     #[test]
     fn sanitize_link_trims_and_rejects_empty() {
         assert_eq!(sanitize_link("  https://a.b  "), Some("https://a.b".into()));
+        assert_eq!(
+            sanitize_link("  \"E:\\临时\\工地照片\"  "),
+            Some("E:\\临时\\工地照片".into())
+        );
         assert_eq!(sanitize_link("   "), None);
         assert_eq!(sanitize_link(""), None);
+        assert_eq!(sanitize_link("\"\""), None);
     }
 
     #[test]
@@ -2130,8 +2354,10 @@ mod tests {
         let base = std::path::Path::new("E:/nonexistent-base");
         for evil in [
             "javascript:alert(1)",
-            "file:///c:/windows",
             "data:text/html,x",
+            "cmd:/c calc",
+            "file:/c:/windows",
+            "file:///c:/windows/evil%ZZ",
         ] {
             assert_eq!(
                 classify_link(evil, Some(base)),
@@ -2141,22 +2367,52 @@ mod tests {
         }
     }
 
-    #[test]
-    fn classify_local_prz_relative_then_absolute() {
-        let dir = std::env::temp_dir();
-        let name = format!(
-            "preferz_link_{}.prz",
+    /// 测试用唯一临时目录（并行测试互不踩）。
+    fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "preferz_link_{tag}_{}_{}",
+            std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        );
-        let target = dir.join(&name);
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 测试用路径 percent-encoding（保留 ASCII 字母数字与 `/ : . - _ ~`）。
+    fn percent_encode_path(s: &str) -> String {
+        let mut out = String::new();
+        for &b in s.as_bytes() {
+            let literal =
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b':' | b'.' | b'-' | b'_' | b'~');
+            if literal {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    /// 构造本机绝对路径的 `file://` URI（`authority` 为空 → `file:///…`）。
+    fn file_uri_for_local(path: &std::path::Path, authority: &str) -> String {
+        let raw = path.to_str().unwrap().replace('\\', "/");
+        let abs = raw.trim_start_matches('/');
+        format!("file://{authority}/{}", percent_encode_path(abs))
+    }
+
+    #[test]
+    fn classify_local_prz_relative_then_absolute() {
+        let dir = unique_temp_dir("prz");
+        let name = "board.prz";
+        let target = dir.join(name);
         std::fs::write(&target, b"x").unwrap();
 
         // 相对路径按 base 解析
         assert_eq!(
-            classify_link(&name, Some(&dir)),
+            classify_link(name, Some(&dir)),
             LinkTarget::LocalPrz(target.clone())
         );
         // 绝对路径直接判定
@@ -2164,20 +2420,138 @@ mod tests {
             classify_link(target.to_str().unwrap(), Some(&dir)),
             LinkTarget::LocalPrz(target.clone())
         );
-        // 存在但不是 .prz → Invalid
-        let txt = dir.join(format!("{name}.txt"));
+        // 大写扩展名同样识别（大小写敏感比较是旧实现的坑）
+        let upper = dir.join("UPPER.PRZ");
+        std::fs::write(&upper, b"x").unwrap();
+        assert_eq!(
+            classify_link(upper.to_str().unwrap(), Some(&dir)),
+            LinkTarget::LocalPrz(upper.clone())
+        );
+        // 带成对引号的路径（Windows「复制为路径」）清洗后照常识别
+        let quoted = format!("\"{}\"", target.display());
+        assert_eq!(
+            classify_link(&quoted, Some(&dir)),
+            LinkTarget::LocalPrz(target.clone())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_local_files_and_dirs() {
+        let dir = unique_temp_dir("local");
+        let txt = dir.join("notes.txt");
         std::fs::write(&txt, b"x").unwrap();
+
+        // 普通文件 → LocalPath（不再限定 .prz）
         assert_eq!(
             classify_link(txt.to_str().unwrap(), Some(&dir)),
-            LinkTarget::Invalid
+            LinkTarget::LocalPath(txt.clone())
         );
-        // 不存在的 .prz → Invalid
+        // 相对路径按 base 解析
+        assert_eq!(
+            classify_link("notes.txt", Some(&dir)),
+            LinkTarget::LocalPath(txt.clone())
+        );
+        // 目录（含尾部分隔符形式）→ LocalPath
+        assert_eq!(
+            classify_link(dir.to_str().unwrap(), None),
+            LinkTarget::LocalPath(dir.clone())
+        );
+        let with_sep = format!("{}/", dir.to_str().unwrap());
+        assert_eq!(
+            classify_link(&with_sep, None),
+            LinkTarget::LocalPath(dir.clone())
+        );
+        // 不存在的目标 → Invalid
         assert_eq!(
             classify_link("no_such_file_12345.prz", Some(&dir)),
             LinkTarget::Invalid
         );
-        let _ = std::fs::remove_file(&target);
-        let _ = std::fs::remove_file(&txt);
+        assert_eq!(
+            classify_link(dir.join("missing.jpg").to_str().unwrap(), Some(&dir)),
+            LinkTarget::Invalid
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_blocks_dangerous_extensions_and_network() {
+        let dir = unique_temp_dir("blocked");
+        for name in [
+            "evil.exe",
+            "run.PS1",
+            "shortcut.lnk",
+            "installer.msi",
+            "launch.desktop",
+        ] {
+            let p = dir.join(name);
+            std::fs::write(&p, b"x").unwrap();
+            assert_eq!(
+                classify_link(p.to_str().unwrap(), Some(&dir)),
+                LinkTarget::Blocked,
+                "{name} 应被策略 B 拦截"
+            );
+        }
+        // 不存在的目标仍按不存在处理（先判存在再判后缀）
+        assert_eq!(
+            classify_link(dir.join("missing.exe").to_str().unwrap(), Some(&dir)),
+            LinkTarget::Invalid
+        );
+        // 带非本机 host 的 file:// URI 一律拦截
+        assert_eq!(
+            classify_link("file://server/share/x.pdf", Some(&dir)),
+            LinkTarget::Blocked
+        );
+        #[cfg(windows)]
+        {
+            // UNC / 设备命名空间拦截
+            assert_eq!(
+                classify_link(r"\\server\share\x.pdf", Some(&dir)),
+                LinkTarget::Blocked
+            );
+            assert_eq!(
+                classify_link(r"\\.\pipe\x", Some(&dir)),
+                LinkTarget::Blocked
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_file_uri_local_forms() {
+        let dir = unique_temp_dir("uri");
+        let photo = dir.join("工地 照片.jpg");
+        std::fs::write(&photo, b"x").unwrap();
+
+        // file:/// 绝对 URI（中文/空格 percent-encoding 解码）
+        assert_eq!(
+            classify_link(&file_uri_for_local(&photo, ""), None),
+            LinkTarget::LocalPath(photo.clone())
+        );
+        // file://localhost/ 形式
+        assert_eq!(
+            classify_link(&file_uri_for_local(&photo, "localhost"), None),
+            LinkTarget::LocalPath(photo.clone())
+        );
+        // 目录 URI
+        assert_eq!(
+            classify_link(&file_uri_for_local(&dir, ""), None),
+            LinkTarget::LocalPath(dir.clone())
+        );
+        // file:// 目标是 .prz → LocalPrz
+        let prz = dir.join("uri_board.prz");
+        std::fs::write(&prz, b"x").unwrap();
+        assert_eq!(
+            classify_link(&file_uri_for_local(&prz, ""), None),
+            LinkTarget::LocalPrz(prz.clone())
+        );
+        // 非法转义 / 不存在目标 → Invalid
+        assert_eq!(classify_link("file:///bad%2G", None), LinkTarget::Invalid);
+        assert_eq!(
+            classify_link("file:///no_such_dir_12345/x.jpg", None),
+            LinkTarget::Invalid
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

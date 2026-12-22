@@ -478,8 +478,9 @@ impl PReferZApp {
     }
 
     /// 元素超链接编辑节（plan #6 / H4，恰选中 1 项时显示）：链接输入框 +
-    /// 清除按钮。输入经 [`sanitize_link`] 清洗（去空白，空值 = 删除链接），
-    /// Enter / 失焦时若值有变化则提交一条 [`SetLink`] undo。输入框 Id 固定为
+    /// 选择文件/文件夹按钮 + 清除按钮。输入经 [`sanitize_link`] 清洗（去空白，
+    /// 空值 = 删除链接），Enter / 失焦时若值有变化则提交一条 [`SetLink`] undo；
+    /// 选择器选定后立即以绝对路径提交同一条 undo。输入框 Id 固定为
     /// `link_input`，供 Ctrl+K / 右键菜单 `focus_link_input` 跨帧认领焦点。
     /// 持焦状态写入 `self.link_input_focused`，屏蔽场景快捷键派发（同
     /// zoom_hud_focused：字母键不能切工具、Enter 用于提交链接）。
@@ -519,6 +520,29 @@ impl PReferZApp {
             if new != old {
                 self.push_cmd(Box::new(SetLink::new(id, old, new)));
             }
+            settled = true;
+        }
+        // 浏览按钮：系统文件/文件夹选择器（rfd 已是依赖），选中即以绝对路径提交。
+        let mut picked: Option<String> = None;
+        ui.horizontal(|ui| {
+            if ui.button(t(lang, T::LinkBrowseFile)).clicked() {
+                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                    picked = Some(path.to_string_lossy().into_owned());
+                }
+            }
+            if ui.button(t(lang, T::LinkBrowseFolder)).clicked() {
+                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    picked = Some(path.to_string_lossy().into_owned());
+                }
+            }
+        });
+        if let Some(raw) = picked {
+            let new = sanitize_link(&raw);
+            let old = sanitize_link(&current);
+            if new != old {
+                self.push_cmd(Box::new(SetLink::new(id, old, new.clone())));
+            }
+            buf = new.unwrap_or_default();
             settled = true;
         }
         if !current.is_empty() && ui.button(t(lang, T::MenuRemoveLink)).clicked() {

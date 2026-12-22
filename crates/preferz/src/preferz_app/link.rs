@@ -5,6 +5,7 @@ use super::*;
 impl PReferZApp {
     /// 打开 item 的链接（badge 点击入口）。按 [`classify_link`] 分流：
     /// web URL → 系统默认浏览器；本地 `.prz` → spawn 新窗口（H2）；
+    /// 本地文件 / 文件夹 → 系统默认程序（issue #1 策略 B）；被拦截 /
     /// 无法识别 / 目标不存在 → flash 提示后放弃。
     pub(crate) fn open_item_link(&mut self, id: ItemId) {
         let Some(item) = self.session.scene.get_item(&id) else {
@@ -38,6 +39,22 @@ impl PReferZApp {
                     self.flash(fill(t(self.lang, T::FlashLinkInvalid), &[e.to_string()]));
                 }
             },
+            LinkTarget::LocalPath(path) => {
+                if open_local_path(&path) {
+                    self.flash(fill(
+                        t(self.lang, T::FlashLinkOpened),
+                        &[path.display().to_string()],
+                    ));
+                } else {
+                    self.flash(fill(
+                        t(self.lang, T::FlashLinkInvalid),
+                        &[path.display().to_string()],
+                    ));
+                }
+            }
+            LinkTarget::Blocked => {
+                self.flash(fill(t(self.lang, T::FlashLinkBlocked), &[link]));
+            }
             LinkTarget::Invalid => {
                 self.flash(fill(t(self.lang, T::FlashLinkInvalid), &[link]));
             }
@@ -70,28 +87,41 @@ impl PReferZApp {
     }
 }
 
-/// 用系统默认浏览器打开 URL（零新依赖）：Windows 走 explorer.exe
-///（不闪 console 窗口，系统按协议分派默认浏览器）；macOS 走 open；
-/// Linux 走 xdg-open。
-pub(crate) fn open_url_in_browser(url: &str) -> bool {
+/// 用系统默认处理器打开目标（零新依赖）：Windows 走 explorer.exe
+///（不闪 console 窗口，系统按协议/后缀分派）；macOS 走 open；
+/// Linux 走 xdg-open。参数直传不经 shell。
+fn open_with_system_handler(target: &std::ffi::OsStr) -> bool {
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer.exe")
-            .arg(url)
+            .arg(target)
             .spawn()
             .is_ok()
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg(url).spawn().is_ok()
+        std::process::Command::new("open")
+            .arg(target)
+            .spawn()
+            .is_ok()
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
-            .arg(url)
+            .arg(target)
             .spawn()
             .is_ok()
     }
+}
+
+/// 用系统默认浏览器打开 URL。
+pub(crate) fn open_url_in_browser(url: &str) -> bool {
+    open_with_system_handler(std::ffi::OsStr::new(url))
+}
+
+/// 用系统默认程序打开本地文件 / 文件夹（issue #1）。
+fn open_local_path(path: &Path) -> bool {
+    open_with_system_handler(path.as_os_str())
 }
 
 /// spawn 新窗口打开本地 `.prz`（H2）：运行自身 exe + 路径位置参数，

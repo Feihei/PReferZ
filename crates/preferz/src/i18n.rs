@@ -183,8 +183,12 @@ pub enum T {
     MenuRemoveLink,     // 右键菜单：移除链接（选中项已有链接时显示）
     PropsSectionLink,   // 属性面板节标题
     LinkPlaceholder,    // 链接输入框 placeholder
+    LinkBrowseFile,     // 属性面板：选择本地文件…
+    LinkBrowseFolder,   // 属性面板：选择本地文件夹…
     FlashLinkBrowser,   // 已在浏览器打开: {0}
     FlashLinkNewWindow, // 已在新窗口打开: {0}
+    FlashLinkOpened,    // 已在系统默认程序打开: {0}
+    FlashLinkBlocked,   // 出于安全原因已阻止打开: {0}
     FlashLinkInvalid,   // 链接无效或目标不存在: {0}
     FlashLinkRemoved,   // 已移除链接
     // ── 自动保存（plan #5）──
@@ -665,9 +669,13 @@ fn translate_en(key: T) -> &'static str {
         T::MenuEditLink => "Add/Edit Link… ({0})",
         T::MenuRemoveLink => "Remove Link",
         T::PropsSectionLink => "Link",
-        T::LinkPlaceholder => "https://… or path/to/file.prz",
+        T::LinkPlaceholder => "https://… or a local file/folder path",
+        T::LinkBrowseFile => "Choose file…",
+        T::LinkBrowseFolder => "Choose folder…",
         T::FlashLinkBrowser => "Opened in browser: {0}",
         T::FlashLinkNewWindow => "Opened in new window: {0}",
+        T::FlashLinkOpened => "Opened in default app: {0}",
+        T::FlashLinkBlocked => "Blocked for safety: {0}",
         T::FlashLinkInvalid => "Invalid or missing link: {0}",
         T::FlashLinkRemoved => "Link removed",
         T::SettingsAutosave => "Autosave",
@@ -1050,9 +1058,13 @@ fn translate_zh(key: T) -> &'static str {
         T::MenuEditLink => "添加/编辑链接… ({0})",
         T::MenuRemoveLink => "移除链接",
         T::PropsSectionLink => "链接",
-        T::LinkPlaceholder => "https://… 或本地 .prz 路径",
+        T::LinkPlaceholder => "https://… 或本地文件/文件夹路径",
+        T::LinkBrowseFile => "选择文件…",
+        T::LinkBrowseFolder => "选择文件夹…",
         T::FlashLinkBrowser => "已在浏览器打开: {0}",
         T::FlashLinkNewWindow => "已在新窗口打开: {0}",
+        T::FlashLinkOpened => "已在系统默认程序打开: {0}",
+        T::FlashLinkBlocked => "出于安全原因已阻止打开: {0}",
         T::FlashLinkInvalid => "链接无效或目标不存在: {0}",
         T::FlashLinkRemoved => "已移除链接",
         T::SettingsAutosave => "自动保存",

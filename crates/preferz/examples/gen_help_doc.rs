@@ -207,7 +207,7 @@ const ZH: LangCopy = LangCopy {
                 "Ctrl+D 原位复制 · Delete/Backspace 删除",
                 "Enter 编辑文字 · Esc 取消",
                 "Ctrl+G 编组 · Ctrl+Shift+G 解组",
-                "Ctrl+K 编辑超链接（网页 / .prz）",
+                "Ctrl+K 编辑超链接（网页 / 本地文件）",
             ],
         },
         CardCopy {
@@ -321,7 +321,7 @@ const EN: LangCopy = LangCopy {
                 "Ctrl+D duplicate · Delete/Backspace remove",
                 "Enter edit text · Esc cancel",
                 "Ctrl+G group · Ctrl+Shift+G ungroup",
-                "Ctrl+K edit link (web / .prz)",
+                "Ctrl+K edit link (web / local files)",
             ],
         },
         CardCopy {
