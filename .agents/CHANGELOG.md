@@ -2480,3 +2480,15 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **帮助文档同步**（`e21f691`）：修正失效指引——不存在的「文件」菜单改为「左上角菜单」、右键菜单不再列全部功能、MCP 接管需确认；重新生成中英 `assets/help.prz` / `help-en.prz`。
 - **帮助扩充**（`88fcdbc`）：版位 7 卡扩为 9 卡（2×4 + 全宽 CLI·MCP 卡），新增「主菜单 · 关于」「多窗口 · 只读」两张卡，补旋转吸附/双击复位、文字缩放手柄语义、左下取景框按钮、`P/7` 徒手画、Ctrl+Shift+P 右键菜单键；标题右侧写入 `v{CARGO_PKG_VERSION}`（**bump 版本后需重跑 `gen_help_doc` 才能同步版本号**）；修掉英文版 banner 首行溢出警示框。
 - 质量门：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -D warnings`、`cargo test --workspace` 全绿。
+
+## 超链接支持本地文件 / 文件夹（issue #1，2026-12-22，`793d7a8`）
+
+> 安全策略 B（2026-12-22 拍板）：普通本地文件/目录直接交系统默认程序打开；
+> 高危可执行/脚本/快捷方式/安装包后缀硬拒；UNC/远程 host 路径拦截。
+> 仓库 GitHub issue Feihei/PReferZ#1（Windows 路径与 `file:///` 均报无效）。
+
+- **分类扩展**（core `item.rs`）：`LinkTarget` 新增 `LocalPath(PathBuf)` / `Blocked`；本地任意存在的文件或目录（绝对/相对路径，相对按当前 `.prz` 目录解析）→ `LocalPath`；`.prz` 保留应用内新窗口且扩展名大小写不敏感（`.PRZ` 亦可）；新增 `file://` URI 解析（`file:///…`、`file://localhost/…`，`%XX` UTF-8 解码；Windows 仅认 `/X:/…` 盘符，Unix 要求 `/…`）；`sanitize_link` 去首尾空白及成对双引号（Windows「复制为路径」产物）。
+- **安全拦截（策略 B）**：高危后缀表（Windows 可执行/脚本/快捷方式/安装包/管理单元、macOS 应用包/脚本/安装包、Linux 脚本/desktop/包、jar/jnlp）命中 → `Blocked`（仅检查已存在目标；`.prz` 文件不受限；目录同样按后缀判）；Windows UNC / `\\?\UNC` / `\\.\` 设备路径与带非本机 host 的 `file://` → `Blocked`；其它协议注入（`javascript:` / `data:` 等）仍 `Invalid`。
+- **打开与 UI**：`open_item_link` 新增 `LinkTarget::LocalPath`（复用系统 opener：Windows `explorer.exe` / macOS `open` / Linux `xdg-open`，参数直传不经 shell）与 `Blocked` 分支；新增 `FlashLinkOpened` / `FlashLinkBlocked` 中英 flash；属性面板链接节新增「选择文件… / 选择文件夹…」按钮（复用 `rfd`），选定后以绝对路径提交一条 `SetLink` undo；`LinkPlaceholder` 与内置帮助文案同步（重生成中英 `help.prz` / `help-en.prz`，82 items）。
+- **测试**：core 链接单测更新 + 新增共 6 项（本地文件/目录/相对路径/尾斜杠目录/带引号路径/大写 `.PRZ`、危险后缀与远程 host/UNC 拦截、`file://` 本机两种形式与百分号解码、非法转义与缺失目标、协议注入拒绝）；质量门 `cargo fmt --all --check` / `clippy --workspace --all-targets -D warnings` / `cargo test --workspace` 全绿。
+- **待人工复验**：GUI 内点击链接 badge 打开本地文件夹 / jpg（含带引号路径与 `file:///`）、「选择文件… / 选择文件夹…」按钮、`Blocked` 提示文案、帮助页卡片行宽观感。
