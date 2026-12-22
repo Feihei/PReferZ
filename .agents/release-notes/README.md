@@ -24,6 +24,8 @@ release note 必须在**打 tag 之前**写好并提交。tag 一旦推送，CI 
 3. `.\scripts\release.ps1 patch` —— 脚本会先校验 note 文件存在再 bump + tag
 4. 推 tag → CI 构建三平台产物并创建 Release，note 自动填入
 
+**版本号同步提醒**：内置帮助的中英文档（`assets/help.prz` / `assets/help-en.prz`）把 `v{CARGO_PKG_VERSION}` 写进了画布，由 `cargo run -p preferz --example gen_help_doc` 生成。`release.ps1` 用 cargo-release 一步 bump + tag，若直接跑，帮助页会停留在旧版本号；发版前需先 bump `Cargo.toml` 到目标版本、重跑生成器并提交，再打 tag。
+
 ## 模板
 
 见 [TEMPLATE.md](TEMPLATE.md)。主体语言**中文**（与 CHANGELOG 一致，也是应用默认界面语言）；
