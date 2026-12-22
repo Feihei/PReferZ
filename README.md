@@ -49,8 +49,10 @@ You never need the association to open a project: drag the file onto the window,
 - Images: import (drag & drop / file dialog / paste), crop, rotate & scale handles, opacity, grayscale, eyedropper
 - Hand-drawn-style shapes: rectangle / ellipse / diamond / line / arrow / polygon / frame, hachure & semi-transparent fills, sloppiness levels, line endpoints snap to shape edges
 - Freehand ink with velocity-tapered strokes (Catmull-Rom smoothing)
-- Text notes — standalone or bound to shapes; sans + handwriting fonts, H/V alignment
-- Flowcharts: `Ctrl+Arrows` clones a connected node, `Alt+Arrows` navigates along connections; import mermaid flowcharts (right-click menu)
+- Top-left main menu for document / app actions (new, open, save, save as, load image, export PNG/JPG, Mermaid, present, settings, About with manual update check, exit); context menus stay focused on the element or canvas under the cursor
+- Multi-window protection: the first window to open a `.prz` holds write access; later windows open read-only (local edits allowed, saving is intercepted with Save As / Discard / Re-check) and follow disk changes automatically; saving also detects external modifications (overwrite / save as / discard & reload)
+- Text notes — standalone or bound to shapes; font size is the single size source (dragging a free-text handle scales the font, no stretch or mirror); free text rotates with its transform; sans + handwriting fonts, H/V alignment
+- Flowcharts: `Ctrl+Arrows` clones a connected node, `Alt+Arrows` navigates along connections; import mermaid flowcharts from the top-left menu
 - Charts: paste two-column spreadsheet data → bar / line chart
 - Align (6-way) / distribute (gap / centers) / arrange (linear, grid, optimal packing); group & ungroup; z-order (move forward/backward, bring to front/send to back)
 - Frame slides presentation (`F5`) with aspect-ratio / paper presets
@@ -62,13 +64,13 @@ You never need the association to open a project: drag the file onto the window,
 
 ### Basic Usage
 
-Pan with middle-drag (or two-finger scroll on a trackpad), zoom with the scroll wheel or a pinch gesture, double-click empty canvas for a text note, right-click for the full context menu.
+Pan with middle-drag (or two-finger scroll on a trackpad), zoom with the scroll wheel or a pinch gesture, double-click empty canvas for a text note. Open files and app actions from the top-left menu; right-click an element for its actions, or right-click empty canvas to paste.
 
 For the complete list of mouse interactions and keyboard shortcuts, click the **`?`** button at the bottom-left of the canvas — it opens the built-in help document, a live canvas where every shortcut is listed (and which you can freely scribble on; changes are not saved).
 
 ### Autosave
 
-While an opened `.prz` has unsaved changes, a silent backup `foo.prz.autosave` is written next to it after the idle interval (default 30 s, configurable 10–300 s). Reopening the original file offers to restore the newer backup; manual `Ctrl+S` semantics are unchanged.
+While an opened `.prz` has unsaved changes, a silent backup `foo.prz.autosave` is written next to it after the idle interval (default 1 min, selectable as 1 / 10 / 30 / 60 / 120 min in Settings). Reopening the original file offers to restore the newer backup; manual `Ctrl+S` semantics are unchanged.
 
 ### Settings
 
@@ -87,7 +89,7 @@ preferz --exec '{"cmd":"add_shape","shape":"rect","x":0,"y":0,"w":10,"h":10}' bo
 ```
 
 - **`--mcp` is a proxy bridge**: if a PReferZ GUI window is already open, the MCP server attaches to it and every tool call operates the opened canvas in real time (rendered as you watch); with no GUI running it falls back to a headless single-document server.
-- 15 tools mirror the JSONL commands one-to-one (`open` / `save` / `list` / `add_shape` / `add_text` / `add_mermaid` / `add_chart` / `move` / `undo` / …), all sharing the same undo channel.
+- 18 tools mirror the JSONL commands one-to-one (`open` / `save` / `list` / `add_shape` / `add_text` / `add_mermaid` / `add_chart` / `move` / `undo` / …), all sharing the same undo channel; write conflicts on a locked or externally modified document fail with structured codes (`document_busy` / `document_changed`).
 - Dual-stack MCP: speaks both the stateless 2026-07-28 spec and the legacy `initialize` handshake (≤ 2025-11-25).
 
 Run `preferz --help` for the full protocol reference.
@@ -153,8 +155,10 @@ PReferZ 不写注册表、也不注册 LaunchServices，所以 `.prz` **不会**
 - 图片：导入（拖放 / 对话框 / 粘贴）、裁剪、旋转与缩放手柄、不透明度、灰度、取色器
 - 手绘风图形：矩形 / 椭圆 / 菱形 / 直线 / 箭头 / 多边形 / 画框，斜线填充与半透明填充，手绘档位，线段端点吸附图形边缘
 - 徒手笔迹：按运笔速度锥形变宽（Catmull-Rom 平滑）
-- 文本便签：独立或绑定图形；黑体 + 手写体，水平/垂直对齐
-- 流程图：`Ctrl+方向` 克隆连接节点、`Alt+方向` 沿连接导航；右键菜单导入 mermaid 流程图
+- 左上角主菜单收纳文档 / 应用级操作（新建、打开、保存、另存为、载入图片、导出 PNG/JPG、Mermaid、演示、设置、关于与检查更新、退出）；右键菜单只保留与当前元素或画布相关的操作
+- 多窗口保护：先打开 `.prz` 的窗口持有写权；后打开的窗口以只读方式启动（可本地编辑，但保存会被拦截，可选另存为 / 放弃改动 / 重新检测）并自动跟随磁盘变化；保存前还会检测外部修改（覆盖保存 / 另存为 / 放弃并重载）
+- 文本便签：独立或绑定图形；字号是唯一尺寸来源（拖动自由文本手柄等比改字号，不拉伸不镜像）；自由文本随对象一起旋转；黑体 + 手写体，水平/垂直对齐
+- 流程图：`Ctrl+方向` 克隆连接节点、`Alt+方向` 沿连接导航；左上角菜单导入 mermaid 流程图
 - 图表：粘贴两列表格数据 → 柱状 / 折线图
 - 对齐（6 向）/ 分布（等距 / 等心）/ 排列（线形、网格、最优装箱）；编组与解组；叠放顺序（上移/下移一层、置顶/置底）
 - 画框幻灯片演示（`F5`），比例 / 纸张预设
@@ -166,13 +170,13 @@ PReferZ 不写注册表、也不注册 LaunchServices，所以 `.prz` **不会**
 
 ### 基本用法
 
-中键拖拽平移（触控板双指滑动同样平移）、滚轮或捏合缩放、双击空白处新建文本便签、右键打开完整上下文菜单。
+中键拖拽平移（触控板双指滑动同样平移）、滚轮或捏合缩放、双击空白处新建文本便签。文件与应用操作在左上角菜单；右键元素弹出该元素的操作，右键空白画布可粘贴。
 
 完整的鼠标交互与键盘快捷键列表，请点击画布左下角的 **`?`** 按钮打开内置帮助文档——它本身就是一张画布，所有快捷键都列在上面，还可以随意涂改试用（改动不会被保存）。
 
 ### 自动保存
 
-打开的 `.prz` 有未保存改动时，静置超过间隔（默认 30 秒，可调 10–300 秒）即在同目录静默写 `foo.prz.autosave` 备份；重新打开原文件时若备份更新会提示恢复。手动 `Ctrl+S` 语义不变。
+打开的 `.prz` 有未保存改动时，静置超过间隔（默认 1 分钟，可在设置里选 1 / 10 / 30 / 60 / 120 分钟）即在同目录静默写 `foo.prz.autosave` 备份；重新打开原文件时若备份更新会提示恢复。手动 `Ctrl+S` 语义不变。
 
 ### 设置
 
@@ -191,7 +195,7 @@ preferz --exec '{"cmd":"add_shape","shape":"rect","x":0,"y":0,"w":10,"h":10}' bo
 ```
 
 - **`--mcp` 是代理桥**：若已有 PReferZ GUI 窗口打开，MCP 服务器会挂到该实例上，每次工具调用都实时操作当前画布（边调边渲染）；无 GUI 运行时降级为无头单文档服务器。
-- 15 个工具与 JSONL 命令一一对应（`open` / `save` / `list` / `add_shape` / `add_text` / `add_mermaid` / `add_chart` / `move` / `undo` 等），共享同一 undo 通道。
+- 18 个工具与 JSONL 命令一一对应（`open` / `save` / `list` / `add_shape` / `add_text` / `add_mermaid` / `add_chart` / `move` / `undo` 等），共享同一 undo 通道；文档被占用或已被外部修改时写操作返回结构化错误码（`document_busy` / `document_changed`）。
 - MCP 双栈协议：同时支持 2026-07-28 最新无状态规范与旧版 `initialize` 握手（≤ 2025-11-25）。
 
 完整协议说明运行 `preferz --help` 查看。
