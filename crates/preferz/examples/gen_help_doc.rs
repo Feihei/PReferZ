@@ -161,7 +161,7 @@ const ZH: LangCopy = LangCopy {
     file: "help.prz",
     title: "PReferZ 帮助",
     banner: "※ 本窗口是内置帮助文档：对它的修改不会被保存，关闭后重开会还原原始内容。",
-    banner_sub: "想保留修改：菜单 文件 → 另存为（Ctrl+Shift+S），即可存成普通 .prz 项目。",
+    banner_sub: "想保留修改：左上角菜单 → 另存为（Ctrl+Shift+S），即可存成普通 .prz 项目。",
     platform_note: "macOS 用户：文中 Ctrl 即 ⌘，Alt 即 Option；触控板双指平移、捏合缩放。",
     cards: [
         CardCopy {
@@ -224,7 +224,7 @@ const ZH: LangCopy = LangCopy {
                 "右键菜单 直角箭头烘焙为多段线",
                 "点击元素右上 ↗ 角标打开其链接",
                 "T 工具栏显隐 · N 属性栏显隐",
-                "右键菜单 查看全部功能",
+                "文件与应用操作在左上角菜单",
             ],
         },
         CardCopy {
@@ -239,7 +239,7 @@ const ZH: LangCopy = LangCopy {
                 "  / screenshot（把画布截图回传给 LLM 视觉确认成果）",
                 "  …（详见 preferz --help）",
                 "MCP 开关在左侧栏（帮助按钮之上）：绿点=本窗口正被控制，灰点=待命，空心=已关闭",
-                "多开窗口时只有一个受控；点其它窗口的开关即切换，原窗口自动让位",
+                "多开窗口时只有一个受控；点其它窗口的开关并确认接管，原窗口自动让位",
             ],
         },
     ],
@@ -250,7 +250,7 @@ const EN: LangCopy = LangCopy {
     file: "help-en.prz",
     title: "PReferZ Help",
     banner: "※ This window is the built-in help: edits here are not saved — reopen to restore the original.",
-    banner_sub: "To keep changes: File → Save As (Ctrl+Shift+S) stores it as a regular .prz project.",
+    banner_sub: "To keep changes: top-left menu → Save As (Ctrl+Shift+S) stores it as a regular .prz project.",
     platform_note:
         "On macOS: Ctrl means Cmd, Alt means Option. Trackpad: two-finger pan, pinch to zoom.",
     cards: [
@@ -314,7 +314,7 @@ const EN: LangCopy = LangCopy {
                 "Right-click bakes elbow arrows to polylines",
                 "Click the ↗ badge to open an item's link",
                 "T toggle toolbar · N toggle props",
-                "Context menu lists all actions",
+                "Top-left menu: files & app actions",
             ],
         },
         CardCopy {
@@ -329,7 +329,7 @@ const EN: LangCopy = LangCopy {
                 "  / screenshot (returns a canvas shot for LLM visual check)",
                 "  … (see preferz --help for details)",
                 "MCP switch sits in the sidebar (above Help): green = controlled, gray = standby, hollow = off",
-                "Only one window is controlled; click the switch on another window to take over",
+                "Only one window is controlled; click another window's switch and confirm to take over",
             ],
         },
     ],
