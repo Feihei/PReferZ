@@ -1018,6 +1018,9 @@ impl PReferZApp {
             return;
         }
         let moves = plan_arrange(&sub, mode, spacing);
+        if moves.is_empty() {
+            return;
+        }
         let cmd = ArrangeItems::new(moves).with_preview_applied(false);
         self.push_cmd(Box::new(cmd));
         let mode_name = match mode {

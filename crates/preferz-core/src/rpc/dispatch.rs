@@ -4,14 +4,14 @@
 //! core 命令语义；headless 调用方没有"拖拽预览直改"阶段，故 `MoveItems`
 //! 等默认 preview 的命令必须显式 `with_preview_applied(false)`。
 
-use crate::arrange::{plan_arrange, ArrangeMode};
+use crate::arrange::{plan_arrange_anchored, ArrangeMode};
 use crate::commands::{AddItem, AddItems, ArrangeItems, DeleteItems, MoveItems};
 use crate::item::{ChartType, Item, ItemId, ItemKind};
 use crate::rpc::doc::{RpcDoc, RpcError, RpcImage};
 use crate::rpc::protocol::{self, ok, opt_bool, opt_f32, opt_str, parse_color, req_f32, req_str};
 use crate::scene::Scene;
 use crate::shape::{FontFamily, Sloppiness, StrokeStyle};
-use crate::spaces::CanvasVector;
+use crate::spaces::{CanvasPoint, CanvasVector};
 use crate::transform::Transform;
 use serde_json::{json, Value};
 
@@ -569,11 +569,12 @@ fn opt_number(req: &Value, key: &str) -> Result<Option<f32>, String> {
 /// 参数：
 /// - `mode`：`"linear"` / `"grid"` / `"optimal"`（默认 optimal）；
 /// - `spacing`：间距（画布 px，默认 16，非负）；
-/// - `x` / `y`：排列结果的锚点（默认 0,0，即计划出的新位置整体平移到锚点）；
+/// - `x` / `y`（可选）：排列结果左上角的锚点；都不给时保持参与项当前包围盒
+///   左上角不动（与 GUI 一致，不会把元素挪到画布原点）；
 /// - `ids`（可选）：只排列这些元素；缺省排全部（排除绑定文本——它们
 ///   位置由容器实时决定，不可独立移动，与 GUI 语义一致）。
 ///
-/// 与 GUI 的「布局整理」共用 [`plan_arrange`]；位移包成 ArrangeItems 一步 undo。
+/// 与 GUI 的「布局整理」共用 [`plan_arrange_anchored`]；位移包成 ArrangeItems 一步 undo。
 fn arrange(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, String> {
     let mode = match opt_str(req, "mode").unwrap_or("optimal") {
         "linear" => ArrangeMode::Linear,
@@ -589,14 +590,24 @@ fn arrange(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, String> {
     if !spacing.is_finite() || spacing < 0.0 {
         return Err("spacing must be a finite non-negative number".to_string());
     }
-    let ax = opt_f32(req, "x", 0.0)?;
-    let ay = opt_f32(req, "y", 0.0)?;
-    if !ax.is_finite() || !ay.is_finite() {
-        return Err("x/y must be finite numbers".to_string());
-    }
+    // 锚点可选：x / y 任一显式给出时，把布局左上角放到 (x, y)（缺省的一轴按 0）；
+    // 都不给时保持参与项当前包围盒左上角不动（与 GUI 一致，不会跳到画布原点）。
+    let has_anchor = ["x", "y"]
+        .iter()
+        .any(|k| matches!(req.get(*k), Some(v) if !v.is_null()));
+    let anchor = if has_anchor {
+        let ax = opt_f32(req, "x", 0.0)?;
+        let ay = opt_f32(req, "y", 0.0)?;
+        if !ax.is_finite() || !ay.is_finite() {
+            return Err("x/y must be finite numbers".to_string());
+        }
+        Some(CanvasPoint::new(ax, ay))
+    } else {
+        None
+    };
 
     // 子场景法（与 GUI arrange_selected 同）：ids 过滤 + 排除绑定文本，
-    // plan_arrange 在子场景上计算，元素保留原 pos，新位置可直接映射回主场景。
+    // plan_arrange_anchored 在子场景上计算，元素保留原 pos，新位置可直接映射回主场景。
     let scene = &doc.session().scene;
     let mut sub = Scene::new();
     match protocol::opt_ids(req)? {
@@ -621,13 +632,8 @@ fn arrange(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, String> {
         return Err("nothing to arrange".to_string());
     }
 
-    let mut moves = plan_arrange(&sub, mode, spacing);
-    if ax != 0.0 || ay != 0.0 {
-        for (_, _, new_pos) in &mut moves {
-            *new_pos += CanvasVector::new(ax, ay);
-        }
-    }
-    // 位移过小（含锚点恰好在位）不记，避免无意义 undo 条目。
+    let mut moves = plan_arrange_anchored(&sub, mode, spacing, anchor);
+    // 位移过小不记，避免无意义 undo 条目。
     moves.retain(|(_, old, new)| (*new - *old).length() > 1e-4);
     let n = moves.len();
     if n > 0 {
@@ -1046,6 +1052,39 @@ mod tests {
             ys.contains(&300.0) && ys.contains(&0.0) && ys.contains(&900.0),
             "undo 后应回到原位: {ys:?}"
         );
+    }
+
+    /// 回归：不给 x/y 锚点时保持选区当前左上角（与 GUI 一致），不再把元素搬到画布原点。
+    #[test]
+    fn arrange_without_anchor_keeps_selection_position() {
+        let mut doc = TestDoc::new();
+        for (x, y) in [(500.0, 300.0), (100.0, 900.0)] {
+            handle(
+                &mut doc,
+                json!({"cmd": "add_shape", "shape": "rect", "x": x, "y": y,
+                       "w": 100.0, "h": 50.0}),
+            );
+        }
+        let r = handle(
+            &mut doc,
+            json!({"cmd": "arrange", "mode": "linear", "spacing": 10.0}),
+        );
+        assert!(r["ok"].as_bool().unwrap(), "{r}");
+        let list = handle(&mut doc, json!({"cmd": "list", "full": true}));
+        let items = list["items"].as_array().unwrap();
+        let mut xs: Vec<f64> = items
+            .iter()
+            .map(|it| it["transform"]["pos"][0].as_f64().unwrap())
+            .collect();
+        let mut ys: Vec<f64> = items
+            .iter()
+            .map(|it| it["transform"]["pos"][1].as_f64().unwrap())
+            .collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!(ys.iter().all(|y| (*y - 300.0).abs() < 1e-3), "{ys:?}");
+        assert!((xs[0] - 100.0).abs() < 1e-3, "{xs:?}");
+        assert!((xs[1] - 210.0).abs() < 1e-3, "{xs:?}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::item::{Item, ItemId};
 use crate::scene::Scene;
-use crate::spaces::{CanvasRect, CanvasVector};
+use crate::spaces::{CanvasPoint, CanvasRect, CanvasVector};
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,19 +58,91 @@ pub enum DistributeMode {
 /// UI 层应将其包装为 [`crate::commands::ArrangeItems`] 命令 push 到 undo 栈，
 /// 而不是直接改 item.transform.pos（AGENTS.md: "All item mutations go through
 /// the undo stack"）。
+///
+/// 结果以参与项的**当前包围盒左上角**为锚点（排列后整体留在原处，不会跳到画布原点）；
+/// 需要指定锚点用 [`plan_arrange_anchored`]。绑定文本一律排除（位置由容器决定）。
+/// 少于 1 项时返回空。
 pub fn plan_arrange(
     scene: &Scene,
     mode: ArrangeMode,
     spacing: f32,
 ) -> Vec<(ItemId, CanvasVector, CanvasVector)> {
-    // 按 z 序排列，保证顺序稳定
-    let items: Vec<&Item> = scene.items_by_z_order();
-    match mode {
-        ArrangeMode::Linear => arrange_linear(&items, spacing),
-        ArrangeMode::Optimal => arrange_optimal(&items, spacing),
-        ArrangeMode::Grid => arrange_grid(&items, spacing),
-    }
+    plan_arrange_anchored(scene, mode, spacing, None)
 }
+
+/// 同 [`plan_arrange`]，但可指定布局左上角的画布锚点：
+/// - `anchor = None`：保持参与项当前包围盒左上角位置不变；
+/// - `anchor = Some(p)`：把布局结果的左上角放到画布点 `p`。
+///
+/// 所有布局模式都按**实际 AABB**（应用 scale/rotation/flip 后）计算占位，
+/// 并按「AABB 左上角 → item 原点」的偏移还原 `transform.pos`，因此旋转过的
+/// 元素也不会错位或重叠。
+pub fn plan_arrange_anchored(
+    scene: &Scene,
+    mode: ArrangeMode,
+    spacing: f32,
+    anchor: Option<CanvasPoint>,
+) -> Vec<(ItemId, CanvasVector, CanvasVector)> {
+    let spacing = spacing.max(0.0);
+    // 按 z 序排列，保证顺序稳定；绑定文本不参与（不可独立移动）
+    let entries: Vec<LayoutEntry> = scene
+        .items_by_z_order()
+        .into_iter()
+        .filter(|it| !scene.is_bound_text(it))
+        .map(|it| {
+            let r = it.bounding_rect();
+            LayoutEntry {
+                item: it,
+                origin: CanvasVector::new(r.min_x(), r.min_y()),
+                size: CanvasVector::new(r.width(), r.height()),
+            }
+        })
+        .collect();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    let anchor = match anchor {
+        Some(p) => p.to_vector(),
+        None => {
+            let min_x = entries
+                .iter()
+                .map(|e| e.origin.x)
+                .fold(f32::INFINITY, f32::min);
+            let min_y = entries
+                .iter()
+                .map(|e| e.origin.y)
+                .fold(f32::INFINITY, f32::min);
+            CanvasVector::new(min_x, min_y)
+        }
+    };
+
+    let slots = match mode {
+        ArrangeMode::Linear => arrange_linear(&entries, spacing),
+        ArrangeMode::Optimal => arrange_optimal(&entries, spacing),
+        ArrangeMode::Grid => arrange_grid(&entries, spacing),
+    };
+
+    entries
+        .iter()
+        .zip(slots)
+        .map(|(e, slot)| {
+            // new_pos = old_pos + (目标 AABB 左上角 - 当前 AABB 左上角)
+            let new_pos = e.item.transform.pos + (anchor + slot - e.origin);
+            (e.item.id, e.item.transform.pos, new_pos)
+        })
+        .collect()
+}
+
+/// 排列计算的输入项：实际 AABB 左上角 `origin` 与尺寸 `size`（均含 rotation/scale/flip）。
+struct LayoutEntry<'a> {
+    item: &'a Item,
+    origin: CanvasVector,
+    size: CanvasVector,
+}
+
+/// 浮点几何比较容差（画布像素），用于 MaxRects 的空闲矩形判定与切分。
+const GEOM_EPSILON: f32 = 1e-4;
 
 // ─────────────────────────── 对齐 / 分布 ───────────────────────────
 
@@ -232,172 +304,216 @@ fn push_move(moves: &mut Vec<ItemMove>, item: &Item, delta: CanvasVector) {
     moves.push((item.id, item.transform.pos, item.transform.pos + delta));
 }
 
-fn arrange_linear(items: &[&Item], spacing: f32) -> Vec<(ItemId, CanvasVector, CanvasVector)> {
+/// 单行横排：按 z 序从左到右，AABB 顶边对齐到布局顶边，项间空隙 = spacing。
+fn arrange_linear(entries: &[LayoutEntry], spacing: f32) -> Vec<CanvasVector> {
     let mut x = 0.0_f32;
-    let mut moves = Vec::with_capacity(items.len());
-    for item in items {
-        // 用画布空间实际占用宽度（应用 scale/rotation 后的 AABB），
-        // 否则缩放过的 item 排列会留出大量空隙。
-        let w = item.bounding_rect().size.width;
-        // y 对齐到 0（item 的 pos 即其局部原点，最终 y 由调用方视情况调整）
-        let new_pos = CanvasVector::new(x, 0.0);
-        moves.push((item.id, item.transform.pos, new_pos));
-        x += w + spacing;
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        out.push(CanvasVector::new(x, 0.0));
+        x += e.size.x + spacing;
     }
-    moves
+    out
 }
 
-/// MaxRects 装箱算法（spec §2.2 批量操作：最优排列）。
+/// MaxRects 装箱（spec §2.2 批量操作：最优排列）。
 ///
-/// 把所有 item 装入一个动态扩张的容器（高度随装填增长，宽度固定为最长 item 的宽度）。
-/// MaxRects 维护"空闲矩形"列表，每个新 item 用 BSSF（Best Short Side Fit）启发式
-/// 选择最佳空闲矩形：放入后剩余的短边最小。
+/// 装箱结果高度依赖容器宽度：容器太窄会退化成单列长条（横图尤其明显），
+/// 太宽又拉成单行。因此先按候选宽度集合各跑一遍 MaxRects，再按「包围盒
+/// 周长最小（接近方形）、其次面积最小」挑出最紧凑的一版。
+///
+/// 单次装箱流程：容器高取「所有 item 高度之和 + spacing」（单列竖排的保守
+/// 上界，保证一定装得下），空闲矩形列表 + BSSF（Best Short Side Fit）选落点，
+/// 四向切分并裁剪被包含的冗余矩形；按面积降序放置（先大后小）。**不做自动
+/// 旋转**——排列不应悄悄改元素的旋转角。
+///
+/// 注意：结果只由**各项尺寸、spacing 和选区左上角锚点**决定，与各项当前
+/// 所在位置/相互距离无关，所以重复点击或先拖动再点击都会回到同一布局。
 ///
 /// 参考：Jukka Jylänki, "A Thousand Ways to Pack the Bin" (2009)。
-fn arrange_optimal(items: &[&Item], spacing: f32) -> Vec<(ItemId, CanvasVector, CanvasVector)> {
-    if items.is_empty() {
+fn arrange_optimal(entries: &[LayoutEntry], spacing: f32) -> Vec<CanvasVector> {
+    let n = entries.len();
+    if n == 0 {
         return Vec::new();
     }
 
-    // 用画布空间实际占用尺寸（应用 scale/rotation 后的 AABB），
-    // 而非 base_size（未应用 scale 的原始尺寸），否则缩放过的 item 装箱会留出大量空隙。
-    let item_sizes: Vec<(f32, f32)> = items
+    let footprint = |e: &LayoutEntry| (e.size.x + spacing, e.size.y + spacing);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        let (aw, ah) = footprint(&entries[a]);
+        let (bw, bh) = footprint(&entries[b]);
+        (bw * bh)
+            .partial_cmp(&(aw * ah))
+            .unwrap_or(Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+
+    let total_area: f32 = entries
         .iter()
-        .map(|it| {
-            let b = it.bounding_rect();
-            (b.size.width, b.size.height)
+        .map(|e| {
+            let (w, h) = footprint(e);
+            w * h
         })
-        .collect();
+        .sum();
+    let max_w = entries.iter().map(|e| e.size.x).fold(0.0_f32, f32::max);
+    let min_w = (max_w + spacing).max(1.0);
+    let avg_w = entries.iter().map(|e| e.size.x).sum::<f32>() / n as f32 + spacing;
 
-    // 容器宽度：取所有 item 的最大宽度 + spacing
-    let container_w = item_sizes
-        .iter()
-        .map(|(w, _)| *w + spacing)
-        .fold(0.0_f32, f32::max)
-        .max(64.0);
+    // 候选宽度：√总面积附近的比例尺（覆盖各种长宽比）+ 按平均/最大宽度的整数倍
+    // 列数（对等宽/近似等宽的图片集合能精确命中 2 列、3 列…）。
+    let mut candidates: Vec<f32> = Vec::new();
+    for f in [0.5_f32, 0.7, 0.85, 1.0, 1.2, 1.5, 2.0] {
+        candidates.push(total_area.sqrt() * f);
+    }
+    for k in 1..=n.min(8) {
+        candidates.push(avg_w * k as f32);
+        candidates.push(min_w * k as f32);
+    }
 
-    // 初始空闲矩形：从 (0, 0) 开始，高度无限（向下扩张）
-    let mut free_rects: Vec<FreeRect> = vec![FreeRect {
+    let mut best: Option<(Vec<CanvasVector>, f32, f32)> = None;
+    for cw in candidates {
+        let slots = pack_optimal_with_width(entries, spacing, cw.max(min_w), &order);
+        let mut bbox_w = 0.0_f32;
+        let mut bbox_h = 0.0_f32;
+        for (i, slot) in slots.iter().enumerate() {
+            bbox_w = bbox_w.max(slot.x + entries[i].size.x);
+            bbox_h = bbox_h.max(slot.y + entries[i].size.y);
+        }
+        let perimeter = bbox_w + bbox_h;
+        let area = bbox_w * bbox_h;
+        // 选周长最短（接近方形），周长打平再比面积。
+        let better = match &best {
+            None => true,
+            Some((_, best_p, best_a)) => {
+                perimeter < *best_p - 1e-3
+                    || ((perimeter - *best_p).abs() <= 1e-3 && area < *best_a)
+            }
+        };
+        if better {
+            best = Some((slots, perimeter, area));
+        }
+    }
+    best.map(|(slots, _, _)| slots).unwrap_or_default()
+}
+
+/// 以固定容器宽 `container_w` 跑一遍 MaxRects，返回按 `entries` 索引的槽位坐标。
+fn pack_optimal_with_width(
+    entries: &[LayoutEntry],
+    spacing: f32,
+    container_w: f32,
+    order: &[usize],
+) -> Vec<CanvasVector> {
+    let mut out = vec![CanvasVector::zero(); entries.len()];
+    let container_h: f32 = entries.iter().map(|e| e.size.y + spacing).sum();
+    let mut free_rects = vec![FreeRect {
         x: 0.0,
         y: 0.0,
         w: container_w,
-        h: f32::INFINITY,
+        h: container_h,
     }];
+    // 已放置项的最低边：空闲矩形碎片化到装不下时在此开新行兜底。
+    let mut placed_bottom = 0.0_f32;
 
-    let mut moves = Vec::with_capacity(items.len());
-    for (i, item) in items.iter().enumerate() {
-        let (w, h) = item_sizes[i];
-
-        // BSSF：找最佳空闲矩形
-        let best = choose_best_free_rect(&free_rects, w, h, spacing);
-        let placed = match best {
-            Some((idx, rotate)) => {
-                let fr = &free_rects[idx];
-                let (pw, ph) = if rotate { (h, w) } else { (w, h) };
-                // placed 占用 = item 尺寸 + 1 倍 spacing（spacing 留作右侧/下方间隙）
-                // 注意：choose_best_free_rect 已经按 w+spacing × h+spacing 判断能否装下，
-                // 这里 placed.w/h 必须与之一致，否则会重复加 spacing 导致间距翻倍。
-                PlacedRect {
-                    x: fr.x,
-                    y: fr.y,
-                    w: pw + spacing,
-                    h: ph + spacing,
-                }
-            }
-            None => {
-                // 装不下：在容器底部新开一行（高度扩张）
-                let max_y = free_rects
-                    .iter()
-                    .filter(|fr| fr.h.is_finite())
-                    .map(|fr| fr.y + fr.h)
-                    .fold(0.0_f32, f32::max);
-                PlacedRect {
-                    x: 0.0,
-                    y: max_y,
-                    w: w + spacing,
-                    h: h + spacing,
-                }
-            }
-        };
-
-        // 新位置（扣除 spacing，让 spacing 留在右下作为间隙）
-        let new_pos = CanvasVector::new(placed.x, placed.y);
-        moves.push((item.id, item.transform.pos, new_pos));
-
-        // 更新空闲矩形：split 所有与 placed 相交的空闲矩形
-        let mut new_free: Vec<FreeRect> = Vec::new();
-        for fr in free_rects.iter() {
-            if !rects_intersect(fr, &placed) {
-                new_free.push(*fr);
-                continue;
-            }
-            // 生成最多 4 个子矩形（左/右/上/下）
-            // 上
-            if fr.y < placed.y {
-                new_free.push(FreeRect {
-                    x: fr.x,
-                    y: fr.y,
-                    w: fr.w,
-                    h: placed.y - fr.y,
-                });
-            }
-            // 下
-            if fr.y + fr.h > placed.y + placed.h {
-                new_free.push(FreeRect {
-                    x: fr.x,
-                    y: placed.y + placed.h,
-                    w: fr.w,
-                    h: fr.y + fr.h - (placed.y + placed.h),
-                });
-            }
-            // 左
-            if fr.x < placed.x {
-                new_free.push(FreeRect {
-                    x: fr.x,
-                    y: fr.y,
-                    w: placed.x - fr.x,
-                    h: fr.h,
-                });
-            }
-            // 右
-            if fr.x + fr.w > placed.x + placed.w {
-                new_free.push(FreeRect {
-                    x: placed.x + placed.w,
-                    y: fr.y,
-                    w: fr.x + fr.w - (placed.x + placed.w),
-                    h: fr.h,
-                });
-            }
-        }
-        // 去除被其他空闲矩形包含的小矩形（MaxRects prune）
-        prune_contained(&mut new_free);
-        free_rects = new_free;
+    for &idx in order {
+        let pw = entries[idx].size.x + spacing;
+        let ph = entries[idx].size.y + spacing;
+        let (x, y) = choose_best_free_rect(&free_rects, pw, ph)
+            .map(|fr| (fr.x, fr.y))
+            .unwrap_or((0.0, placed_bottom));
+        out[idx] = CanvasVector::new(x, y);
+        let placed = PlacedRect { x, y, w: pw, h: ph };
+        placed_bottom = placed_bottom.max(placed.y + placed.h);
+        split_free_rects(&mut free_rects, &placed);
     }
 
-    moves
+    out
+}
+
+/// 用新放置的矩形切分所有与之相交的空闲矩形（MaxRects split），并裁剪冗余项。
+fn split_free_rects(free_rects: &mut Vec<FreeRect>, placed: &PlacedRect) {
+    let mut next: Vec<FreeRect> = Vec::new();
+    for fr in free_rects.iter().copied() {
+        if !rects_intersect(&fr, placed) {
+            if fr.w > GEOM_EPSILON && fr.h > GEOM_EPSILON {
+                next.push(fr);
+            }
+            continue;
+        }
+        // 左 / 右（保留整高）
+        if placed.x - fr.x > GEOM_EPSILON {
+            next.push(FreeRect {
+                x: fr.x,
+                y: fr.y,
+                w: placed.x - fr.x,
+                h: fr.h,
+            });
+        }
+        let right_x = placed.x + placed.w;
+        if fr.x + fr.w - right_x > GEOM_EPSILON {
+            next.push(FreeRect {
+                x: right_x,
+                y: fr.y,
+                w: fr.x + fr.w - right_x,
+                h: fr.h,
+            });
+        }
+        // 上 / 下（保留整宽）
+        if placed.y - fr.y > GEOM_EPSILON {
+            next.push(FreeRect {
+                x: fr.x,
+                y: fr.y,
+                w: fr.w,
+                h: placed.y - fr.y,
+            });
+        }
+        let bottom_y = placed.y + placed.h;
+        if fr.y + fr.h - bottom_y > GEOM_EPSILON {
+            next.push(FreeRect {
+                x: fr.x,
+                y: bottom_y,
+                w: fr.w,
+                h: fr.y + fr.h - bottom_y,
+            });
+        }
+    }
+    prune_contained(&mut next);
+    *free_rects = next;
 }
 
 /// 删除被其他空闲矩形包含的矩形（MaxRects prune 步骤）。
+/// 相等矩形只保留索引较小者（否则两两互含会把两者一起删掉，丢掉可用空间）。
 fn prune_contained(rects: &mut Vec<FreeRect>) {
-    let mut to_remove: Vec<usize> = Vec::new();
-    for i in 0..rects.len() {
-        for j in 0..rects.len() {
-            if i == j || to_remove.contains(&i) {
+    let n = rects.len();
+    let mut remove = vec![false; n];
+    for i in 0..n {
+        for j in 0..n {
+            if i == j || remove[i] {
                 continue;
             }
-            let a = &rects[i];
-            let b = &rects[j];
-            // a 被 b 包含 → 移除 a
-            if b.x <= a.x && b.y <= a.y && b.x + b.w >= a.x + a.w && b.y + b.h >= a.y + a.h {
-                to_remove.push(i);
+            let a = rects[i];
+            let b = rects[j];
+            let b_contains_a = b.x <= a.x + GEOM_EPSILON
+                && b.y <= a.y + GEOM_EPSILON
+                && b.x + b.w >= a.x + a.w - GEOM_EPSILON
+                && b.y + b.h >= a.y + a.h - GEOM_EPSILON;
+            if !b_contains_a {
+                continue;
+            }
+            let same = (a.x - b.x).abs() <= GEOM_EPSILON
+                && (a.y - b.y).abs() <= GEOM_EPSILON
+                && (a.w - b.w).abs() <= GEOM_EPSILON
+                && (a.h - b.h).abs() <= GEOM_EPSILON;
+            if !same || j < i {
+                remove[i] = true;
                 break;
             }
         }
     }
-    // 倒序移除以保持索引稳定
-    for i in to_remove.into_iter().rev() {
-        rects.remove(i);
-    }
+    let mut idx = 0;
+    rects.retain(|_| {
+        let keep = !remove[idx];
+        idx += 1;
+        keep
+    });
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -417,69 +533,66 @@ struct PlacedRect {
 }
 
 fn rects_intersect(fr: &FreeRect, pr: &PlacedRect) -> bool {
-    fr.x < pr.x + pr.w && fr.x + fr.w > pr.x && fr.y < pr.y + pr.h && fr.y + fr.h > pr.y
+    fr.x < pr.x + pr.w - GEOM_EPSILON
+        && fr.x + fr.w > pr.x + GEOM_EPSILON
+        && fr.y < pr.y + pr.h - GEOM_EPSILON
+        && fr.y + fr.h > pr.y + GEOM_EPSILON
 }
 
-/// BSSF（Best Short Side Fit）：在所有空闲矩形中找最适合放置 (w, h) 的，
-/// 返回 (空闲矩形索引, 是否旋转)。允许旋转 90° 以更紧凑装箱。
-fn choose_best_free_rect(
-    free_rects: &[FreeRect],
-    w: f32,
-    h: f32,
-    spacing: f32,
-) -> Option<(usize, bool)> {
-    let pw = w + spacing;
-    let ph = h + spacing;
-    let mut best: Option<(usize, bool, f32, f32)> = None;
-    for (i, fr) in free_rects.iter().enumerate() {
-        // 不旋转
-        if fr.w >= pw && fr.h >= ph {
-            let leftover_w = fr.w - pw;
-            let leftover_h = fr.h - ph;
-            let short = leftover_w.min(leftover_h);
-            let long = leftover_w.max(leftover_h);
-            match best {
-                None => best = Some((i, false, short, long)),
-                Some((_, _, bs, bl)) if (short, long) < (bs, bl) => {
-                    best = Some((i, false, short, long))
-                }
-                _ => {}
-            }
+/// BSSF（Best Short Side Fit）：在所有空闲矩形中找最适合放置
+/// `pw × ph`（已含 spacing 占位）的那个：放完后剩余短边最小，短边相同比长边。
+/// **不允许旋转**（排列不改元素朝向）。
+fn choose_best_free_rect(free_rects: &[FreeRect], pw: f32, ph: f32) -> Option<FreeRect> {
+    let mut best: Option<(FreeRect, f32, f32)> = None;
+    for fr in free_rects {
+        if fr.w + GEOM_EPSILON < pw || fr.h + GEOM_EPSILON < ph {
+            continue;
         }
-        // 旋转 90°
-        if fr.w >= ph && fr.h >= pw {
-            let leftover_w = fr.w - ph;
-            let leftover_h = fr.h - pw;
-            let short = leftover_w.min(leftover_h);
-            let long = leftover_w.max(leftover_h);
-            match best {
-                None => best = Some((i, true, short, long)),
-                Some((_, _, bs, bl)) if (short, long) < (bs, bl) => {
-                    best = Some((i, true, short, long))
-                }
-                _ => {}
-            }
+        let leftover_w = (fr.w - pw).max(0.0);
+        let leftover_h = (fr.h - ph).max(0.0);
+        let short = leftover_w.min(leftover_h);
+        let long = leftover_w.max(leftover_h);
+        let better = match best {
+            None => true,
+            Some((_, best_short, best_long)) => (short, long) < (best_short, best_long),
+        };
+        if better {
+            best = Some((*fr, short, long));
         }
     }
-    best.map(|(i, r, _, _)| (i, r))
+    best.map(|(fr, _, _)| fr)
 }
 
-fn arrange_grid(items: &[&Item], spacing: f32) -> Vec<(ItemId, CanvasVector, CanvasVector)> {
-    let n = items.len();
+/// 网格：`cols = ceil(√n)`，逐列取该列最宽项、逐行取该行最高项作为列宽/行高，
+/// 保证列左对齐、行顶对齐、行列间距恒为 spacing，不同尺寸项互不重叠。
+fn arrange_grid(entries: &[LayoutEntry], spacing: f32) -> Vec<CanvasVector> {
+    let n = entries.len();
+    let mut out = vec![CanvasVector::zero(); n];
+    if n == 0 {
+        return out;
+    }
     let cols = (n as f32).sqrt().ceil() as usize;
-    let mut moves = Vec::with_capacity(n);
-
-    // 用画布空间实际占用尺寸（应用 scale/rotation 后的 AABB）
-    for (i, item) in items.iter().enumerate() {
-        let col = i % cols;
-        let row = i / cols;
-        let bbox = item.bounding_rect();
-        let w = bbox.size.width;
-        let h = bbox.size.height;
-        let new_pos = CanvasVector::new(col as f32 * (w + spacing), row as f32 * (h + spacing));
-        moves.push((item.id, item.transform.pos, new_pos));
+    let rows = n.div_ceil(cols);
+    let mut col_w = vec![0.0_f32; cols];
+    let mut row_h = vec![0.0_f32; rows];
+    for (i, e) in entries.iter().enumerate() {
+        let c = i % cols;
+        let r = i / cols;
+        col_w[c] = col_w[c].max(e.size.x);
+        row_h[r] = row_h[r].max(e.size.y);
     }
-    moves
+    let mut col_x = vec![0.0_f32; cols];
+    for c in 1..cols {
+        col_x[c] = col_x[c - 1] + col_w[c - 1] + spacing;
+    }
+    let mut row_y = vec![0.0_f32; rows];
+    for r in 1..rows {
+        row_y[r] = row_y[r - 1] + row_h[r - 1] + spacing;
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = CanvasVector::new(col_x[i % cols], row_y[i / cols]);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -781,5 +894,229 @@ mod tests {
             DistributeMode::Centers
         )
         .is_empty());
+    }
+
+    // ── 排列回归：原地锚定 / 网格列宽 / 旋转 AABB 偏移 / 绑定文本排除 ──
+
+    fn assert_no_overlap(scene: &Scene, ids: &[ItemId]) {
+        let rects: Vec<(ItemId, CanvasRect)> = ids
+            .iter()
+            .filter_map(|id| scene.get_item(id).map(|it| (*id, it.bounding_rect())))
+            .collect();
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let (a, b) = (rects[i].1, rects[j].1);
+                let overlap_x = a.max_x() - b.min_x() > 1e-3 && b.max_x() - a.min_x() > 1e-3;
+                let overlap_y = a.max_y() - b.min_y() > 1e-3 && b.max_y() - a.min_y() > 1e-3;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "items {:?} / {:?} overlap: {:?} vs {:?}",
+                    rects[i].0,
+                    rects[j].0,
+                    a,
+                    b
+                );
+            }
+        }
+    }
+
+    /// 回归：排列必须留在选区当前左上角，不能把元素搬到画布原点（视口不在原点时
+    /// 看起来就像"元素消失了"）。
+    #[test]
+    fn arrange_linear_preserves_selection_top_left() {
+        let mut scene = Scene::new();
+        let a = make_pixmap_item(100, 80, 500.0, 300.0);
+        let b = make_pixmap_item(50, 60, 100.0, 900.0);
+        let (a_id, b_id) = (a.id, b.id);
+        scene.add_item(a);
+        scene.add_item(b);
+
+        let moves = plan_arrange(&scene, ArrangeMode::Linear, 10.0);
+        apply_moves(&mut scene, &moves);
+        let ra = scene.get_item(&a_id).unwrap().bounding_rect();
+        let rb = scene.get_item(&b_id).unwrap().bounding_rect();
+        assert_eq_float(ra.min_x(), 100.0);
+        assert_eq_float(ra.min_y(), 300.0);
+        assert_eq_float(rb.min_x(), 210.0);
+        assert_eq_float(rb.min_y(), 300.0);
+    }
+
+    #[test]
+    fn arrange_grid_aligns_columns_and_rows_without_overlap() {
+        let mut scene = Scene::new();
+        let items = [
+            make_pixmap_item(100, 30, 10.0, 20.0),
+            make_pixmap_item(20, 80, 300.0, 400.0),
+            make_pixmap_item(60, 20, 700.0, 50.0),
+            make_pixmap_item(10, 10, 200.0, 600.0),
+        ];
+        let ids: Vec<ItemId> = items.iter().map(|it| it.id).collect();
+        for it in items {
+            scene.add_item(it);
+        }
+
+        let moves = plan_arrange(&scene, ArrangeMode::Grid, 5.0);
+        apply_moves(&mut scene, &moves);
+        assert_no_overlap(&scene, &ids);
+
+        let rect = |id: &ItemId| scene.get_item(id).unwrap().bounding_rect();
+        // cols=2（行优先）：col0 = items[0,2] 宽 100，col1 = items[1,3] 宽 20
+        // row0 = items[0,1] 高 80，row1 = items[2,3] 高 20
+        assert_eq_float(rect(&ids[0]).min_x(), 10.0);
+        assert_eq_float(rect(&ids[1]).min_x(), 115.0);
+        assert_eq_float(rect(&ids[2]).min_x(), 10.0);
+        assert_eq_float(rect(&ids[3]).min_x(), 115.0);
+        assert_eq_float(rect(&ids[0]).min_y(), 20.0);
+        assert_eq_float(rect(&ids[1]).min_y(), 20.0);
+        assert_eq_float(rect(&ids[2]).min_y(), 105.0);
+        assert_eq_float(rect(&ids[3]).min_y(), 105.0);
+    }
+
+    #[test]
+    fn arrange_optimal_packs_without_overlap_and_keeps_anchor() {
+        let mut scene = Scene::new();
+        let specs = [
+            (220, 140),
+            (90, 200),
+            (160, 60),
+            (60, 60),
+            (300, 40),
+            (120, 120),
+            (40, 180),
+            (80, 80),
+        ];
+        let mut ids = Vec::new();
+        for (i, (w, h)) in specs.into_iter().enumerate() {
+            let mut it = make_pixmap_item(w, h, 1000.0 + i as f32 * 37.0, -400.0 + i as f32 * 23.0);
+            if i == 1 {
+                it.transform.rotation = std::f32::consts::FRAC_PI_2;
+            }
+            ids.push(it.id);
+            scene.add_item(it);
+        }
+        let min_of = |scene: &Scene, pick: fn(CanvasRect) -> f32| {
+            ids.iter()
+                .map(|id| pick(scene.get_item(id).unwrap().bounding_rect()))
+                .fold(f32::INFINITY, f32::min)
+        };
+        let before_min_x = min_of(&scene, |r| r.min_x());
+        let before_min_y = min_of(&scene, |r| r.min_y());
+
+        let moves = plan_arrange(&scene, ArrangeMode::Optimal, 8.0);
+        assert_eq!(moves.len(), ids.len());
+        apply_moves(&mut scene, &moves);
+
+        assert_no_overlap(&scene, &ids);
+        assert_eq_float(min_of(&scene, |r| r.min_x()), before_min_x);
+        assert_eq_float(min_of(&scene, |r| r.min_y()), before_min_y);
+    }
+
+    /// 回归：旋转元素的 AABB 原点不在 `transform.pos`，定位必须用 AABB 偏移补偿。
+    #[test]
+    fn arrange_linear_accounts_for_rotated_aabb_offset() {
+        let mut scene = Scene::new();
+        let mut rot = make_pixmap_item(100, 20, 0.0, 0.0);
+        rot.transform.rotation = std::f32::consts::FRAC_PI_2;
+        let plain = make_pixmap_item(50, 50, 200.0, 0.0);
+        let (r_id, p_id) = (rot.id, plain.id);
+        scene.add_item(rot);
+        scene.add_item(plain);
+
+        let moves = plan_arrange(&scene, ArrangeMode::Linear, 10.0);
+        apply_moves(&mut scene, &moves);
+        let rr = scene.get_item(&r_id).unwrap().bounding_rect();
+        let pr = scene.get_item(&p_id).unwrap().bounding_rect();
+        // 旋转 90° 后 AABB = [-20, 0] × [0, 100]；保持原位，第二项紧贴其右侧 10px
+        assert_eq_float(rr.min_x(), -20.0);
+        assert_eq_float(rr.min_y(), 0.0);
+        assert_eq_float(pr.min_x(), 10.0);
+        assert_eq_float(pr.min_y(), 0.0);
+    }
+
+    #[test]
+    fn arrange_anchored_places_layout_at_requested_origin() {
+        let mut scene = Scene::new();
+        scene.add_item(make_pixmap_item(60, 40, 500.0, 300.0));
+        scene.add_item(make_pixmap_item(20, 30, -100.0, -200.0));
+        let moves = plan_arrange_anchored(
+            &scene,
+            ArrangeMode::Linear,
+            10.0,
+            Some(CanvasPoint::new(100.0, 50.0)),
+        );
+        apply_moves(&mut scene, &moves);
+        let items = scene.items_by_z_order();
+        assert_eq_float(items[0].bounding_rect().min_x(), 100.0);
+        assert_eq_float(items[0].bounding_rect().min_y(), 50.0);
+        assert_eq_float(items[1].bounding_rect().min_x(), 170.0);
+        assert_eq_float(items[1].bounding_rect().min_y(), 50.0);
+    }
+
+    #[test]
+    fn arrange_skips_bound_text() {
+        use crate::shape::ShapeType;
+        let mut scene = Scene::new();
+        let container = Item::new_shape(
+            ShapeType::Rectangle,
+            (100.0, 60.0),
+            100.0,
+            100.0,
+            crate::shape::StrokeStyle::default(),
+            None,
+        );
+        let c_id = container.id;
+        let text = Item::new_text_in("hi".into(), 10.0, 10.0, 20.0, [255; 4], c_id);
+        let t_id = text.id;
+        let other = make_pixmap_item(50, 50, 400.0, 400.0);
+        let o_id = other.id;
+        scene.add_item(container);
+        scene.add_item(text);
+        scene.add_item(other);
+
+        let moves = plan_arrange(&scene, ArrangeMode::Grid, 10.0);
+        assert!(
+            !moves.iter().any(|(id, _, _)| *id == t_id),
+            "绑定文本不参与排列"
+        );
+        assert_eq!(moves.len(), 2);
+        assert!(moves.iter().any(|(id, _, _)| *id == c_id));
+        assert!(moves.iter().any(|(id, _, _)| *id == o_id));
+    }
+
+    /// 回归：等宽横图集合不能因容器宽度启发式退化成单列长条（看起来像没排列）。
+    #[test]
+    fn arrange_optimal_balances_columns_for_equal_landscape_items() {
+        let mut scene = Scene::new();
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let it = make_pixmap_item(1920, 1080, 100.0 + i as f32 * 300.0, 100.0);
+            ids.push(it.id);
+            scene.add_item(it);
+        }
+        let moves = plan_arrange(&scene, ArrangeMode::Optimal, 16.0);
+        apply_moves(&mut scene, &moves);
+        assert_no_overlap(&scene, &ids);
+
+        let min_x = ids
+            .iter()
+            .map(|id| scene.get_item(id).unwrap().bounding_rect().min_x())
+            .fold(f32::INFINITY, f32::min);
+        let min_y = ids
+            .iter()
+            .map(|id| scene.get_item(id).unwrap().bounding_rect().min_y())
+            .fold(f32::INFINITY, f32::min);
+        let max_x = ids
+            .iter()
+            .map(|id| scene.get_item(id).unwrap().bounding_rect().max_x())
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = ids
+            .iter()
+            .map(|id| scene.get_item(id).unwrap().bounding_rect().max_y())
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert_eq_float(min_x, 100.0);
+        assert_eq_float(min_y, 100.0);
+        // 4 张 16:9 横图 → 2×2
+        assert_eq_float(max_x - min_x, 2.0 * 1920.0 + 16.0);
+        assert_eq_float(max_y - min_y, 2.0 * 1080.0 + 16.0);
     }
 }

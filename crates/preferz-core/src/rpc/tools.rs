@@ -188,8 +188,8 @@ optimal MaxRects packing. Whole scene by default (bound texts excluded); pass \
                         "description": "Arrangement strategy, default 'optimal' (space-saving MaxRects packing)"
                     },
                     "spacing": {"type": "number", "description": "Gap between items in canvas px, default 16"},
-                    "x": {"type": "number", "description": "Anchor: shift the planned result so it starts at x, default 0"},
-                    "y": {"type": "number", "description": "Anchor y, default 0"},
+                    "x": {"type": "number", "description": "Optional anchor x: place the layout's top-left at x (default: keep the selection's current top-left)"},
+                    "y": {"type": "number", "description": "Optional anchor y (default: keep the selection's current top-left)"},
                     "ids": {
                         "type": "array",
                         "items": {"type": "string"},
