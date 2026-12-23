@@ -2492,3 +2492,16 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **打开与 UI**：`open_item_link` 新增 `LinkTarget::LocalPath`（复用系统 opener：Windows `explorer.exe` / macOS `open` / Linux `xdg-open`，参数直传不经 shell）与 `Blocked` 分支；新增 `FlashLinkOpened` / `FlashLinkBlocked` 中英 flash；属性面板链接节新增「选择文件… / 选择文件夹…」按钮（复用 `rfd`），选定后以绝对路径提交一条 `SetLink` undo；`LinkPlaceholder` 与内置帮助文案同步（重生成中英 `help.prz` / `help-en.prz`，82 items）。
 - **测试**：core 链接单测更新 + 新增共 6 项（本地文件/目录/相对路径/尾斜杠目录/带引号路径/大写 `.PRZ`、危险后缀与远程 host/UNC 拦截、`file://` 本机两种形式与百分号解码、非法转义与缺失目标、协议注入拒绝）；质量门 `cargo fmt --all --check` / `clippy --workspace --all-targets -D warnings` / `cargo test --workspace` 全绿。
 - **待人工复验**：GUI 内点击链接 badge 打开本地文件夹 / jpg（含带引号路径与 `file:///`）、「选择文件… / 选择文件夹…」按钮、`Blocked` 提示文案、帮助页卡片行宽观感。
+
+## 图片格式 / 保存与渲染性能批次（2026-12-23，`99ba2bd`）
+
+> 需求来源：粘贴 10MB 级 PNG 后保存慢、拖动画布卡；并评估图片格式、新增「粘贴为」（Ctrl+Alt+C）。
+> 规划见 plan.md「图片体积与保存/渲染性能」§F1–F7。
+
+- **F-A 保存去重复写**：`preferz-fileio` 新增 `save_scene_shared`（`Arc<Vec<u8>>` 图片字节不拷贝）；`PrzFile::save_scene` 保留原签名委托；仅当本次保存确实删除了孤儿/全部 sqlar 条目时才 `VACUUM`（去掉每次保存的整库重写）；GUI `image_data_cache` 改为共享 `ImageBytesStore`（`Arc<Mutex<HashMap<u64, Arc<Vec<u8>>>>>`）+ `dirty_images`，普通保存只发送脏图片字节（另存为/autosave 仍全量）；`pending_saved_images` 保存成功后才清脏（保存途中新增的保留）。
+- **F-B 拖拽卡顿治理**：`display_texture_handle` / `downsample_rgba`（面积平均）将超过 `MAX_DISPLAY_TEXTURE_DIM = 2048` 的显示纹理降采样为预览纹理；`rgba_pixel_cache` 仍存全尺寸供导出/取色/灰度，离屏导出与 SVG 仍用全尺寸像素；打开/跟随重载的图片解码移入后台线程（`LoadOutcome.decoded`），`install_loaded_assets` 优先消费预解码结果（MCP 同步路径回退 UI 线程解码）。
+- **F-C 粘贴为格式**：`Action::PasteAs`（`Ctrl+Alt+C`，keymap 默认绑定与两语文案），`paste_from_clipboard_as(ctx, format)` 按目标格式重编码剪贴板 RGBA（PNG 无损 / JPG q90 白底合成 / WebP 无损）；小窗三选格式并记忆上次选择（会话内高亮）；画布右键菜单加「粘贴为」入口。默认 Ctrl+V 仍为 PNG。
+- **F-D 画布内批量转换**：右键菜单选中 ≥1 个 Pixmap 出现「转换格式」子菜单（PNG/JPG/WebP 无损）；后台线程重编码（已是目标格式跳过，避免重复有损编码），完成后以 `ReplacePixmapBytes`（`pixmap_convert.rs`）经 `push_cmd` 入 undo 栈（批量 `MultiCommand`，undo/redo 直接换回旧/新字节；undo/redo 时把全部 Pixmap 标脏保证保存一致）；不重建纹理/像素缓存。
+- **F-E 导出菜单收敛（F6/F7）**：主菜单导出只留两项——「导出当前选择…」（无选中=整画布，开 `Ctrl+Shift+E` 对话框）与「导出选中图片到目录…」（无选中=全部图片）；移除 PNG/JPG (All/Selection) 与「全部图片…/仅选中图片…」旧项。对话框：PNG / JPG（透明底勾选时禁用）/ WebP 无损 / SVG（保留按钮）/ 复制到剪贴板；透明底/2x 缩放保留。目录导出新增格式小窗：PNG / JPG / WebP / **原格式**（按 `image_data_cache` 存储字节原样写出，扩展名 `image::guess_format` 推断，推断不出回退 PNG 重编码）；JPG 透明像素白底合成。新增/清理 i18n 键（`ExportSelectionMenu`、`ExportImagesMenu`、`ExportToJpg`、`ExportToWebP`、`ExportFormatOriginal`、`ExportImages*`、`PasteAsDialogTitle`、`MenuConvertFormat`、`FlashConverting`/`FlashConvertedImages`/`FlashNothingToConvert`/`FlashConvertFailed` 等）；`ExportFormat` 枚举扩为 Png/Jpeg/WebP；移除旧的 `export_scene_to_file` 逐像素简化导出与 `start_export*` 直出菜单路径。
+- **测试**：新增导出编码三格式解码/格式探测、目录原格式原样写出、单位统一色降采样/面积平均、`ReplacePixmapBytes` redo/undo 换字节等单测；质量门 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -D warnings` / `cargo test --workspace` 全绿。
+- **待人工复验**：多张大图保存耗时、拖动/缩放帧率、`Ctrl+Alt+C` 三格式粘贴与右键「粘贴为」、右键「转换格式」+ undo/重做 + 保存重开、导出两项（有/无选中、四格式目录导出含原格式、对话框四按钮与透明底 JPG 禁用）。

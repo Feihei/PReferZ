@@ -129,11 +129,11 @@
 
 **分批实施**
 
-- [ ] **F-A 保存路径去重复写**：`save_scene` 仅在字节变化时重写 sqlar（按 `sz`+内容/脏集合判定）；去掉每次保存的无条件 `VACUUM`（改 `PRAGMA auto_vacuum=INCREMENTAL` + 仅在删除后 `incremental_vacuum`，或按需手动 VACUUM）；`images` 改共享切片/`Arc<Vec<u8>>` 省掉每次保存的全量克隆；`start_save_common` 不再逐张 clone
-- [ ] **F-B 拖拽卡顿治理**：渲染用降采样预览纹理（按显示尺寸/上限 e.g. 2048 生成，缩放时按需重建），导出/取色/灰度继续用原始 RGBA；`.prz` 打开时图片解码移出 UI 线程（或延后到后台逐张上传）
-- [ ] **F-C 粘贴为格式（Ctrl+Alt+C）**：`Action::PasteAs` + 键位（Ctrl+Alt+C 当前无冲突），弹出/循环格式选择（PNG / JPEG / WebP 无损），复用 `paste_from_clipboard` 的后台线程编码路径，改选编码器；i18n 中英文案
-- [ ] **F-D 画布内批量转换**：右键菜单对选中 ≥1 个 Pixmap 提供「转换为 PNG/JPEG/WebP」；后台线程重编码选中图，完成后一条 undo 命令替换字节；Flash 提示新体积/节省比例；有损转换提示不可逆（原字节保留在 undo 栈）
-- [ ] **F-E 导出菜单收敛（F6/F7）**：主菜单导出区只留「导出当前选择…」（开 Ctrl+Shift+E 对话框，无选中=整画布；格式 PNG/JPG/WebP 无损 + 保留 SVG + 复制到剪贴板）+「导出选中图片到目录…」（无选中=全部图片；先选格式四选 PNG/JPG/WebP/原格式再选目录，文件名扩展名随格式；原格式直写存储字节不重编码）；升级对话框无选中语义、统一合成导出管线、清旧 i18n 键并补中英文案；重跑相关单测
+- [x] **F-A 保存路径去重复写**（`99ba2bd`）：`save_scene` 仅在字节变化时重写 sqlar（按 `sz`+内容/脏集合判定）；去掉每次保存的无条件 `VACUUM`（改 `PRAGMA auto_vacuum=INCREMENTAL` + 仅在删除后 `incremental_vacuum`，或按需手动 VACUUM）；`images` 改共享切片/`Arc<Vec<u8>>` 省掉每次保存的全量克隆；`start_save_common` 不再逐张 clone
+- [x] **F-B 拖拽卡顿治理**（`99ba2bd`）：渲染用降采样预览纹理（按显示尺寸/上限 e.g. 2048 生成，缩放时按需重建），导出/取色/灰度继续用原始 RGBA；`.prz` 打开时图片解码移出 UI 线程（或延后到后台逐张上传）
+- [x] **F-C 粘贴为格式（Ctrl+Alt+C）**（`99ba2bd`）：`Action::PasteAs` + 键位（Ctrl+Alt+C 当前无冲突），弹出/循环格式选择（PNG / JPEG / WebP 无损），复用 `paste_from_clipboard` 的后台线程编码路径，改选编码器；i18n 中英文案
+- [x] **F-D 画布内批量转换**（`99ba2bd`）：右键菜单对选中 ≥1 个 Pixmap 提供「转换为 PNG/JPEG/WebP」；后台线程重编码选中图，完成后一条 undo 命令替换字节；Flash 提示新体积/节省比例；有损转换提示不可逆（原字节保留在 undo 栈）
+- [x] **F-E 导出菜单收敛（F6/F7）**（`99ba2bd`）：主菜单导出区只留「导出当前选择…」（开 Ctrl+Shift+E 对话框，无选中=整画布；格式 PNG/JPG/WebP 无损 + 保留 SVG + 复制到剪贴板）+「导出选中图片到目录…」（无选中=全部图片；先选格式四选 PNG/JPG/WebP/原格式再选目录，文件名扩展名随格式；原格式直写存储字节不重编码）；升级对话框无选中语义、统一合成导出管线、清旧 i18n 键并补中英文案；重跑相关单测
 - [ ] **F-F 人工复验**：多张大图保存耗时前后对比、拖动/缩放帧率、粘贴为各格式后文件大小、批量转换 undo/重开一致性、导出两项（有/无选中、PNG/JPG/WebP/SVG/复制到剪贴板、目录四格式含原格式）行为
 
 ---
