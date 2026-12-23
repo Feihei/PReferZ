@@ -1983,10 +1983,11 @@ impl Command for CropItems {
 
 /// 归一化选中 Pixmap item 的尺寸（spec §2.2 批量操作：归一化尺寸）。
 ///
-/// - `Width`：所有 item 渲染宽度统一（scale.x = target_width / original_width）
-/// - `Height`：所有 item 渲染高度统一
-/// - `Area`：所有 item 渲染面积统一（scale.x * scale.y = target_area / (original_w * original_h)，
-///   保持各自宽高比，取统一 factor）
+/// 三种模式都是**等比缩放（锁定原始宽高比）**：统一改写 `scale.x` 与 `scale.y`
+/// 为同一个 factor，绝不单轴拉伸图片。
+/// - `Width`：所有 item 渲染宽度统一为目标宽度（factor = target_width / original_width）
+/// - `Height`：所有 item 渲染高度统一为目标高度（factor = target_height / original_height）
+/// - `Area`：所有 item 渲染面积统一（factor = sqrt(target_area / (original_w * original_h))）
 ///
 /// 存储 (id, old_transform, new_transform) 以支持完整 undo。
 pub struct NormalizeItems {
@@ -2036,12 +2037,18 @@ impl Command for NormalizeItems {
                     match self.mode {
                         NormalizeMode::Width => {
                             if ow > 0.0 {
-                                item.transform.scale.x = target / ow;
+                                // 等比缩放：两轴同 factor，高度按原始宽高比跟随
+                                let factor = target / ow;
+                                item.transform.scale.x = factor;
+                                item.transform.scale.y = factor;
                             }
                         }
                         NormalizeMode::Height => {
                             if oh > 0.0 {
-                                item.transform.scale.y = target / oh;
+                                // 等比缩放：两轴同 factor，宽度按原始宽高比跟随
+                                let factor = target / oh;
+                                item.transform.scale.x = factor;
+                                item.transform.scale.y = factor;
                             }
                         }
                         NormalizeMode::Area => {
@@ -3096,5 +3103,58 @@ mod tests {
         cmd.undo(&mut scene);
         assert!(!scene.get_item(&tid).unwrap().transform.flip_h);
         assert!(!scene.get_item(&sid).unwrap().transform.flip_h);
+    }
+
+    /// 归一化（按宽 / 按高）必须等比缩放，不能只改单轴把图片拉扁/拉长。
+    #[test]
+    fn normalize_by_width_and_height_lock_aspect_ratio() {
+        let mut scene = Scene::new();
+        // A: 400×200，未缩放；B: 100×200，曾被非等比拉伸（scale 3.0 × 1.5）
+        let a = Item::new_pixmap(1, None, (400, 200), 0.0, 0.0, 1.0, 1.0);
+        let mut b = Item::new_pixmap(2, None, (100, 200), 80.0, 30.0, 3.0, 1.5);
+        b.transform.rotation = 0.25;
+        let (a_id, b_id) = (a.id, b.id);
+        let old_b = b.transform;
+        scene.add_item(a);
+        scene.add_item(b);
+
+        // 按宽归一化到 400：A 保持 (1,1)，B 两轴统一 factor = 400/100 = 4
+        let mut cmd = NormalizeItems::new(vec![a_id, b_id], NormalizeMode::Width, 400.0);
+        cmd.redo(&mut scene);
+        let ta = scene.get_item(&a_id).unwrap().transform;
+        let tb = scene.get_item(&b_id).unwrap().transform;
+        assert_eq!(ta.scale, CanvasVector::new(1.0, 1.0));
+        assert_eq!(tb.scale, CanvasVector::new(4.0, 4.0));
+        // 渲染尺寸 400×800，保持原始 1:2 宽高比；位置/旋转不动
+        assert!((tb.pos.x - 80.0).abs() < 1e-5 && (tb.pos.y - 30.0).abs() < 1e-5);
+        assert!((tb.rotation - 0.25).abs() < 1e-5);
+
+        // 一步 undo 完整恢复
+        cmd.undo(&mut scene);
+        assert_eq!(scene.get_item(&b_id).unwrap().transform, old_b);
+
+        // 按高归一化到 200：A factor = 200/200 = 1；B factor = 200/200 = 1（统一等比）
+        let mut cmd = NormalizeItems::new(vec![a_id, b_id], NormalizeMode::Height, 200.0);
+        cmd.redo(&mut scene);
+        let ta = scene.get_item(&a_id).unwrap().transform;
+        let tb = scene.get_item(&b_id).unwrap().transform;
+        assert_eq!(ta.scale, CanvasVector::new(1.0, 1.0));
+        assert_eq!(tb.scale, CanvasVector::new(1.0, 1.0));
+        // 渲染尺寸 A: 400×200、B: 100×200，均保持各自原始宽高比
+    }
+
+    /// 按面积归一化同样是等比 factor（回归保护）。
+    #[test]
+    fn normalize_by_area_uses_uniform_factor() {
+        let mut scene = Scene::new();
+        let a = Item::new_pixmap(1, None, (400, 200), 0.0, 0.0, 2.0, 1.0);
+        let a_id = a.id;
+        scene.add_item(a);
+
+        // 目标面积 = 400*200（即 80000）：factor = sqrt(80000 / 80000) = 1
+        let mut cmd = NormalizeItems::new(vec![a_id], NormalizeMode::Area, 80_000.0);
+        cmd.redo(&mut scene);
+        let tf = scene.get_item(&a_id).unwrap().transform;
+        assert_eq!(tf.scale, CanvasVector::new(1.0, 1.0));
     }
 }
