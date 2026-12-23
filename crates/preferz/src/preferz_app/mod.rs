@@ -96,7 +96,9 @@ pub(crate) use update_check::UpdateStatus;
 /// 画布压力测试（手动 `--ignored` 运行，只测 CPU 两段：run_ui + tessellate）。
 #[cfg(test)]
 mod perf_stress;
-pub(crate) use export_dialog::{ClipboardImageOutcome, ExportDialogState, ExportImagesDialogState};
+pub(crate) use export_dialog::{
+    ClipboardImageOutcome, ExportDialogState, ExportImagesDialogState, ExportScope,
+};
 pub(crate) use offscreen::{rasterize_primitives, OffscreenScene};
 
 // Undo 栈已下沉到 preferz-core（`session::UndoStack`），与无头 `Session` 一起

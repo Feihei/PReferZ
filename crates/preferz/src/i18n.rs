@@ -52,7 +52,6 @@ pub enum T {
     SaveAs,
     ExportScene,
     ExportImagesToDir,
-    MenuExport, // 主菜单：导出（合并场景/图片两个子菜单）
     DeleteSelected,
     Copy, // 复制选中（右键菜单，有选中时才显示）
     Cut,  // 剪切选中（右键菜单，有选中时才显示）
@@ -97,6 +96,7 @@ pub enum T {
     ExportImagesDialogTitle,   // 目录导出小窗标题
     ExportImagesScopeAll,      // 全部图片
     ExportImagesScopeSelected, // 选中图片
+    ExportImagesScopeView,     // 视口内图片
     ExportImagesChooseDir,     // 选择目录…
     ExportImagesCancel,        // 取消
     // ── 粘贴为 / 格式转换 ──
@@ -553,7 +553,6 @@ fn translate_en(key: T) -> &'static str {
         T::SaveAs => "Save As...",
         T::ExportScene => "Export Scene",
         T::ExportImagesToDir => "Export Images to Folder",
-        T::MenuExport => "Export",
         T::Copy => "Copy ({0})",
         T::Cut => "Cut ({0})",
         T::DeleteSelected => "Delete ({0})",
@@ -584,8 +583,8 @@ fn translate_en(key: T) -> &'static str {
         T::ColorPickerMode => "Color Picker Mode",
         T::ExitColorPicker => "Exit Color Picker",
         // 导出子菜单
-        T::ExportSelectionMenu => "Export Selection...",
-        T::ExportImagesMenu => "Export Selected Images to Folder...",
+        T::ExportSelectionMenu => "Export Selection As...",
+        T::ExportImagesMenu => "Export Images to Folder...",
         T::ExportSelectionDialog => "Export Selection",
         T::ExportTransparentBg => "Transparent background",
         T::ExportToPng => "PNG",
@@ -597,6 +596,7 @@ fn translate_en(key: T) -> &'static str {
         T::ExportImagesDialogTitle => "Export Images to Folder",
         T::ExportImagesScopeAll => "All images",
         T::ExportImagesScopeSelected => "Selected images",
+        T::ExportImagesScopeView => "Images in view",
         T::ExportImagesChooseDir => "Choose Folder...",
         T::ExportImagesCancel => "Cancel",
         T::PasteAsDialogTitle => "Paste as",
@@ -952,7 +952,6 @@ fn translate_zh(key: T) -> &'static str {
         T::SaveAs => "另存为...",
         T::ExportScene => "导出场景",
         T::ExportImagesToDir => "导出图片到目录",
-        T::MenuExport => "导出",
         T::Copy => "复制 ({0})",
         T::Cut => "剪切 ({0})",
         T::DeleteSelected => "删除选中 ({0})",
@@ -983,8 +982,8 @@ fn translate_zh(key: T) -> &'static str {
         T::ColorPickerMode => "取色器模式",
         T::ExitColorPicker => "退出取色器",
         // 导出子菜单
-        T::ExportSelectionMenu => "导出当前选择…",
-        T::ExportImagesMenu => "导出选中图片到目录…",
+        T::ExportSelectionMenu => "导出当前选择为…",
+        T::ExportImagesMenu => "导出图片到目录…",
         T::ExportSelectionDialog => "导出选区",
         T::ExportTransparentBg => "透明背景",
         T::ExportToPng => "PNG",
@@ -996,6 +995,7 @@ fn translate_zh(key: T) -> &'static str {
         T::ExportImagesDialogTitle => "导出图片到目录",
         T::ExportImagesScopeAll => "全部图片",
         T::ExportImagesScopeSelected => "选中图片",
+        T::ExportImagesScopeView => "视口内图片",
         T::ExportImagesChooseDir => "选择目录…",
         T::ExportImagesCancel => "取消",
         T::PasteAsDialogTitle => "粘贴为",

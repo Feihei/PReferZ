@@ -2,6 +2,21 @@
 //! `use super::*;` 取 mod.rs 的模块级词汇与私有项（子模块可访问父模块私有）。
 use super::*;
 
+/// 目录导出范围判定（纯函数，便于单测）：
+/// All 恒真；Selection 看是否选中；View 看包围盒与可见画布矩形是否相交。
+fn in_export_scope(
+    scope: ExportScope,
+    selected: bool,
+    item_rect: &CanvasRect,
+    visible_canvas: &CanvasRect,
+) -> bool {
+    match scope {
+        ExportScope::All => true,
+        ExportScope::Selection => selected,
+        ExportScope::View => item_rect.intersects(visible_canvas),
+    }
+}
+
 /// 路径的扩展名是否已经是 `ext`（ASCII 大小写不敏感）。
 ///
 /// macOS / Windows 的文件系统本身不区分大小写：`Board.PRZ` 已经是一个合法的
@@ -581,16 +596,25 @@ impl PReferZApp {
     }
 
     /// 启动后台批量导出图片到目录：逐个 Pixmap 一个文件（原始分辨率）。
-    /// `selection_only=true` 仅导出选中的 Pixmap；`format` 为 PNG/JPG/WebP/
-    /// 原格式（原格式直接写出 `image_data_cache` 存储字节，不重编码）。
+    /// `scope` 为全部 / 仅选中 / 视口内（包围盒与可见画布矩形相交）；`format`
+    /// 为 PNG/JPG/WebP/原格式（原格式直接写出 `image_data_cache` 存储字节，不重编码）。
     pub(crate) fn start_export_images_to_dir(
         &mut self,
         ctx: &egui::Context,
         dir: PathBuf,
-        selection_only: bool,
+        scope: ExportScope,
         format: DirExportFormat,
     ) {
-        // 过滤 Pixmap items
+        // 视口可见画布矩形（仅 View 范围需要）：屏幕矩形两角反变换取 min/max
+        let visible_canvas = {
+            let r = self.session.viewport.screen_rect;
+            let a = self.session.viewport.screen_to_canvas(r.min());
+            let b = self.session.viewport.screen_to_canvas(r.max());
+            CanvasRect::new(
+                CanvasPoint::new(a.x.min(b.x), a.y.min(b.y)),
+                CanvasSize::new((b.x - a.x).abs().max(1.0), (b.y - a.y).abs().max(1.0)),
+            )
+        };
         let sel = &self.session.scene.selection;
         let pixmap_items: Vec<&Item> = self
             .session
@@ -598,13 +622,20 @@ impl PReferZApp {
             .items
             .iter()
             .filter(|it| matches!(it.kind, ItemKind::Pixmap { .. }))
-            .filter(|it| !selection_only || sel.contains(&it.id))
+            .filter(|it| {
+                in_export_scope(
+                    scope,
+                    sel.contains(&it.id),
+                    &it.bounding_rect(),
+                    &visible_canvas,
+                )
+            })
             .collect();
 
         if pixmap_items.is_empty() {
             self.flash(t(
                 self.lang,
-                if selection_only {
+                if scope == ExportScope::Selection {
                     T::FlashNoSelectedImages
                 } else {
                     T::FlashNoExportableImages
@@ -716,8 +747,36 @@ impl PReferZApp {
 
 #[cfg(test)]
 mod tests {
-    use super::has_extension;
+    use super::{has_extension, in_export_scope};
+    use crate::preferz_app::ExportScope;
+    use preferz_core::spaces::{CanvasPoint, CanvasRect, CanvasSize};
     use std::path::PathBuf;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> CanvasRect {
+        CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(w, h))
+    }
+
+    #[test]
+    fn export_scope_filters_all_selection_and_view() {
+        let item = rect(0.0, 0.0, 100.0, 100.0);
+        let view_hit = rect(50.0, 50.0, 100.0, 100.0); // 部分相交
+        let view_miss = rect(200.0, 200.0, 10.0, 10.0);
+        assert!(in_export_scope(ExportScope::All, false, &item, &view_miss));
+        assert!(in_export_scope(
+            ExportScope::Selection,
+            true,
+            &item,
+            &view_miss
+        ));
+        assert!(!in_export_scope(
+            ExportScope::Selection,
+            false,
+            &item,
+            &view_hit
+        ));
+        assert!(in_export_scope(ExportScope::View, false, &item, &view_hit));
+        assert!(!in_export_scope(ExportScope::View, true, &item, &view_miss));
+    }
 
     #[test]
     fn has_extension_is_ascii_case_insensitive() {

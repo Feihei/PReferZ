@@ -111,27 +111,30 @@ impl PReferZApp {
         {
             self.import_image_file(ctx);
         }
-        // 导出子菜单收敛为两项：合成图（走 Ctrl+Shift+E 对话框，无选中=全部）
-        // + 逐张图片到目录（无选中=全部图片）。
-        ui.menu_button(format!("\u{1F4F7} {}", t(self.lang, T::MenuExport)), |ui| {
-            if ui.button(t(self.lang, T::ExportSelectionMenu)).clicked() {
-                if self.session.scene.items.is_empty() {
-                    self.flash(t(self.lang, T::FlashCanvasEmptyNoExport).to_string());
-                } else {
-                    self.open_export_selection_dialog();
-                }
+        // 导出直接展开为两个扁平条目（不再折叠子菜单）：
+        // ① 合成图（走 Ctrl+Shift+E 对话框，无选中=全部）
+        // ② 逐张图片到目录（范围在弹窗里选 全部/选中/视口内）
+        if ui.button(t(self.lang, T::ExportSelectionMenu)).clicked() {
+            if self.session.scene.items.is_empty() {
+                self.flash(t(self.lang, T::FlashCanvasEmptyNoExport).to_string());
+            } else {
+                self.open_export_selection_dialog();
             }
-            if ui.button(t(self.lang, T::ExportImagesMenu)).clicked() {
-                if self.session.scene.items.is_empty() {
-                    self.flash(t(self.lang, T::FlashCanvasEmptyNoExport).to_string());
-                } else {
-                    self.export_images_dialog = Some(ExportImagesDialogState {
-                        selection_only: has_selection,
-                        format: DirExportFormat::Png,
-                    });
-                }
+        }
+        if ui.button(t(self.lang, T::ExportImagesMenu)).clicked() {
+            if self.session.scene.items.is_empty() {
+                self.flash(t(self.lang, T::FlashCanvasEmptyNoExport).to_string());
+            } else {
+                self.export_images_dialog = Some(ExportImagesDialogState {
+                    scope: if has_selection {
+                        ExportScope::Selection
+                    } else {
+                        ExportScope::All
+                    },
+                    format: DirExportFormat::Png,
+                });
             }
-        });
+        }
         if ui
             .button(format!("\u{1F537} {}", t(self.lang, T::MenuMermaid)))
             .clicked()

@@ -49,10 +49,20 @@ impl ExportDialogState {
     }
 }
 
-/// 「导出选中图片到目录…」小窗状态：先选格式（PNG/JPG/WebP/原格式）再选目录。
+/// 目录导出的图片范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportScope {
+    /// 全部 Pixmap。
+    All,
+    /// 仅选中的 Pixmap（选区里没有 Pixmap 时提示无选中图片）。
+    Selection,
+    /// 当前视口可见区域内的 Pixmap（包围盒与可见画布矩形相交，允许部分可见）。
+    View,
+}
+
+/// 「导出图片到目录…」小窗状态：先选范围与格式（PNG/JPG/WebP/原格式）再选目录。
 pub(crate) struct ExportImagesDialogState {
-    /// true = 仅选中 Pixmap；false = 全部 Pixmap（菜单入口已按选区解析）。
-    pub(crate) selection_only: bool,
+    pub(crate) scope: ExportScope,
     pub(crate) format: DirExportFormat,
 }
 
@@ -411,14 +421,24 @@ impl PReferZApp {
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
-                ui.label(t(
-                    lang,
-                    if state.selection_only {
-                        T::ExportImagesScopeSelected
-                    } else {
-                        T::ExportImagesScopeAll
-                    },
-                ));
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut state.scope,
+                        ExportScope::All,
+                        t(lang, T::ExportImagesScopeAll),
+                    );
+                    ui.radio_value(
+                        &mut state.scope,
+                        ExportScope::Selection,
+                        t(lang, T::ExportImagesScopeSelected),
+                    );
+                    ui.radio_value(
+                        &mut state.scope,
+                        ExportScope::View,
+                        t(lang, T::ExportImagesScopeView),
+                    );
+                });
+                ui.separator();
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut state.format, DirExportFormat::Png, "PNG");
                     ui.radio_value(&mut state.format, DirExportFormat::Jpeg, "JPG");
@@ -446,7 +466,7 @@ impl PReferZApp {
                 self.export_images_dialog = Some(state);
                 return;
             };
-            self.start_export_images_to_dir(ctx, dir, state.selection_only, state.format);
+            self.start_export_images_to_dir(ctx, dir, state.scope, state.format);
         } else {
             self.export_images_dialog = Some(state);
         }
