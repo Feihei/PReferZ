@@ -114,7 +114,16 @@
 | F2 | 有损参数 | JPEG q90（与现有导出同档）；透明区垫当前画布底色或白；WebP 仅无损（`image` 0.25 `WebPEncoder` 只暴露 lossless，有损需引 libwebp，暂不引） |
 | F3 | 批量转换是否入 undo | 入 undo（`ConvertPixmapFormat` 命令只替换 `image_data_cache` 字节，不动 `texture_id`/纹理/像素缓存，可逆） |
 | F4 | 保存层修复优先级 | 先修保存路径（收益最大且无画质代价），再评估缩略纹理 |
-| F5 | 导出「全部图片...」是否提供原格式/格式选项 | 待定，可在批量转换后再评估 |
+| F5 | 导出「全部图片...」是否提供原格式/格式选项 | 暂不做（维持重编码 PNG），由 F6 收敛菜单后单独评估 |
+| F6 | 导出菜单收敛为两项（2026-12-23 用户提议） | 「导出当前选择…」（无选中=全部，开 Ctrl+Shift+E 对话框）+「导出选中图片到目录…」（无选中=全部图片）；移除 PNG/JPG (All/Selection) 四项与重复的「全部图片...」项 |
+
+**F6 实施前置（把 Ctrl+Shift+E 对话框升级为唯一合成图出口）**
+
+- 无选中时不再只弹提示：`open_export_selection_dialog` 接收空选区 → 快照整场景作为导出项（与旧 PNG/JPG All 语义一致，含绑定文本）
+- 对话框补齐格式：现有 PNG / SVG / 复制到剪贴板之外增加 **JPG**（q90，透明底勾选时禁用或垫底色）；保持现有 2x 缩放与透明底选项
+- 输出尺寸/管线统一：旧 `export_scene_to_file(Png/Jpeg)` 与选区光栅化是两条管线，收敛后统一走选区光栅化（或保留单一共享实现），删除 `ExportFormat::{Png,Jpeg}` 直出菜单路径（`ExportFormat` 枚举可保留供内部/测试）
+- 目录导出项：无选中 = 全部 Pixmap（现 `start_export_images_dialog(ctx, false)`）；文案改为「导出选中图片到目录…」/「Export Selected Images…」，避免与「选区合成图」混淆；选区里没有 Pixmap 时保持既有提示
+- i18n：删除 `ExportPngAll`/`ExportJpgAll`/`ExportPngSelection`/`ExportJpgSelection`/`ExportAllImages`/`ExportSelectionImages` 旧项，新增两项文案（中英）
 
 **分批实施**
 
@@ -122,7 +131,8 @@
 - [ ] **F-B 拖拽卡顿治理**：渲染用降采样预览纹理（按显示尺寸/上限 e.g. 2048 生成，缩放时按需重建），导出/取色/灰度继续用原始 RGBA；`.prz` 打开时图片解码移出 UI 线程（或延后到后台逐张上传）
 - [ ] **F-C 粘贴为格式（Ctrl+Alt+C）**：`Action::PasteAs` + 键位（Ctrl+Alt+C 当前无冲突），弹出/循环格式选择（PNG / JPEG / WebP 无损），复用 `paste_from_clipboard` 的后台线程编码路径，改选编码器；i18n 中英文案
 - [ ] **F-D 画布内批量转换**：右键菜单对选中 ≥1 个 Pixmap 提供「转换为 PNG/JPEG/WebP」；后台线程重编码选中图，完成后一条 undo 命令替换字节；Flash 提示新体积/节省比例；有损转换提示不可逆（原字节保留在 undo 栈）
-- [ ] **F-E 人工复验**：多张大图保存耗时前后对比、拖动/缩放帧率、粘贴为各格式后文件大小、批量转换 undo/重开一致性
+- [ ] **F-E 导出菜单收敛（F6）**：主菜单导出区只留「导出当前选择…」（开 Ctrl+Shift+E 对话框，无选中=整画布；补 JPG 按钮、透明底冲突处理）+「导出选中图片到目录…」（无选中=全部图片）；升级对话框无选中语义、统一合成导出管线、清旧 i18n 键并补中英文案；重跑相关单测
+- [ ] **F-F 人工复验**：多张大图保存耗时前后对比、拖动/缩放帧率、粘贴为各格式后文件大小、批量转换 undo/重开一致性、导出两项（有/无选中、PNG/JPG/SVG/复制）行为
 
 ---
 
