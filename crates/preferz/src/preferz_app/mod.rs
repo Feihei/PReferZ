@@ -368,6 +368,9 @@ pub struct PReferZApp {
     /// HUD 缩放百分比输入框本帧是否持有键盘焦点。为真时 `handle_shortcuts` 直接
     /// 返回，避免回车提交缩放的同时被 `EditText`/`Confirm` 抢占（同 `editing_text` 守卫）。
     zoom_hud_focused: bool,
+    /// HUD 缩放百分比是否处于输入态（右键点击数字进入，Enter/失焦提交，Esc 取消）。
+    /// 平时显示为可左右拖动的数值标签。
+    zoom_input_editing: bool,
     /// `flash()` 调用计数。用作 toast `Area` 的 Id 后缀，让每条新提示都重新走
     /// 一次 egui sizing pass（详见 `render_flash_toast`）。
     flash_seq: u64,
@@ -1029,6 +1032,7 @@ impl PReferZApp {
             view_fit_prev: None,
             flash_status: None,
             zoom_hud_focused: false,
+            zoom_input_editing: false,
             flash_seq: 0,
             context_menu_open: false,
             context_menu_kind: ContextMenuKind::Canvas,
@@ -2996,53 +3000,100 @@ impl PReferZApp {
                             {
                                 self.session.viewport.zoom_center_by(1.0 / ZOOM_BTN_FACTOR);
                             }
-                            // 百分比输入：temp 缓存输入串，未聚焦时以当前缩放回填，
-                            // 聚焦（正在打字）时保留用户输入，避免每帧重置光标。
-                            let id = ui.scope_id().with("hud_zoom_input");
-                            let focused_key = id.with("focus");
-                            let was_focused = ui
-                                .ctx()
-                                .data(|d| d.get_temp::<bool>(focused_key))
-                                .unwrap_or(false);
+                            // 缩放百分比：平时是可左右拖动的数值标签（右键进入输入态）；
+                            // 输入态为单行 TextEdit，Enter/失焦提交，Esc 取消。
+                            let edit_id = egui::Id::unique("hud_zoom_edit");
                             let cur_pct = (self.session.viewport.zoom * 100.0).round() as i32;
-                            let mut buf = if was_focused {
-                                ui.ctx()
-                                    .data(|d| d.get_temp::<String>(id))
-                                    .unwrap_or_default()
-                            } else {
-                                cur_pct.to_string()
-                            };
-                            let resp = ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut buf)
-                                        .desired_width(40.0)
-                                        .char_limit(5)
-                                        .margin(egui::vec2(2.0, 2.0))
-                                        .align(egui::Align2::CENTER_TOP),
-                                )
-                                .on_hover_text(t(self.lang, T::ZoomHint));
-                            ui.label("%");
-                            let has_focus = resp.has_focus();
-                            ui.ctx().data_mut(|d| {
-                                d.insert_temp(id, buf.clone());
-                                d.insert_temp(focused_key, has_focus);
-                            });
-                            self.zoom_hud_focused = has_focus;
-                            // 回车：解析百分比（容忍 "150" / "150%"），设定缩放、中心不变。
-                            // 单行 TextEdit 提交时会主动失焦，故用 lost_focus + Enter 判定
-                            // （0.36 无 Response::entered）。提交帧把焦点守卫置真，避免同一
-                            // 次 Enter 再被 handle_shortcuts 的 EditText/Confirm 抢占。
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                let cleaned: String = buf
-                                    .chars()
-                                    .filter(|c| c.is_ascii_digit() || *c == '.')
-                                    .collect();
-                                if let Ok(pct) = cleaned.parse::<f32>() {
-                                    self.session
-                                        .viewport
-                                        .set_zoom_centered((pct / 100.0).max(f32::EPSILON));
+                            if self.zoom_input_editing {
+                                let mut buf = ui
+                                    .ctx()
+                                    .data(|d| d.get_temp::<String>(edit_id))
+                                    .unwrap_or_else(|| cur_pct.to_string());
+                                let output = egui::TextEdit::singleline(&mut buf)
+                                    .id(edit_id)
+                                    .desired_width(40.0)
+                                    .char_limit(5)
+                                    .margin(egui::vec2(2.0, 2.0))
+                                    .align(egui::Align2::CENTER_TOP)
+                                    .show(ui);
+                                // 进入输入态首帧全选当前数值，直接打字即可替换
+                                let select_key = edit_id.with("select_all");
+                                let select_all = ui
+                                    .ctx()
+                                    .data(|d| d.get_temp::<bool>(select_key))
+                                    .unwrap_or(false);
+                                if select_all {
+                                    let mut state = output.state;
+                                    let len = buf.chars().count();
+                                    state.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::two(
+                                            egui::text::CCursor::new(0),
+                                            egui::text::CCursor::new(len),
+                                        ),
+                                    ));
+                                    state.store(ui.ctx(), edit_id);
+                                    ui.ctx().data_mut(|d| d.insert_temp(select_key, false));
                                 }
+                                ui.label("%");
+                                let resp = (*output.response)
+                                    .clone()
+                                    .on_hover_text(t(self.lang, T::ZoomHint));
+                                ui.ctx().data_mut(|d| d.insert_temp(edit_id, buf.clone()));
                                 self.zoom_hud_focused = true;
+                                if resp.lost_focus() {
+                                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                    if !esc {
+                                        let cleaned: String = buf
+                                            .chars()
+                                            .filter(|c| c.is_ascii_digit() || *c == '.')
+                                            .collect();
+                                        if let Ok(pct) = cleaned.parse::<f32>() {
+                                            self.session
+                                                .viewport
+                                                .set_zoom_centered((pct / 100.0).max(f32::EPSILON));
+                                        }
+                                    }
+                                    self.zoom_input_editing = false;
+                                    // 提交帧保持守卫，避免同一次 Enter 被 handle_shortcuts 抢占
+                                    self.zoom_hud_focused = true;
+                                }
+                            } else {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(48.0, 18.0),
+                                    egui::Sense::click_and_drag(),
+                                );
+                                let resp = resp
+                                    .on_hover_text(t(self.lang, T::ZoomHint))
+                                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                                if ui.is_rect_visible(rect) {
+                                    if resp.hovered() || resp.dragged() {
+                                        ui.painter().rect_filled(rect, 4.0, chrome::hover_tint(ui));
+                                    }
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        format!("{cur_pct}%"),
+                                        egui::TextStyle::Body.resolve(ui.style()),
+                                        ui.style().interact(&resp).text_color(),
+                                    );
+                                }
+                                // 左右拖动连续调整缩放（乘法步进，右拖放大）
+                                if resp.dragged() {
+                                    let dx = resp.drag_delta().x;
+                                    if dx != 0.0 {
+                                        self.session.viewport.zoom_center_by((dx * 0.005).exp());
+                                    }
+                                }
+                                // 右键进入输入态
+                                if resp.secondary_clicked() {
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(edit_id, cur_pct.to_string());
+                                        d.insert_temp(edit_id.with("select_all"), true);
+                                    });
+                                    ui.ctx().memory_mut(|m| m.request_focus(edit_id));
+                                    self.zoom_input_editing = true;
+                                    self.zoom_hud_focused = true;
+                                }
                             }
                             // + 放大
                             if ui
@@ -3068,7 +3119,14 @@ impl PReferZApp {
                                     self.shortcut_hint(T::FitToCanvas, &[Action::FitToScreen]),
                                 );
                             if ui.is_rect_visible(fit_resp.rect) {
-                                let r = fit_resp.rect.shrink(5.0);
+                                // 正方形图标区（按钮本身略扁，取短边保持方形观感）
+                                let side = (fit_resp.rect.width().min(fit_resp.rect.height())
+                                    - 8.0)
+                                    .max(4.0);
+                                let r = egui::Rect::from_center_size(
+                                    fit_resp.rect.center(),
+                                    egui::vec2(side, side),
+                                );
                                 let stroke = egui::Stroke::new(
                                     1.4_f32,
                                     ui.style().interact(&fit_resp).text_color(),
@@ -3114,28 +3172,34 @@ impl PReferZApp {
                                 sel_resp.on_disabled_hover_text(sel_hint)
                             };
                             if ui.is_rect_visible(sel_resp.rect) {
-                                let r = sel_resp.rect.shrink(5.0);
+                                let side = (sel_resp.rect.width().min(sel_resp.rect.height())
+                                    - 8.0)
+                                    .max(4.0);
+                                let r = egui::Rect::from_center_size(
+                                    sel_resp.rect.center(),
+                                    egui::vec2(side, side),
+                                );
                                 let color = ui.style().interact(&sel_resp).text_color();
                                 let p = ui.painter();
-                                p.rect_stroke(
-                                    r,
-                                    egui::CornerRadius::same(1),
-                                    egui::Stroke::new(1.4_f32, color),
-                                    egui::StrokeKind::Middle,
-                                );
-                                for corner in [
-                                    r.left_top(),
-                                    r.right_top(),
-                                    r.left_bottom(),
-                                    r.right_bottom(),
+                                let stroke = egui::Stroke::new(1.4_f32, color);
+                                let l = 3.0_f32;
+                                for (corner, sx, sy) in [
+                                    (r.left_top(), 1.0_f32, 1.0_f32),
+                                    (r.right_top(), -1.0, 1.0),
+                                    (r.left_bottom(), 1.0, -1.0),
+                                    (r.right_bottom(), -1.0, -1.0),
                                 ] {
-                                    p.rect_filled(
-                                        egui::Rect::from_center_size(corner, egui::vec2(1.6, 1.6)),
-                                        0.0,
-                                        color,
+                                    p.line_segment(
+                                        [corner, corner + egui::vec2(sx * l, 0.0)],
+                                        stroke,
+                                    );
+                                    p.line_segment(
+                                        [corner, corner + egui::vec2(0.0, sy * l)],
+                                        stroke,
                                     );
                                 }
-                                p.circle_filled(r.center(), 1.7, color);
+                                // 中间选择箭头（复用工具栏选择光标，缩至一半）
+                                tool_icons::select_cursor_at(p, r.center(), color, 0.5);
                             }
                             if sel_resp.clicked() {
                                 self.zoom_to_selection();

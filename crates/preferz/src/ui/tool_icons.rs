@@ -57,8 +57,12 @@ fn grid(rect: Rect) -> impl Fn(f32, f32) -> Pos2 {
 /// 选择工具：经典鼠标光标箭头。轮廓的鳍是凹的，走 epaint 的 PathShape
 /// （耳切三角化）填充——`Shape::convex_polygon` 只适配凸形。
 fn select_cursor(painter: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let o = Pos2::new(c.x - 4.6, c.y - 8.5);
+    select_cursor_at(painter, rect.center(), color, 1.0);
+}
+
+/// 在任意中心点按比例绘制选择光标箭头（供 HUD 小图标复用，1.0 为工具栏尺寸）。
+pub fn select_cursor_at(painter: &Painter, center: Pos2, color: Color32, scale: f32) {
+    let o = Pos2::new(center.x - 4.8 * scale, center.y - 8.5 * scale);
     let pts: Vec<Pos2> = [
         (0.0, 0.0),
         (0.0, 14.0),
@@ -69,7 +73,7 @@ fn select_cursor(painter: &Painter, rect: Rect, color: Color32) {
         (9.6, 10.0),
     ]
     .into_iter()
-    .map(|(dx, dy)| o + vec2(dx, dy))
+    .map(|(dx, dy)| o + vec2(dx * scale, dy * scale))
     .collect();
     painter.add(Shape::Path(PathShape {
         points: pts,
