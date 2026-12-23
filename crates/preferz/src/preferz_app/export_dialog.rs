@@ -8,8 +8,10 @@ use super::*;
 use preferz_core::spaces::{ScreenPoint, ScreenRect};
 use std::path::PathBuf;
 
-/// 导出分辨率 = 画布尺寸 × 2（Excalidraw 选区导出同款 @2x）。
-const EXPORT_SCALE: f32 = 2.0;
+/// 合成图导出倍率选项（输出像素 = 画布尺寸 × 倍率；默认 2x，对齐 Excalidraw 选区导出）。
+const EXPORT_SCALES: [f32; 4] = [1.0, 1.5, 2.0, 3.0];
+/// 默认导出倍率。
+const DEFAULT_EXPORT_SCALE: f32 = 2.0;
 /// 选区包围盒外边距（画布像素），防边缘裁切。
 const SELECTION_PADDING: f32 = 8.0;
 /// 预览区最大尺寸（屏幕像素）。
@@ -24,16 +26,29 @@ pub(crate) struct ClipboardImageOutcome {
 }
 
 /// 导出选区对话框状态。
-#[derive(Default)]
 pub(crate) struct ExportDialogState {
     /// 对话框是否打开。
     pub(crate) open: bool,
-    /// 背景透明（默认开，Excalidraw 同款）。
+    /// 背景透明（默认关 = 不透明画布底色）。
     pub(crate) transparent: bool,
+    /// 导出倍率（1 / 1.5 / 2 / 3，默认 2；会话内记忆）。
+    pub(crate) scale: f32,
     /// 打开对话框时捕获的选中项 id（渲染/导出按这些 id 过滤，之后改选不影响）。
     pub(crate) item_ids: Vec<ItemId>,
     /// 预览区透明底纹（懒生成）。
     checker: Option<egui::TextureHandle>,
+}
+
+impl Default for ExportDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            transparent: false,
+            scale: DEFAULT_EXPORT_SCALE,
+            item_ids: Vec::new(),
+            checker: None,
+        }
+    }
 }
 
 impl ExportDialogState {
@@ -150,6 +165,7 @@ impl PReferZApp {
 
         let lang = self.lang;
         let transparent = self.export_dialog.transparent;
+        let scale = self.export_dialog.scale;
         let mut open = self.export_dialog.open;
         egui::Window::new(t(lang, T::ExportSelectionDialog))
             .open(&mut open)
@@ -180,15 +196,30 @@ impl PReferZApp {
                     &[
                         w.to_string(),
                         h.to_string(),
-                        ((w as f32 * EXPORT_SCALE) as i64).to_string(),
-                        ((h as f32 * EXPORT_SCALE) as i64).to_string(),
+                        ((w as f32 * scale) as i64).to_string(),
+                        ((h as f32 * scale) as i64).to_string(),
                     ],
                 ));
 
-                ui.checkbox(
-                    &mut self.export_dialog.transparent,
-                    t(lang, T::ExportTransparentBg),
-                );
+                // 选项统一用 selectable_label 按钮样式（与属性栏/设置/目录导出
+                // 弹窗的选项一致）
+                ui.horizontal(|ui| {
+                    ui.label(t(lang, T::ExportScaleLabel));
+                    for s in EXPORT_SCALES {
+                        if ui
+                            .selectable_label((scale - s).abs() < f32::EPSILON, format!("{s}×"))
+                            .clicked()
+                        {
+                            self.export_dialog.scale = s;
+                        }
+                    }
+                });
+                if ui
+                    .selectable_label(transparent, t(lang, T::ExportTransparentBg))
+                    .clicked()
+                {
+                    self.export_dialog.transparent = !transparent;
+                }
 
                 // ── 操作按钮：PNG / JPG / WebP(无损) / SVG / 复制到剪贴板 ──
                 ui.horizontal(|ui| {
@@ -360,7 +391,8 @@ impl PReferZApp {
             Some(self.theme.canvas_bg(ctx))
         };
         let ids = self.export_dialog.item_ids.clone();
-        let mut scene = self.collect_offscreen_scene(ctx, &ids, region, EXPORT_SCALE);
+        let scale = self.export_dialog.scale;
+        let mut scene = self.collect_offscreen_scene(ctx, &ids, region, scale);
         Self::attach_font_atlas(&mut scene);
         let out_w = scene.rect.width().ceil() as usize;
         let out_h = scene.rect.height().ceil() as usize;
@@ -422,32 +454,31 @@ impl PReferZApp {
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.radio_value(
-                        &mut state.scope,
-                        ExportScope::All,
-                        t(lang, T::ExportImagesScopeAll),
-                    );
-                    ui.radio_value(
-                        &mut state.scope,
-                        ExportScope::Selection,
-                        t(lang, T::ExportImagesScopeSelected),
-                    );
-                    ui.radio_value(
-                        &mut state.scope,
-                        ExportScope::View,
-                        t(lang, T::ExportImagesScopeView),
-                    );
+                    for (scope, key) in [
+                        (ExportScope::All, T::ExportImagesScopeAll),
+                        (ExportScope::Selection, T::ExportImagesScopeSelected),
+                        (ExportScope::View, T::ExportImagesScopeView),
+                    ] {
+                        if ui
+                            .selectable_label(state.scope == scope, t(lang, key))
+                            .clicked()
+                        {
+                            state.scope = scope;
+                        }
+                    }
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut state.format, DirExportFormat::Png, "PNG");
-                    ui.radio_value(&mut state.format, DirExportFormat::Jpeg, "JPG");
-                    ui.radio_value(&mut state.format, DirExportFormat::WebP, "WebP");
-                    ui.radio_value(
-                        &mut state.format,
-                        DirExportFormat::Original,
-                        t(lang, T::ExportFormatOriginal),
-                    );
+                    for (format, label) in [
+                        (DirExportFormat::Png, "PNG"),
+                        (DirExportFormat::Jpeg, "JPG"),
+                        (DirExportFormat::WebP, "WebP"),
+                        (DirExportFormat::Original, t(lang, T::ExportFormatOriginal)),
+                    ] {
+                        if ui.selectable_label(state.format == format, label).clicked() {
+                            state.format = format;
+                        }
+                    }
                 });
                 ui.horizontal(|ui| {
                     if ui.button(t(lang, T::ExportImagesChooseDir)).clicked() {

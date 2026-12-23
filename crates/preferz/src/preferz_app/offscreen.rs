@@ -39,7 +39,7 @@ impl PReferZApp {
     /// 离屏收集选区 item 的 egui 形状。
     ///
     /// `region`：选区画布包围盒（含边距）；`zoom`：画布像素 → 输出像素的比例
-    /// （栅格导出用 `EXPORT_SCALE`=2，SVG 用 1）。必须在 UI 线程调用（临时换出
+    /// （栅格导出用对话框所选倍率，默认 2；SVG 用 1）。必须在 UI 线程调用（临时换出
     /// `self.session.viewport`），成本为一次形状收集，无逐像素工作。
     pub(crate) fn collect_offscreen_scene(
         &mut self,

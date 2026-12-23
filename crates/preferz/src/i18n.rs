@@ -108,6 +108,7 @@ pub enum T {
     FlashNothingToConvert,  // 图片已是该格式
     FlashConvertFailed,     // 格式转换失败
     ExportSizeLabel,        // 尺寸 {0} × {1} px · 导出 {2} × {3} px
+    ExportScaleLabel,       // 倍率
     FlashCopiedToClipboard, // 图片已复制到剪贴板
     // ── flash 消息 ──
     FlashTextCreated,
@@ -608,6 +609,7 @@ fn translate_en(key: T) -> &'static str {
         T::FlashNothingToConvert => "Images are already in that format",
         T::FlashConvertFailed => "Format conversion failed",
         T::ExportSizeLabel => "Size {0} × {1} px · export {2} × {3} px",
+        T::ExportScaleLabel => "Scale",
         T::FlashCopiedToClipboard => "Image copied to clipboard",
         // flash 消息
         T::FlashTextCreated => "Text note created",
@@ -1008,6 +1010,7 @@ fn translate_zh(key: T) -> &'static str {
         T::FlashNothingToConvert => "图片已是该格式",
         T::FlashConvertFailed => "格式转换失败",
         T::ExportSizeLabel => "尺寸 {0} × {1} px · 导出 {2} × {3} px",
+        T::ExportScaleLabel => "倍率",
         T::FlashCopiedToClipboard => "图片已复制到剪贴板",
         // flash 消息
         T::FlashTextCreated => "已创建文本便签",
