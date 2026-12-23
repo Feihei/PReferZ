@@ -86,6 +86,46 @@
 
 ---
 
+## 图片体积与保存/渲染性能（规划中，2026-12-23 立项）
+
+> 背景：`.prz` 内粘贴数张 10MB 级 PNG 后保存慢、拖动画布发卡；用户希望评估图片格式（PNG/JPEG/WebP）
+> 与「粘贴为 xx 格式」（Ctrl+Alt+C，仿 PowerPoint）。现状事实（代码核对）：
+>
+> - **文件导入**（`background_ops.rs::start_import`）原样入库 `std::fs::read` 字节（png/jpg/bmp/webp/tiff 均保留原格式）；
+>   **剪贴板粘贴**（`file_io.rs::paste_from_clipboard`）arboard 只给原始 RGBA，后台固定重编码为 PNG 入库（无原格式概念）。
+> - **画布单图 Ctrl+C**（`actions.rs::copy_pixmap_to_system_clipboard`）写系统剪贴板的是原始 RGBA 位图（CF_DIB），
+>   资源管理器 Ctrl+V 存成 PNG 是系统/资源管理器的固定行为，与原件格式无关。
+> - **保存慢**：`PrzFile::save_scene` 每次 `INSERT OR REPLACE` 全部图片字节（sqlar 不压缩，sz=原始长度）、
+>   全量清空重插 items、事务外无条件 `VACUUM`；`start_save_common` 每次克隆全部图片字节；默认 1 分钟空闲 autosave。
+> - **拖动卡**：渲染只用解码后的全分辨率 RGBA 纹理画 mesh quad（`render.rs`），与容器格式无关；
+>   每帧成本固定，卡在显存/内存（`rgba_pixel_cache` 一份全尺寸 RGBA、`texture_cache` 一份 GPU 纹理，
+>   灰度再一份）与保存时的后台磁盘 IO，不是 PNG 解码（解码只在导入/打开时发生）。
+> - **导出菜单现状**（`context_menu.rs`）：
+>   - `PNG (All)...` / `JPG (All)...`：整张画布**合成**为单张图（`export_scene_to_file`，JPG q90）；
+>   - `PNG (Selection)...` / `JPG (Selection)...`：同上，仅选中项；
+>   - `全部图片...` / `仅选中图片...`：逐个 Pixmap 按原始分辨率**重编码为 PNG** 写入选定目录（丢弃原格式，非原格式导出）；
+>   - `Ctrl+Shift+E` 导出选区对话框：预览 + 透明底开关，按钮 PNG / SVG / 复制到剪贴板（合成单张，无「selection as...」菜单项）。
+
+**决策点（待拍板）**
+
+| # | 问题 | 倾向 |
+|---|---|---|
+| F1 | 默认粘贴存储格式 | 保持 PNG 无损不变；`Ctrl+Alt+C`「粘贴为」提供 PNG / JPEG / WebP(无损) 三选，默认记忆上次选择 |
+| F2 | 有损参数 | JPEG q90（与现有导出同档）；透明区垫当前画布底色或白；WebP 仅无损（`image` 0.25 `WebPEncoder` 只暴露 lossless，有损需引 libwebp，暂不引） |
+| F3 | 批量转换是否入 undo | 入 undo（`ConvertPixmapFormat` 命令只替换 `image_data_cache` 字节，不动 `texture_id`/纹理/像素缓存，可逆） |
+| F4 | 保存层修复优先级 | 先修保存路径（收益最大且无画质代价），再评估缩略纹理 |
+| F5 | 导出「全部图片...」是否提供原格式/格式选项 | 待定，可在批量转换后再评估 |
+
+**分批实施**
+
+- [ ] **F-A 保存路径去重复写**：`save_scene` 仅在字节变化时重写 sqlar（按 `sz`+内容/脏集合判定）；去掉每次保存的无条件 `VACUUM`（改 `PRAGMA auto_vacuum=INCREMENTAL` + 仅在删除后 `incremental_vacuum`，或按需手动 VACUUM）；`images` 改共享切片/`Arc<Vec<u8>>` 省掉每次保存的全量克隆；`start_save_common` 不再逐张 clone
+- [ ] **F-B 拖拽卡顿治理**：渲染用降采样预览纹理（按显示尺寸/上限 e.g. 2048 生成，缩放时按需重建），导出/取色/灰度继续用原始 RGBA；`.prz` 打开时图片解码移出 UI 线程（或延后到后台逐张上传）
+- [ ] **F-C 粘贴为格式（Ctrl+Alt+C）**：`Action::PasteAs` + 键位（Ctrl+Alt+C 当前无冲突），弹出/循环格式选择（PNG / JPEG / WebP 无损），复用 `paste_from_clipboard` 的后台线程编码路径，改选编码器；i18n 中英文案
+- [ ] **F-D 画布内批量转换**：右键菜单对选中 ≥1 个 Pixmap 提供「转换为 PNG/JPEG/WebP」；后台线程重编码选中图，完成后一条 undo 命令替换字节；Flash 提示新体积/节省比例；有损转换提示不可逆（原字节保留在 undo 栈）
+- [ ] **F-E 人工复验**：多张大图保存耗时前后对比、拖动/缩放帧率、粘贴为各格式后文件大小、批量转换 undo/重开一致性
+
+---
+
 ## 远期 / 未决
 
 > 详细记录在本地 `.issues/issues.md`（gitignore 排除、不入库）。
