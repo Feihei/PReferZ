@@ -3064,7 +3064,9 @@ impl PReferZApp {
                                     ui.add(egui::Button::new("").min_size(egui::vec2(20.0, 18.0)))
                                 })
                                 .inner
-                                .on_hover_text(t(self.lang, T::FitToCanvas));
+                                .on_hover_text(
+                                    self.shortcut_hint(T::FitToCanvas, &[Action::FitToScreen]),
+                                );
                             if ui.is_rect_visible(fit_resp.rect) {
                                 let r = fit_resp.rect.shrink(5.0);
                                 let stroke = egui::Stroke::new(
@@ -3091,6 +3093,52 @@ impl PReferZApp {
                             }
                             if fit_resp.clicked() {
                                 self.fit_to_screen();
+                            }
+                            // 缩放到选区（Shift+2）：选中框 + 四角手柄 + 中心点。
+                            // 无选区时禁用（动作本身只 flash 提示），悬停仍显示提示。
+                            let has_selection = !self.session.scene.selection.is_empty();
+                            let sel_hint =
+                                self.shortcut_hint(T::ZoomToSelection, &[Action::ZoomToSelection]);
+                            let sel_resp = ui
+                                .scope(|ui| {
+                                    chrome::use_tint_hover(ui);
+                                    ui.add_enabled(
+                                        has_selection,
+                                        egui::Button::new("").min_size(egui::vec2(20.0, 18.0)),
+                                    )
+                                })
+                                .inner;
+                            let sel_resp = if has_selection {
+                                sel_resp.on_hover_text(sel_hint)
+                            } else {
+                                sel_resp.on_disabled_hover_text(sel_hint)
+                            };
+                            if ui.is_rect_visible(sel_resp.rect) {
+                                let r = sel_resp.rect.shrink(5.0);
+                                let color = ui.style().interact(&sel_resp).text_color();
+                                let p = ui.painter();
+                                p.rect_stroke(
+                                    r,
+                                    egui::CornerRadius::same(1),
+                                    egui::Stroke::new(1.4_f32, color),
+                                    egui::StrokeKind::Middle,
+                                );
+                                for corner in [
+                                    r.left_top(),
+                                    r.right_top(),
+                                    r.left_bottom(),
+                                    r.right_bottom(),
+                                ] {
+                                    p.rect_filled(
+                                        egui::Rect::from_center_size(corner, egui::vec2(1.6, 1.6)),
+                                        0.0,
+                                        color,
+                                    );
+                                }
+                                p.circle_filled(r.center(), 1.7, color);
+                            }
+                            if sel_resp.clicked() {
+                                self.zoom_to_selection();
                             }
                         });
                     });
