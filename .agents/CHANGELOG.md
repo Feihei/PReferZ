@@ -2505,3 +2505,9 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **F-E 导出菜单收敛（F6/F7）**：主菜单导出只留两项——「导出当前选择…」（无选中=整画布，开 `Ctrl+Shift+E` 对话框）与「导出选中图片到目录…」（无选中=全部图片）；移除 PNG/JPG (All/Selection) 与「全部图片…/仅选中图片…」旧项。对话框：PNG / JPG（透明底勾选时禁用）/ WebP 无损 / SVG（保留按钮）/ 复制到剪贴板；透明底/2x 缩放保留。目录导出新增格式小窗：PNG / JPG / WebP / **原格式**（按 `image_data_cache` 存储字节原样写出，扩展名 `image::guess_format` 推断，推断不出回退 PNG 重编码）；JPG 透明像素白底合成。新增/清理 i18n 键（`ExportSelectionMenu`、`ExportImagesMenu`、`ExportToJpg`、`ExportToWebP`、`ExportFormatOriginal`、`ExportImages*`、`PasteAsDialogTitle`、`MenuConvertFormat`、`FlashConverting`/`FlashConvertedImages`/`FlashNothingToConvert`/`FlashConvertFailed` 等）；`ExportFormat` 枚举扩为 Png/Jpeg/WebP；移除旧的 `export_scene_to_file` 逐像素简化导出与 `start_export*` 直出菜单路径。
 - **测试**：新增导出编码三格式解码/格式探测、目录原格式原样写出、单位统一色降采样/面积平均、`ReplacePixmapBytes` redo/undo 换字节等单测；质量门 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -D warnings` / `cargo test --workspace` 全绿。
 - **待人工复验**：多张大图保存耗时、拖动/缩放帧率、`Ctrl+Alt+C` 三格式粘贴与右键「粘贴为」、右键「转换格式」+ undo/重做 + 保存重开、导出两项（有/无选中、四格式目录导出含原格式、对话框四按钮与透明底 JPG 禁用）。
+
+### 导出菜单扁平化 + 目录导出范围（2026-12-23，`5c35e50`）
+
+- 主菜单导出区不再折叠子菜单，直接两条：`Export Selection As...`（`导出当前选择为…`，无选中=整画布，开 Ctrl+Shift+E 对话框）与 `Export Images to Folder...`（`导出图片到目录…`）；移除 `MenuExport` i18n 键。
+- 目录导出小窗新增范围三选：全部图片 / 选中图片 / **视口内图片**（`ExportScope::{All,Selection,View}`；View = Pixmap 包围盒与当前视口可见画布矩形相交，含部分可见）；菜单打开时默认有选中=选中、无选中=全部。`in_export_scope` 纯函数 + 单测 1 项。
+- 澄清：合成图导出（Ctrl+Shift+E 对话框）固定 `EXPORT_SCALE = 2.0`（输出像素 = 画布尺寸 × 2，Excalidraw 同款 @2x，对话框尺寸行同时显示原尺寸与导出尺寸）；目录导出按原图分辨率（无 2x）。质量门 fmt / clippy / test 全绿。
