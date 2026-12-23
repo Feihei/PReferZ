@@ -2511,3 +2511,9 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - 主菜单导出区不再折叠子菜单，直接两条：`Export Selection As...`（`导出当前选择为…`，无选中=整画布，开 Ctrl+Shift+E 对话框）与 `Export Images to Folder...`（`导出图片到目录…`）；移除 `MenuExport` i18n 键。
 - 目录导出小窗新增范围三选：全部图片 / 选中图片 / **视口内图片**（`ExportScope::{All,Selection,View}`；View = Pixmap 包围盒与当前视口可见画布矩形相交，含部分可见）；菜单打开时默认有选中=选中、无选中=全部。`in_export_scope` 纯函数 + 单测 1 项。
 - 澄清：合成图导出（Ctrl+Shift+E 对话框）固定 `EXPORT_SCALE = 2.0`（输出像素 = 画布尺寸 × 2，Excalidraw 同款 @2x，对话框尺寸行同时显示原尺寸与导出尺寸）；目录导出按原图分辨率（无 2x）。质量门 fmt / clippy / test 全绿。
+
+### 导出倍率选项 + 选项按钮样式统一（2026-12-23，``）
+
+- 合成图导出对话框新增倍率四选 **1× / 1.5× / 2× / 3×**（默认 2×，会话内记忆，`ExportDialogState.scale`）；尺寸信息行与光栅化按所选倍率计算（SVG 仍 1:1）。新增 `ExportScaleLabel`（倍率/Scale）。
+- 导出对话框内的选项控件统一为 `selectable_label` 按钮样式：倍率、透明背景开关（原 checkbox）以及目录导出弹窗的范围/格式（原 radio）；与属性栏/设置面板的选项按钮观感一致。
+- 质量门 fmt / clippy / test 全绿。
