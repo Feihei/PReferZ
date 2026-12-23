@@ -940,12 +940,13 @@ impl PReferZApp {
                 chunk[1] = lum;
                 chunk[2] = lum;
             }
-            let color_image =
-                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &gray);
-            let handle = ctx.load_texture(
+            let handle = display_texture_handle(
+                ctx,
                 format!("img_gray_{}", tex_id),
-                color_image,
-                Default::default(),
+                &gray,
+                w,
+                h,
+                MAX_DISPLAY_TEXTURE_DIM,
             );
             self.grayscale_texture_cache.insert(tex_id, handle);
         }
@@ -975,9 +976,14 @@ impl PReferZApp {
             let Some((w, h)) = self.rgba_size_cache.get(&tid).copied() else {
                 continue;
             };
-            let color_image =
-                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-            let handle = ctx.load_texture(format!("img_{}", tid), color_image, Default::default());
+            let handle = display_texture_handle(
+                ctx,
+                format!("img_{}", tid),
+                &rgba,
+                w,
+                h,
+                MAX_DISPLAY_TEXTURE_DIM,
+            );
             self.texture_cache.insert(tid, handle);
         }
     }

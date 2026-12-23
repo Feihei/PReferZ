@@ -111,29 +111,25 @@ impl PReferZApp {
         {
             self.import_image_file(ctx);
         }
-        // 合并导出子菜单：场景（PNG/JPG，全部/选中）+ 图片到文件夹（全部/选中）。
+        // 导出子菜单收敛为两项：合成图（走 Ctrl+Shift+E 对话框，无选中=全部）
+        // + 逐张图片到目录（无选中=全部图片）。
         ui.menu_button(format!("\u{1F4F7} {}", t(self.lang, T::MenuExport)), |ui| {
-            if ui.button(t(self.lang, T::ExportPngAll)).clicked() {
-                self.start_export_dialog(ctx, ExportFormat::Png, false);
-            }
-            if ui.button(t(self.lang, T::ExportJpgAll)).clicked() {
-                self.start_export_dialog(ctx, ExportFormat::Jpeg, false);
-            }
-            if has_selection {
-                ui.separator();
-                if ui.button(t(self.lang, T::ExportPngSelection)).clicked() {
-                    self.start_export_dialog(ctx, ExportFormat::Png, true);
-                }
-                if ui.button(t(self.lang, T::ExportJpgSelection)).clicked() {
-                    self.start_export_dialog(ctx, ExportFormat::Jpeg, true);
+            if ui.button(t(self.lang, T::ExportSelectionMenu)).clicked() {
+                if self.session.scene.items.is_empty() {
+                    self.flash(t(self.lang, T::FlashCanvasEmptyNoExport).to_string());
+                } else {
+                    self.open_export_selection_dialog();
                 }
             }
-            ui.separator();
-            if ui.button(t(self.lang, T::ExportAllImages)).clicked() {
-                self.start_export_images_dialog(ctx, false);
-            }
-            if has_selection && ui.button(t(self.lang, T::ExportSelectionImages)).clicked() {
-                self.start_export_images_dialog(ctx, true);
+            if ui.button(t(self.lang, T::ExportImagesMenu)).clicked() {
+                if self.session.scene.items.is_empty() {
+                    self.flash(t(self.lang, T::FlashCanvasEmptyNoExport).to_string());
+                } else {
+                    self.export_images_dialog = Some(ExportImagesDialogState {
+                        selection_only: has_selection,
+                        format: DirExportFormat::Png,
+                    });
+                }
             }
         });
         if ui
@@ -221,6 +217,17 @@ impl PReferZApp {
             .clicked()
         {
             self.paste_at_pointer(ctx);
+            self.context_menu_open = false;
+        }
+        // 粘贴为（Ctrl+Alt+C）：选择存储格式后从系统剪贴板粘贴
+        if ui
+            .button(format!(
+                "\u{1F4CB} {}",
+                self.shortcut_hint(T::PasteAsDialogTitle, &[Action::PasteAs])
+            ))
+            .clicked()
+        {
+            self.paste_as_open = true;
             self.context_menu_open = false;
         }
     }
@@ -436,6 +443,25 @@ impl PReferZApp {
                 self.context_menu_open = false;
             }
             ui.separator();
+        }
+
+        // —— 图片格式转换：选中 ≥1 个 Pixmap（后台重编码，可撤销）——
+        if self.selected_pixmap_count() >= 1 {
+            ui.menu_button(
+                format!("\u{1F5BC} {}", t(self.lang, T::MenuConvertFormat)),
+                |ui| {
+                    for (format, key) in [
+                        (ExportFormat::Png, T::ExportToPng),
+                        (ExportFormat::Jpeg, T::ExportToJpg),
+                        (ExportFormat::WebP, T::ExportToWebP),
+                    ] {
+                        if ui.button(t(self.lang, key)).clicked() {
+                            self.start_convert_selected(ctx, format);
+                            self.context_menu_open = false;
+                        }
+                    }
+                },
+            );
         }
 
         // —— 多选批量操作：归一化尺寸（Pixmap ≥2） / 排列对齐分布（≥2） ——

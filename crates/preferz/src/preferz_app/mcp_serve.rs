@@ -566,6 +566,7 @@ impl RpcDoc for GuiDoc<'_> {
                     LoadOutcome {
                         path: path.to_path_buf(),
                         result: Ok((scene, images, viewport_meta)),
+                        decoded: HashMap::new(),
                     },
                 );
                 Ok(self.app.session.scene.items.len())
@@ -577,6 +578,7 @@ impl RpcDoc for GuiDoc<'_> {
                     LoadOutcome {
                         path: path.to_path_buf(),
                         result: Err(e.clone()),
+                        decoded: HashMap::new(),
                     },
                 );
                 Err(RpcError::new(e))
@@ -621,11 +623,11 @@ impl RpcDoc for GuiDoc<'_> {
             new_lock = Some(state);
         }
         // 同 start_save_common 的图片收集（key 转字符串以匹配 sqlar name）。
-        let mut images: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut images: HashMap<String, std::sync::Arc<Vec<u8>>> = HashMap::new();
         for item in &self.app.session.scene.items {
             if let ItemKind::Pixmap { texture_id, .. } = &item.kind {
-                if let Some(bytes) = self.app.image_data_cache.get(texture_id) {
-                    images.insert(texture_id.to_string(), bytes.clone());
+                if let Some(bytes) = self.app.image_bytes(*texture_id) {
+                    images.insert(texture_id.to_string(), bytes);
                 }
             }
         }
@@ -643,7 +645,7 @@ impl RpcDoc for GuiDoc<'_> {
                 PrzFile::create(&target_path)
                     .map_err(|e| RpcError::new(format!("create failed: {e}")))?
             };
-            prz.save_scene(&self.app.session.scene, &images, viewport)
+            prz.save_scene_shared(&self.app.session.scene, &images, viewport)
                 .map_err(|e| RpcError::new(format!("save failed: {e}")))
         })();
         match result {
@@ -698,15 +700,18 @@ impl RpcDoc for GuiDoc<'_> {
 
         let texture_id = self.app.next_texture_id;
         self.app.next_texture_id += 1;
-        let color_image =
-            egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
-        let handle = self.ctx.load_texture(
+        let handle = super::display_texture_handle(
+            &self.ctx,
             format!("img_{}", texture_id),
-            color_image,
-            Default::default(),
+            &rgba,
+            width,
+            height,
+            super::MAX_DISPLAY_TEXTURE_DIM,
         );
         self.app.texture_cache.insert(texture_id, handle);
-        self.app.image_data_cache.insert(texture_id, bytes);
+        self.app
+            .store_image_bytes(texture_id, std::sync::Arc::new(bytes));
+        self.app.dirty_images.insert(texture_id);
         self.app.rgba_pixel_cache.insert(texture_id, rgba);
         self.app.rgba_size_cache.insert(texture_id, (width, height));
         Ok(RpcImage {

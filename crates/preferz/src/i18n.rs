@@ -83,18 +83,29 @@ pub enum T {
     ColorPickerMode,
     ExitColorPicker,
     // ── 导出子菜单 ──
-    ExportPngAll,
-    ExportJpgAll,
-    ExportPngSelection,
-    ExportJpgSelection,
-    ExportAllImages,
-    ExportSelectionImages,
+    ExportSelectionMenu, // 导出当前选择…（无选中=全部）
+    ExportImagesMenu,    // 导出选中图片到目录…（无选中=全部图片）
     // ── 导出选区对话框（Ctrl+Shift+E）──
-    ExportSelectionDialog,  // 对话框标题：导出选区
-    ExportTransparentBg,    // 透明背景
-    ExportToPng,            // 导出 PNG
-    ExportToSvg,            // 导出 SVG
-    ExportCopyToClipboard,  // 复制到剪贴板
+    ExportSelectionDialog,     // 对话框标题：导出选区
+    ExportTransparentBg,       // 透明背景
+    ExportToPng,               // 导出 PNG
+    ExportToJpg,               // 导出 JPG
+    ExportToWebP,              // 导出 WebP（无损）
+    ExportToSvg,               // 导出 SVG
+    ExportCopyToClipboard,     // 复制到剪贴板
+    ExportFormatOriginal,      // 目录导出：原格式
+    ExportImagesDialogTitle,   // 目录导出小窗标题
+    ExportImagesScopeAll,      // 全部图片
+    ExportImagesScopeSelected, // 选中图片
+    ExportImagesChooseDir,     // 选择目录…
+    ExportImagesCancel,        // 取消
+    // ── 粘贴为 / 格式转换 ──
+    PasteAsDialogTitle,     // 粘贴为
+    MenuConvertFormat,      // 转换格式
+    FlashConverting,        // 正在转换图片…
+    FlashConvertedImages,   // 已转换 {0} 张图片
+    FlashNothingToConvert,  // 图片已是该格式
+    FlashConvertFailed,     // 格式转换失败
     ExportSizeLabel,        // 尺寸 {0} × {1} px · 导出 {2} × {3} px
     FlashCopiedToClipboard, // 图片已复制到剪贴板
     // ── flash 消息 ──
@@ -573,17 +584,27 @@ fn translate_en(key: T) -> &'static str {
         T::ColorPickerMode => "Color Picker Mode",
         T::ExitColorPicker => "Exit Color Picker",
         // 导出子菜单
-        T::ExportPngAll => "PNG (All)...",
-        T::ExportJpgAll => "JPG (All)...",
-        T::ExportPngSelection => "PNG (Selection)...",
-        T::ExportJpgSelection => "JPG (Selection)...",
-        T::ExportAllImages => "All Images...",
-        T::ExportSelectionImages => "Selection Images...",
+        T::ExportSelectionMenu => "Export Selection...",
+        T::ExportImagesMenu => "Export Selected Images to Folder...",
         T::ExportSelectionDialog => "Export Selection",
         T::ExportTransparentBg => "Transparent background",
         T::ExportToPng => "PNG",
+        T::ExportToJpg => "JPG",
+        T::ExportToWebP => "WebP",
         T::ExportToSvg => "SVG",
         T::ExportCopyToClipboard => "Copy to clipboard",
+        T::ExportFormatOriginal => "Original format",
+        T::ExportImagesDialogTitle => "Export Images to Folder",
+        T::ExportImagesScopeAll => "All images",
+        T::ExportImagesScopeSelected => "Selected images",
+        T::ExportImagesChooseDir => "Choose Folder...",
+        T::ExportImagesCancel => "Cancel",
+        T::PasteAsDialogTitle => "Paste as",
+        T::MenuConvertFormat => "Convert format",
+        T::FlashConverting => "Converting images...",
+        T::FlashConvertedImages => "Converted {0} images",
+        T::FlashNothingToConvert => "Images are already in that format",
+        T::FlashConvertFailed => "Format conversion failed",
         T::ExportSizeLabel => "Size {0} × {1} px · export {2} × {3} px",
         T::FlashCopiedToClipboard => "Image copied to clipboard",
         // flash 消息
@@ -962,17 +983,27 @@ fn translate_zh(key: T) -> &'static str {
         T::ColorPickerMode => "取色器模式",
         T::ExitColorPicker => "退出取色器",
         // 导出子菜单
-        T::ExportPngAll => "PNG (全部)...",
-        T::ExportJpgAll => "JPG (全部)...",
-        T::ExportPngSelection => "PNG (仅选中)...",
-        T::ExportJpgSelection => "JPG (仅选中)...",
-        T::ExportAllImages => "全部图片...",
-        T::ExportSelectionImages => "仅选中图片...",
+        T::ExportSelectionMenu => "导出当前选择…",
+        T::ExportImagesMenu => "导出选中图片到目录…",
         T::ExportSelectionDialog => "导出选区",
         T::ExportTransparentBg => "透明背景",
         T::ExportToPng => "PNG",
+        T::ExportToJpg => "JPG",
+        T::ExportToWebP => "WebP",
         T::ExportToSvg => "SVG",
         T::ExportCopyToClipboard => "复制到剪贴板",
+        T::ExportFormatOriginal => "原格式",
+        T::ExportImagesDialogTitle => "导出图片到目录",
+        T::ExportImagesScopeAll => "全部图片",
+        T::ExportImagesScopeSelected => "选中图片",
+        T::ExportImagesChooseDir => "选择目录…",
+        T::ExportImagesCancel => "取消",
+        T::PasteAsDialogTitle => "粘贴为",
+        T::MenuConvertFormat => "转换格式",
+        T::FlashConverting => "正在转换图片…",
+        T::FlashConvertedImages => "已转换 {0} 张图片",
+        T::FlashNothingToConvert => "图片已是该格式",
+        T::FlashConvertFailed => "格式转换失败",
         T::ExportSizeLabel => "尺寸 {0} × {1} px · 导出 {2} × {3} px",
         T::FlashCopiedToClipboard => "图片已复制到剪贴板",
         // flash 消息
@@ -1320,6 +1351,7 @@ pub fn action_label(lang: Lang, action: Action) -> &'static str {
             Undo => "Undo",
             Redo => "Redo",
             Paste => "Paste from clipboard",
+            PasteAs => "Paste as (PNG/JPG/WebP)",
             Copy => "Copy selection",
             Cut => "Cut selection",
             DeleteSelected => "Delete selection",
@@ -1374,6 +1406,7 @@ pub fn action_label(lang: Lang, action: Action) -> &'static str {
             Undo => "撤销",
             Redo => "重做",
             Paste => "从剪贴板粘贴",
+            PasteAs => "粘贴为（PNG/JPG/WebP）",
             Copy => "复制选中项",
             Cut => "剪切选中项",
             DeleteSelected => "删除选中",

@@ -166,7 +166,12 @@ impl PReferZApp {
     /// 原子替换为磁盘最新内容：保留视口与仍在的选中项，清 undo 栈；
     /// 保持只读锁定态（不自动升级可写，升级仍走「重新检测」）。
     pub(crate) fn apply_sync_reload_outcome(&mut self, ctx: &egui::Context, outcome: LoadOutcome) {
-        match outcome.result {
+        let LoadOutcome {
+            result,
+            mut decoded,
+            ..
+        } = outcome;
+        match result {
             Ok((mut scene, images, _viewport_meta)) => {
                 // 选中项按 UUID 过滤：仍存在于新场景的保留
                 let prev_selection: Vec<ItemId> =
@@ -174,12 +179,14 @@ impl PReferZApp {
                 // 清空纹理/字节缓存与 undo 栈（重载不可撤销，历史作废）
                 self.texture_cache.clear();
                 self.grayscale_texture_cache.clear();
-                self.image_data_cache.clear();
+                self.clear_image_bytes();
+                self.dirty_images.clear();
+                self.pending_saved_images.clear();
                 self.rgba_pixel_cache.clear();
                 self.rgba_size_cache.clear();
                 self.session.clear_history();
                 // 复用完整 load 管线：重新分配 texture_id + 解码上传纹理
-                self.install_loaded_assets(ctx, &mut scene, &images);
+                self.install_loaded_assets(ctx, &mut scene, &images, &mut decoded);
                 self.session.scene = scene;
                 self.session.scene.cleanup_orphan_containers();
                 self.session.scene.deselect_all();

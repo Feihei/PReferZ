@@ -51,9 +51,10 @@ use preferz_core::item::{
     TEXT_FONT_SIZE_MIN,
 };
 use preferz_fileio::{DocLock, DocLockError, LockOwner, PrzFile, ViewportMeta};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self};
+use std::sync::Arc;
 // —— Step 3：从 preferz_app 拆出的子模块（见 core-sink 计划）——
 mod background_ops;
 mod config;
@@ -63,7 +64,10 @@ pub(crate) use config::{
     add_recent_file, load_config, load_recent_files, normalize_autosave_interval, save_config,
     UserConfig, AUTOSAVE_INTERVAL_PRESETS_MIN,
 };
-pub(crate) use export::{export_pixmaps_to_dir, export_scene_to_file, ColorSample, ExportFormat};
+pub(crate) use export::{
+    encode_rgba_to_bytes, export_pixmaps_to_dir, ColorSample, DirExportFormat, DirPixmapEntry,
+    ExportFormat,
+};
 mod actions;
 mod context_menu;
 mod doc_sync;
@@ -73,6 +77,7 @@ mod file_io;
 mod link;
 mod mcp_serve;
 mod offscreen;
+mod pixmap_convert;
 mod present;
 mod props;
 mod readonly;
@@ -91,7 +96,7 @@ pub(crate) use update_check::UpdateStatus;
 /// 画布压力测试（手动 `--ignored` 运行，只测 CPU 两段：run_ui + tessellate）。
 #[cfg(test)]
 mod perf_stress;
-pub(crate) use export_dialog::{ClipboardImageOutcome, ExportDialogState};
+pub(crate) use export_dialog::{ClipboardImageOutcome, ExportDialogState, ExportImagesDialogState};
 pub(crate) use offscreen::{rasterize_primitives, OffscreenScene};
 
 // Undo 栈已下沉到 preferz-core（`session::UndoStack`），与无头 `Session` 一起
@@ -346,6 +351,9 @@ pub(crate) enum ContextMenuKind {
     Element,
 }
 
+/// 图片字节存储的共享句柄（app 缓存与格式转换 undo 命令共享同一份）。
+pub(crate) type ImageBytesStore = Arc<std::sync::Mutex<HashMap<u64, Arc<Vec<u8>>>>>;
+
 pub struct PReferZApp {
     /// 无头文档会话（Scene + ViewportState + UndoStack），定义在 preferz-core，
     /// UI 与 CLI 共享同一份领域状态与撤销语义。
@@ -368,8 +376,16 @@ pub struct PReferZApp {
     texture_cache: HashMap<u64, egui::TextureHandle>,
     /// 灰度纹理缓存（懒生成）。grayscale=true Pixmap 渲染时用此处的纹理
     grayscale_texture_cache: HashMap<u64, egui::TextureHandle>,
-    /// 原始图片字节缓存（texture_id 原始文件字节），保存时写sqlar
-    image_data_cache: HashMap<u64, Vec<u8>>,
+    /// 原始图片字节缓存（texture_id 原始文件字节），保存时写 sqlar。
+    /// `Arc<Mutex<..>>` 共享：保存时不再逐张 clone 图片字节进后台线程，
+    /// 且批量格式转换命令（undo 栈内）可原地替换/恢复字节。
+    image_data_cache: ImageBytesStore,
+    /// 自上次保存以来新增/改写的图片 texture_id（只存在于内存，不持久化）。
+    /// 普通保存只把这些脏条目写入 sqlar；另存为 / autosave 仍全量写入。
+    dirty_images: HashSet<u64>,
+    /// 最近一次普通保存快照的图片 id（成功落盘后从 `dirty_images` 移除；
+    /// 保存途中新变脏的图保留）。
+    pending_saved_images: HashSet<u64>,
     /// 解码后的 RGBA 像素缓存（texture_id RGBA 字节），用于懒生成灰度纹+ 颜色采样
     rgba_pixel_cache: HashMap<u64, Vec<u8>>,
     /// RGBA 像素尺寸（texture_id (w, h)），用于灰度生成和颜色采样
@@ -515,6 +531,12 @@ pub struct PReferZApp {
     /// 待合并的连续编辑——必须整帧没人变才提交，否则同一帧内后一个
     /// 未变化的控件会把前一个控件的编辑提前结算掉。
     prop_changed_this_frame: bool,
+    /// 目录导出格式选择小窗（导出选中图片到目录…）：无选中=全部图片。
+    export_images_dialog: Option<ExportImagesDialogState>,
+    /// 「粘贴为」小窗是否打开（Ctrl+Alt+C）。
+    paste_as_open: bool,
+    /// 最近一次「粘贴为」选择的格式（会话内记忆）。
+    last_paste_format: ExportFormat,
     /// 导出选区对话框（Ctrl+Shift+E）：状态 + 透明背景开关 + 打开时捕获的选区。
     export_dialog: ExportDialogState,
     /// 离屏导出用的字体定义缓存（首次打开对话框时解压构建，约 27MB）。
@@ -1013,7 +1035,9 @@ impl PReferZApp {
             context_menu_pos: egui::Pos2::ZERO,
             texture_cache: HashMap::new(),
             grayscale_texture_cache: HashMap::new(),
-            image_data_cache: HashMap::new(),
+            image_data_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            dirty_images: HashSet::new(),
+            pending_saved_images: HashSet::new(),
             rgba_pixel_cache: HashMap::new(),
             rgba_size_cache: HashMap::new(),
             next_texture_id: 1,
@@ -1089,6 +1113,9 @@ impl PReferZApp {
             prop_changed_this_frame: false,
             text_measure_cache: HashMap::new(),
             export_dialog: ExportDialogState::default(),
+            export_images_dialog: None,
+            paste_as_open: false,
+            last_paste_format: ExportFormat::Png,
             export_fonts: None,
             link_badge_rects: Vec::new(),
             pending_link_open: None,
@@ -1140,7 +1167,8 @@ impl PReferZApp {
             .and_then(|prz| prz.load_scene());
         match result {
             Ok((mut scene, images, viewport_meta)) => {
-                self.install_loaded_assets(ctx, &mut scene, &images);
+                let mut decoded = HashMap::new();
+                self.install_loaded_assets(ctx, &mut scene, &images, &mut decoded);
                 // 视口元数据防御性还原（与 finish_load 同策）。
                 self.session.viewport.pan =
                     CanvasVector::new(viewport_meta.pan_x, viewport_meta.pan_y);
@@ -1183,6 +1211,28 @@ impl PReferZApp {
         self.mark_dirty();
     }
 
+    /// 读取某张图片的当前存储字节（`Arc` 共享，不拷贝）。
+    pub(crate) fn image_bytes(&self, texture_id: u64) -> Option<Arc<Vec<u8>>> {
+        self.image_data_cache
+            .lock()
+            .unwrap()
+            .get(&texture_id)
+            .cloned()
+    }
+
+    /// 写入/替换某张图片的存储字节。
+    pub(crate) fn store_image_bytes(&self, texture_id: u64, bytes: Arc<Vec<u8>>) {
+        self.image_data_cache
+            .lock()
+            .unwrap()
+            .insert(texture_id, bytes);
+    }
+
+    /// 清空全部图片字节缓存。
+    pub(crate) fn clear_image_bytes(&self) {
+        self.image_data_cache.lock().unwrap().clear();
+    }
+
     /// 标记画布为 dirty，并重置自动保存 debounce 计时（plan #5：
     /// 「变更后 N 秒无操作」——每次变更都重置计时起点）。
     fn mark_dirty(&mut self) {
@@ -1223,6 +1273,7 @@ impl PReferZApp {
     fn perform_undo(&mut self) -> bool {
         if self.session.undo() {
             self.mark_dirty();
+            self.mark_all_pixmaps_dirty();
             true
         } else {
             false
@@ -1244,6 +1295,7 @@ impl PReferZApp {
     fn perform_redo(&mut self) -> bool {
         if self.session.redo() {
             self.mark_dirty();
+            self.mark_all_pixmaps_dirty();
             true
         } else {
             false
@@ -1268,6 +1320,10 @@ impl PReferZApp {
         // 导入
         if let Some(outcome) = self.bg_ops.take_import() {
             self.finish_import(ctx, outcome);
+        }
+        // 批量格式转换（后台重编码）
+        if let Some(outcome) = self.bg_ops.take_convert() {
+            self.finish_convert(outcome);
         }
         // 加载
         if let Some(outcome) = self.bg_ops.take_load() {
@@ -1295,6 +1351,11 @@ impl PReferZApp {
             } else {
                 match outcome.result {
                     Ok(()) => {
+                        // 只把本次实际写入的图片标为干净；保存途中新增/改写的保留脏标记
+                        let saved = std::mem::take(&mut self.pending_saved_images);
+                        for id in saved {
+                            self.dirty_images.remove(&id);
+                        }
                         self.flash(fill(
                             t(self.lang, T::FlashSaved),
                             &[outcome.path.display().to_string()],
@@ -1402,6 +1463,74 @@ impl PReferZApp {
         items.sort_by_key(|b| std::cmp::Reverse(b.z));
         items
     }
+}
+
+/// 显示纹理最大边长：超过则降采样生成预览纹理（导出/取色/灰度仍用全尺寸
+/// RGBA 缓存）。大图（4K+ 截图）在拖拽/缩放时拖的是这张预览纹理，降低显存
+/// 与采样压力。
+pub(crate) const MAX_DISPLAY_TEXTURE_DIM: u32 = 2048;
+
+/// 生成显示纹理：小图直传，超大图先做面积平均降采样到 `max_dim` 以内。
+/// `name` 仅作调试/纹理标识用。
+pub(crate) fn display_texture_handle(
+    ctx: &egui::Context,
+    name: String,
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    max_dim: u32,
+) -> egui::TextureHandle {
+    let expected = (w as usize) * (h as usize) * 4;
+    if w == 0 || h == 0 || rgba.len() < expected {
+        let px = [0u8; 4];
+        let ci = egui::ColorImage::from_rgba_unmultiplied([1, 1], &px);
+        return ctx.load_texture(name, ci, Default::default());
+    }
+    if w <= max_dim && h <= max_dim {
+        let ci = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba);
+        return ctx.load_texture(name, ci, Default::default());
+    }
+    let (nw, nh, px) = downsample_rgba(rgba, w, h, max_dim);
+    let ci = egui::ColorImage::from_rgba_unmultiplied([nw as usize, nh as usize], &px);
+    ctx.load_texture(name, ci, Default::default())
+}
+
+/// 面积平均降采样（BT.601 无关，直通 RGBA 四通道均值）。输出尺寸按最长边
+/// 缩到 `max_dim`，源像素恰好各被访问一次。
+pub(crate) fn downsample_rgba(rgba: &[u8], w: u32, h: u32, max_dim: u32) -> (u32, u32, Vec<u8>) {
+    let scale = max_dim as f64 / w.max(h) as f64;
+    let nw = ((w as f64 * scale).round() as u32).clamp(1, w);
+    let nh = ((h as f64 * scale).round() as u32).clamp(1, h);
+    let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    for dy in 0..nh {
+        let y0 = (dy as u64 * h as u64 / nh as u64) as usize;
+        let y1 = (((dy as u64 + 1) * h as u64 / nh as u64)
+            .max(y0 as u64 + 1)
+            .min(h as u64)) as usize;
+        for dx in 0..nw {
+            let x0 = (dx as u64 * w as u64 / nw as u64) as usize;
+            let x1 = (((dx as u64 + 1) * w as u64 / nw as u64)
+                .max(x0 as u64 + 1)
+                .min(w as u64)) as usize;
+            let mut acc = [0u64; 4];
+            let mut count = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * (w as usize) + x) * 4;
+                    acc[0] += rgba[i] as u64;
+                    acc[1] += rgba[i + 1] as u64;
+                    acc[2] += rgba[i + 2] as u64;
+                    acc[3] += rgba[i + 3] as u64;
+                    count += 1;
+                }
+            }
+            let o = (dy as usize * (nw as usize) + dx as usize) * 4;
+            for k in 0..4 {
+                out[o + k] = (acc[k] / count.max(1)) as u8;
+            }
+        }
+    }
+    (nw, nh, out)
 }
 
 impl Default for PReferZApp {
@@ -2205,6 +2334,8 @@ impl eframe::App for PReferZApp {
 
         // 导出选区对话框（Ctrl+Shift+E）
         self.render_export_selection_dialog(ctx);
+        self.render_export_images_dialog(ctx);
+        self.render_paste_as_dialog(ctx);
 
         // 快捷键派发（改绑捕获入口已按 ADR-0007 / D6 移除，这里只保留查表派发）
         self.handle_shortcuts(ctx);
@@ -3635,10 +3766,10 @@ impl PReferZApp {
         if self.keymap.pressed(Action::SaveAs, ctx) {
             self.save_file_as(ctx);
         }
-        // 导出选区（Excalidraw 同款 Ctrl+Shift+E）：无选中只提示不弹窗
+        // 导出选区（Excalidraw 同款 Ctrl+Shift+E）：无选中 = 整张画布
         if self.keymap.pressed(Action::ExportSelection, ctx) {
-            if self.session.scene.selection.is_empty() {
-                self.flash(t(self.lang, T::FlashNoSelectionToExport).to_string());
+            if self.session.scene.items.is_empty() {
+                self.flash(t(self.lang, T::FlashCanvasEmptyNoExport).to_string());
             } else {
                 self.open_export_selection_dialog();
             }
@@ -3663,6 +3794,10 @@ impl PReferZApp {
         // 分流：应用内缓冲非空 → 粘缓冲到鼠标位置；空 → 回退系统剪贴板图片。
         if self.keymap.pressed(Action::Paste, ctx) {
             self.paste_at_pointer(ctx);
+        }
+        // 粘贴为（Ctrl+Alt+C）：弹格式小窗，选 PNG/JPG/WebP(无损) 后重编码粘贴
+        if self.keymap.pressed(Action::PasteAs, ctx) {
+            self.paste_as_open = true;
         }
 
         // 适应画布（Excalidraw Shift+1 = Zoom to fit all）
@@ -6455,5 +6590,36 @@ mod tests {
             .rotation = std::f32::consts::FRAC_PI_2;
         assert_eq!(cursor_at(&app, 0), Some(ResizeNorthEast));
         assert_eq!(cursor_at(&app, 1), Some(ResizeNorthWest));
+    }
+}
+
+#[cfg(test)]
+mod image_perf_tests {
+    use super::*;
+
+    #[test]
+    fn downsample_rgba_uniform_keeps_color_and_shrinks() {
+        // 4x2 全同一色 → 2x1 仍同色
+        let w = 4u32;
+        let h = 2u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&[10, 20, 30, 200]);
+        }
+        let (nw, nh, out) = downsample_rgba(&rgba, w, h, 2);
+        assert_eq!((nw, nh), (2, 1));
+        assert_eq!(out.len(), 8);
+        for px in out.as_chunks::<4>().0 {
+            assert_eq!(px, &[10, 20, 30, 200]);
+        }
+    }
+
+    #[test]
+    fn downsample_rgba_averages_distinct_pixels() {
+        // 2x1: 黑 + 白 → 1x1 灰
+        let rgba = vec![0, 0, 0, 255, 255, 255, 255, 255];
+        let (nw, nh, out) = downsample_rgba(&rgba, 2, 1, 1);
+        assert_eq!((nw, nh), (1, 1));
+        assert_eq!(out, vec![127, 127, 127, 255]);
     }
 }

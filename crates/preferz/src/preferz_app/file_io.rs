@@ -7,7 +7,7 @@ use super::*;
 /// macOS / Windows 的文件系统本身不区分大小写：`Board.PRZ` 已经是一个合法的
 /// prz 文件。用 `!= Some(ext)` 精确比较会把它「修正」成 `Board.prz`（Linux 上
 /// 还会因此找不到原文件），或者反过来说，让大小写不同的路径绕过「补后缀」逻辑。
-fn has_extension(path: &Path, ext: &str) -> bool {
+pub(crate) fn has_extension(path: &Path, ext: &str) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
@@ -25,19 +25,19 @@ impl PReferZApp {
         let texture_id = self.next_texture_id;
         self.next_texture_id += 1;
 
-        let color_image = egui::ColorImage::from_rgba_unmultiplied(
-            [outcome.width as usize, outcome.height as usize],
-            &outcome.rgba,
-        );
-        let texture_handle = ctx.load_texture(
+        // 显示纹理：超大图降采样为预览纹理（rgba_pixel_cache 仍存全尺寸供导出/取色）
+        let texture_handle = display_texture_handle(
+            ctx,
             format!("img_{}", texture_id),
-            color_image,
-            Default::default(),
+            &outcome.rgba,
+            outcome.width,
+            outcome.height,
+            MAX_DISPLAY_TEXTURE_DIM,
         );
         self.texture_cache.insert(texture_id, texture_handle);
-        // 缓存原始字节，保存时写入 sqlar
-        self.image_data_cache
-            .insert(texture_id, outcome.bytes.clone());
+        // 缓存原始字节，保存时写入 sqlar（Arc 共享，保存时零拷贝）
+        self.store_image_bytes(texture_id, std::sync::Arc::new(outcome.bytes));
+        self.dirty_images.insert(texture_id);
         // 缓存 RGBA 像素（懒生成灰度纹理 + 颜色采样用）
         self.rgba_pixel_cache
             .insert(texture_id, outcome.rgba.clone());
@@ -77,6 +77,7 @@ impl PReferZApp {
         ctx: &egui::Context,
         scene: &mut Scene,
         images: &HashMap<String, Vec<u8>>,
+        decoded: &mut background_ops::DecodedImages,
     ) {
         let mut id_remap: HashMap<u64, u64> = HashMap::new();
         for item in &mut scene.items {
@@ -86,29 +87,35 @@ impl PReferZApp {
                 self.next_texture_id += 1;
                 id_remap.insert(old_id, new_id);
 
-                let bytes = images.get(&old_id.to_string());
+                let key = old_id.to_string();
+                let bytes = images.get(&key);
                 if let Some(bytes) = bytes {
-                    // 解码字节上传纹理
-                    match image::load_from_memory(bytes) {
-                        Ok(img) => {
-                            let (w, h) = img.dimensions();
-                            let rgba = img.to_rgba8().into_vec();
-                            let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                                [w as usize, h as usize],
-                                &rgba,
-                            );
-                            let handle = ctx.load_texture(
+                    // 优先用后台预解码结果（打开/跟随重载已在后台完成解码）；
+                    // 缺失时回退 UI 线程同步解码（MCP 同步路径等）。
+                    let pre = match decoded.remove(&key) {
+                        Some((rgba, w, h)) => Some((rgba, w, h)),
+                        None => image::load_from_memory(bytes).ok().map(|img| {
+                            let (w, h) = (img.dimensions().0, img.dimensions().1);
+                            (img.to_rgba8().into_vec(), w, h)
+                        }),
+                    };
+                    match pre {
+                        Some((rgba, w, h)) => {
+                            let handle = display_texture_handle(
+                                ctx,
                                 format!("img_{}", new_id),
-                                color_image,
-                                Default::default(),
+                                &rgba,
+                                w,
+                                h,
+                                MAX_DISPLAY_TEXTURE_DIM,
                             );
                             self.texture_cache.insert(new_id, handle);
-                            self.image_data_cache.insert(new_id, bytes.clone());
+                            self.store_image_bytes(new_id, std::sync::Arc::new(bytes.clone()));
                             self.rgba_pixel_cache.insert(new_id, rgba);
                             self.rgba_size_cache.insert(new_id, (w, h));
                         }
-                        Err(e) => {
-                            log::error!("解码图片 texture_id={} 失败: {}", old_id, e);
+                        None => {
+                            log::error!("解码图片 texture_id={} 失败", old_id);
                         }
                     }
                 }
@@ -119,18 +126,25 @@ impl PReferZApp {
 
     /// 后台加载完成：重scene + 上传纹理 + 重新映射 texture_id（由 BackgroundOps::poll 调用）
     pub(crate) fn finish_load(&mut self, ctx: &egui::Context, outcome: LoadOutcome) {
-        match outcome.result {
+        let LoadOutcome {
+            result,
+            mut decoded,
+            ..
+        } = outcome;
+        match result {
             Ok((mut scene, images, viewport_meta)) => {
                 // 清空当前状态（纹理/字节缓存/undo 栈）
                 self.texture_cache.clear();
                 self.grayscale_texture_cache.clear();
-                self.image_data_cache.clear();
+                self.clear_image_bytes();
+                self.dirty_images.clear();
+                self.pending_saved_images.clear();
                 self.rgba_pixel_cache.clear();
                 self.rgba_size_cache.clear();
                 self.session.clear_history();
 
                 // Pixmap 重分配 texture_id + 解码上传纹理（与内嵌帮助文档共用）
-                self.install_loaded_assets(ctx, &mut scene, &images);
+                self.install_loaded_assets(ctx, &mut scene, &images, &mut decoded);
 
                 // 应用视口元数据。zoom 不再按 min/max 钳制：fit 视图（Shift+1）
                 // 可合法低于 min_zoom（内容过大），保存后重开必须忠实还原；且
@@ -278,7 +292,9 @@ impl PReferZApp {
         self.session.scene = Scene::new();
         self.texture_cache.clear();
         self.grayscale_texture_cache.clear();
-        self.image_data_cache.clear();
+        self.clear_image_bytes();
+        self.dirty_images.clear();
+        self.pending_saved_images.clear();
         self.rgba_pixel_cache.clear();
         self.rgba_size_cache.clear();
         self.session.clear_history();
@@ -348,17 +364,20 @@ impl PReferZApp {
         }
     }
 
-    /// 从剪贴板粘贴图片到画布（spec §2.1 剪贴板粘贴）。
-    /// UI 线程：读剪贴板（毫秒级，arboard 同步访问）。
-    /// 后台线程：PNG 编码（几十~几百毫秒，大图会卡 UI）。
-    /// 通过 bg_ops.import_rx 复用 finish_import 完成纹理上传 + item 创建。
+    /// 从剪贴板粘贴图片到画布（spec §2.1 剪贴板粘贴），默认 PNG 无损。
+    pub(crate) fn paste_from_clipboard(&mut self, ctx: &egui::Context) {
+        self.paste_from_clipboard_as(ctx, ExportFormat::Png);
+    }
+
+    /// 从剪贴板粘贴图片并按 `format` 重新编码入库（`Ctrl+Alt+C` 粘贴为）。
+    /// UI 线程：读剪贴板（毫秒级，arboard 同步访问）；后台线程：目标格式编码
+    /// （大图会卡 UI）。通过 bg_ops.import_rx 复用 finish_import 完成纹理上传 + item 创建。
     ///
     /// plan #8：**先检文本**——Excel/表格软件复制单元格时剪贴板同时带位图和
     /// 文本，若图片优先会把数据表截成位图。文本解析为 2 列数值（TSV/CSV）→
     /// 暂存 `pending_chart` 并弹「柱状/折线/取消」选择浮层；非 2 列数值文本
-    /// 继续走图片路径（`get_image` 失败 → 既有「剪贴板无图片」提示，与改动
-    /// 前粘贴纯文本行为一致）。
-    pub(crate) fn paste_from_clipboard(&mut self, ctx: &egui::Context) {
+    /// 继续走图片路径（`get_image` 失败 → 既有「剪贴板无图片」提示）。
+    pub(crate) fn paste_from_clipboard_as(&mut self, ctx: &egui::Context, format: ExportFormat) {
         let mut clipboard = match arboard::Clipboard::new() {
             Ok(c) => c,
             Err(e) => {
@@ -386,17 +405,18 @@ impl PReferZApp {
         let (w, h) = (img_data.width as u32, img_data.height as u32);
         let rgba: Vec<u8> = img_data.bytes.into_owned();
 
-        // 后台线程：PNG 编码（避免大图卡 UI）
+        // 后台线程：目标格式编码（避免大图卡 UI）
         let tx = self
             .bg_ops
             .begin_import(t(self.lang, T::FlashPasteImage).to_string());
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
+            let ext = format.extension();
             let outcome = (|| {
                 let expected = (w as usize) * (h as usize) * 4;
                 if rgba.len() != expected {
                     return ImportOutcome {
-                        path: PathBuf::from("clipboard.png"),
+                        path: PathBuf::from(format!("clipboard.{ext}")),
                         bytes: Vec::new(),
                         width: 0,
                         height: 0,
@@ -408,30 +428,22 @@ impl PReferZApp {
                         )),
                     };
                 }
-                let mut png_bytes: Vec<u8> = Vec::new();
-                let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
-                match image::ImageEncoder::write_image(
-                    encoder,
-                    &rgba,
-                    w,
-                    h,
-                    image::ExtendedColorType::Rgba8,
-                ) {
-                    Ok(()) => ImportOutcome {
-                        path: PathBuf::from("clipboard.png"),
-                        bytes: png_bytes,
+                match encode_rgba_to_bytes(&rgba, w, h, format) {
+                    Ok(encoded) => ImportOutcome {
+                        path: PathBuf::from(format!("clipboard.{ext}")),
+                        bytes: encoded,
                         width: w,
                         height: h,
                         rgba,
                         error: None,
                     },
                     Err(e) => ImportOutcome {
-                        path: PathBuf::from("clipboard.png"),
+                        path: PathBuf::from(format!("clipboard.{ext}")),
                         bytes: Vec::new(),
                         width: 0,
                         height: 0,
                         rgba: Vec::new(),
-                        error: Some(format!("PNG 编码失败: {}", e)),
+                        error: Some(format!("编码失败: {}", e)),
                     },
                 }
             })();
@@ -538,16 +550,27 @@ impl PReferZApp {
     }
 
     /// 保存公共流程：收集 image_data_cache + 视口元数据 → 后台写文件。
+    ///
+    /// 普通保存（写回 `current_file`）只发送 `dirty_images` 里的图片字节，
+    /// 其余 sqlar 条目由 `save_scene_shared` 原样保留；另存为 / 自动保存
+    /// （路径与 `current_file` 不同或当前无文件）必须全量发送图片字节。
     fn start_save_common(&mut self, ctx: &egui::Context, path: PathBuf, msg: String) {
-        // 收集 image_data_cache（key 转字符串以匹sqlar name
-        let mut images: HashMap<String, Vec<u8>> = HashMap::new();
+        let full_save = self.current_file.as_deref() != Some(path.as_path());
+        let mut sent_ids: Vec<u64> = Vec::new();
+        let mut images: HashMap<String, std::sync::Arc<Vec<u8>>> = HashMap::new();
         for item in &self.session.scene.items {
             if let ItemKind::Pixmap { texture_id, .. } = &item.kind {
-                if let Some(bytes) = self.image_data_cache.get(texture_id) {
-                    images.insert(texture_id.to_string(), bytes.clone());
+                if !full_save && !self.dirty_images.contains(texture_id) {
+                    continue;
+                }
+                if let Some(bytes) = self.image_bytes(*texture_id) {
+                    images.insert(texture_id.to_string(), bytes);
+                    sent_ids.push(*texture_id);
                 }
             }
         }
+        // 无选中的孤儿缓存不算待保存；快照本次发送的 id，成功落盘后清脏。
+        self.pending_saved_images = sent_ids.into_iter().collect();
         let viewport = ViewportMeta {
             pan_x: self.session.viewport.pan.x,
             pan_y: self.session.viewport.pan.y,
@@ -557,79 +580,15 @@ impl PReferZApp {
             .start_save_msg(ctx, path, self.session.scene.clone(), images, viewport, msg);
     }
 
-    /// 启动后台导出（spec §2.3 导出）。
-    /// 收集所有 Pixmap 的 RGBA + item 快照，后台线程逐像素合成 + 编码。
-    /// 文本便签在导出中渲染为纯色矩形（MVP 简化，不渲染 glyph）。
-    pub(crate) fn start_export(
-        &mut self,
-        ctx: &egui::Context,
-        path: PathBuf,
-        format: ExportFormat,
-        selection_only: bool,
-    ) {
-        if self.session.scene.items.is_empty() {
-            self.flash(t(self.lang, T::FlashCanvasEmptyNoExport).to_string());
-            return;
-        }
-
-        // 按 selection_only 过滤 items（绑定文本随容器联动，见 expanded_export_ids）
-        let items_snapshot: Vec<Item> = if selection_only {
-            let sel = super::export_dialog::expanded_export_ids(&self.session.scene);
-            self.session
-                .scene
-                .items
-                .iter()
-                .filter(|it| sel.contains(&it.id))
-                .cloned()
-                .collect()
-        } else {
-            self.session.scene.items.clone()
-        };
-        if items_snapshot.is_empty() {
-            self.flash(t(self.lang, T::FlashNoSelectionToExport).to_string());
-            return;
-        }
-
-        // 收集 Pixmap 的 RGBA 像素和尺寸（按 texture_id 索引；只收集将用到的）
-        let mut pixmaps: Vec<(u64, Vec<u8>, u32, u32)> = Vec::new();
-        for item in &items_snapshot {
-            if let ItemKind::Pixmap { texture_id, .. } = &item.kind {
-                if let (Some(rgba), Some(size)) = (
-                    self.rgba_pixel_cache.get(texture_id),
-                    self.rgba_size_cache.get(texture_id),
-                ) {
-                    pixmaps.push((*texture_id, rgba.clone(), size.0, size.1));
-                }
-            }
-        }
-
-        let (tx, rx) = mpsc::channel();
-        self.bg_ops.export_rx = Some(rx);
-        self.bg_ops.pending += 1;
-        self.bg_ops.msg = Some(format!(
-            "{}: {}",
-            t(self.lang, T::FlashExportProgress),
-            path.display()
-        ));
-        let ctx2 = ctx.clone();
-        // 导出跟随当前主题（元素滤镜 + 不透明底色）
-        let dark = self.theme.is_dark(ctx);
-        let bg = self.theme.canvas_bg(ctx);
-        std::thread::spawn(move || {
-            let result = export_scene_to_file(&items_snapshot, &pixmaps, &path, format, dark, bg)
-                .map(|_| String::new());
-            let _ = tx.send(ExportOutcome { path, result });
-            ctx2.request_repaint();
-        });
-    }
-
-    /// 启动后台批量导出图片到目录（每个 Pixmap 一个 PNG 文件，原始分辨率）。
-    /// `selection_only=true` 仅导出选中的 Pixmap。
+    /// 启动后台批量导出图片到目录：逐个 Pixmap 一个文件（原始分辨率）。
+    /// `selection_only=true` 仅导出选中的 Pixmap；`format` 为 PNG/JPG/WebP/
+    /// 原格式（原格式直接写出 `image_data_cache` 存储字节，不重编码）。
     pub(crate) fn start_export_images_to_dir(
         &mut self,
         ctx: &egui::Context,
         dir: PathBuf,
         selection_only: bool,
+        format: DirExportFormat,
     ) {
         // 过滤 Pixmap items
         let sel = &self.session.scene.selection;
@@ -654,8 +613,8 @@ impl PReferZApp {
             return;
         }
 
-        // 收集 (filename, rgba, w, h)
-        let mut entries: Vec<(String, Vec<u8>, u32, u32)> = Vec::new();
+        // 收集导出条目（文件名在此确定：扩展名随所选格式/原格式推断）
+        let mut entries: Vec<super::DirPixmapEntry> = Vec::new();
         let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut anon_index = 1usize;
         for item in &pixmap_items {
@@ -665,14 +624,25 @@ impl PReferZApp {
                 ..
             } = &item.kind
             {
-                let (Some(rgba), Some(size)) = (
-                    self.rgba_pixel_cache.get(texture_id),
-                    self.rgba_size_cache.get(texture_id),
-                ) else {
-                    continue;
+                let rgba = self
+                    .rgba_pixel_cache
+                    .get(texture_id)
+                    .zip(self.rgba_size_cache.get(texture_id))
+                    .map(|(rgba, size)| (rgba.clone(), size.0, size.1));
+                let raw = if format == DirExportFormat::Original {
+                    self.image_bytes(*texture_id)
+                } else {
+                    None
                 };
-
-                // 文件名：优先 filename 的 stem，否则 image_N.png；确保目录内唯一
+                // 推断不出格式的字节不直写（否则会写出错误扩展名），走 rgba PNG 回退
+                let guessed = raw
+                    .as_deref()
+                    .and_then(|bytes| image::guess_format(bytes).ok());
+                let original = raw.filter(|_| guessed.is_some());
+                if rgba.is_none() && original.is_none() {
+                    continue;
+                }
+                // 文件名：优先 filename 的 stem，否则 image_N；确保目录内唯一
                 let base = filename
                     .as_ref()
                     .and_then(|s| {
@@ -686,14 +656,26 @@ impl PReferZApp {
                         anon_index += 1;
                         n
                     });
-                let mut name = format!("{}.png", base);
+                let ext = match format {
+                    DirExportFormat::Png => "png",
+                    DirExportFormat::Jpeg => "jpg",
+                    DirExportFormat::WebP => "webp",
+                    DirExportFormat::Original => guessed
+                        .and_then(|fmt| fmt.extensions_str().first().copied())
+                        .unwrap_or("png"),
+                };
+                let mut name = format!("{}.{}", base, ext);
                 let mut n = 1;
                 while used_names.contains(&name) {
-                    name = format!("{}_{}.png", base, n);
+                    name = format!("{}_{}.{}", base, n, ext);
                     n += 1;
                 }
                 used_names.insert(name.clone());
-                entries.push((name, rgba.clone(), size.0, size.1));
+                entries.push(super::DirPixmapEntry {
+                    name,
+                    rgba,
+                    original,
+                });
             }
         }
 
@@ -714,7 +696,7 @@ impl PReferZApp {
         let lang = self.lang;
         std::thread::spawn(move || {
             let total = entries.len();
-            let result = export_pixmaps_to_dir(&entries, &dir).map(|_| {
+            let result = export_pixmaps_to_dir(&entries, &dir, format).map(|_| {
                 format!(
                     "{} {} {}: {}",
                     t(lang, T::FlashExportedNImages),
@@ -729,37 +711,6 @@ impl PReferZApp {
             });
             ctx2.request_repaint();
         });
-    }
-
-    /// 弹出目录选择器，确定目录后启动批量图片导出。
-    pub(crate) fn start_export_images_dialog(&mut self, ctx: &egui::Context, selection_only: bool) {
-        let picked = rfd::FileDialog::new()
-            .set_title("选择导出目录")
-            .pick_folder();
-        if let Some(dir) = picked {
-            self.start_export_images_to_dir(ctx, dir, selection_only);
-        }
-    }
-
-    pub(crate) fn start_export_dialog(
-        &mut self,
-        ctx: &egui::Context,
-        format: ExportFormat,
-        selection_only: bool,
-    ) {
-        let ext = format.extension();
-        let default_name = if selection_only { "selection" } else { "scene" };
-        let picked = rfd::FileDialog::new()
-            .add_filter(format.display_name(), &[ext])
-            .set_file_name(format!("{}.{}", default_name, ext))
-            .save_file();
-        if let Some(mut path) = picked {
-            // 大小写不敏感比较：`scene.PNG` 不该被改写成 `scene.png`
-            if !has_extension(&path, ext) {
-                path.set_extension(ext);
-            }
-            self.start_export(ctx, path, format, selection_only);
-        }
     }
 }
 

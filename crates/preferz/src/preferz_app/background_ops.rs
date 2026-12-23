@@ -1,5 +1,6 @@
 use super::*;
 use eframe::egui;
+use image::GenericImageView;
 use preferz_core::Scene;
 use preferz_fileio::PrzFile;
 use std::path::PathBuf;
@@ -20,10 +21,28 @@ pub(crate) struct ImportOutcome {
     pub(crate) error: Option<String>,
 }
 
+/// 后台预先解码好的图片：texture_id 字符串 → (RGBA, w, h)。
+pub(crate) type DecodedImages = HashMap<String, (Vec<u8>, u32, u32)>;
+
 /// 后台 .prz 加载结果（线UI 线程）
 pub(crate) struct LoadOutcome {
     pub(crate) path: PathBuf,
     pub(crate) result: Result<preferz_fileio::LoadResult, String>,
+    /// 后台已解码的图片像素（打开/跟随重载在后台线程解码，UI 线程只需上传
+    /// 纹理）；为空时 `install_loaded_assets` 回退到 UI 线程解码（MCP 同步路径）。
+    pub(crate) decoded: DecodedImages,
+}
+
+/// 在后台线程预解码全部图片（失败的单张留空，由 UI 侧回退/记日志）。
+fn decode_all(images: &HashMap<String, Vec<u8>>) -> DecodedImages {
+    let mut out = DecodedImages::new();
+    for (name, bytes) in images {
+        if let Ok(img) = image::load_from_memory(bytes) {
+            let (w, h) = (img.width(), img.height());
+            out.insert(name.clone(), (img.to_rgba8().into_vec(), w, h));
+        }
+    }
+    out
 }
 
 /// 后台保存结果（线UI 线程）
@@ -36,6 +55,14 @@ pub(crate) struct SaveOutcome {
 pub(crate) struct ExportOutcome {
     pub(crate) path: PathBuf,
     pub(crate) result: Result<String, String>,
+}
+
+/// 后台批量格式转换结果（线程 → UI 线程）。每个条目：`Ok(None)` = 已是目标
+/// 格式跳过；`Ok(Some(bytes))` = 新编码字节；`Err` = 单张失败。
+pub(crate) type ConvertResult = Result<Option<std::sync::Arc<Vec<u8>>>, String>;
+
+pub(crate) struct ConvertOutcome {
+    pub(crate) results: Vec<(u64, ConvertResult)>,
 }
 
 /// 后台任务状态。`loading`/`saving` 为 true 时显示进度条。
@@ -60,6 +87,8 @@ pub(crate) struct BackgroundOps {
     pub(crate) export_rx: Option<Receiver<ExportOutcome>>,
     /// 导出选区 → 剪贴板通道（后台光栅化，UI 线程收货后写 arboard）。
     pub(crate) clipboard_rx: Option<Receiver<ClipboardImageOutcome>>,
+    /// 图片批量格式转换通道（后台重编码）。
+    pub(crate) convert_rx: Option<Receiver<ConvertOutcome>>,
     /// 当前进行的后台任务数量（>0 时显示进度条）。
     pub(crate) pending: usize,
     /// 进度消息。
@@ -140,9 +169,17 @@ impl BackgroundOps {
                 let prz = PrzFile::open_read_only(&path)?;
                 prz.load_scene()
             })();
+            let (result, decoded) = match result {
+                Ok((scene, images, viewport)) => {
+                    let decoded = decode_all(&images);
+                    (Ok((scene, images, viewport)), decoded)
+                }
+                Err(e) => (Err(e), DecodedImages::new()),
+            };
             let outcome = LoadOutcome {
                 path: path.clone(),
                 result: result.map_err(|e| e.to_string()),
+                decoded,
             };
             let _ = tx.send(outcome);
             ctx2.request_repaint();
@@ -162,9 +199,17 @@ impl BackgroundOps {
                 let prz = PrzFile::open_read_only(&path)?;
                 prz.load_scene()
             })();
+            let (result, decoded) = match result {
+                Ok((scene, images, viewport)) => {
+                    let decoded = decode_all(&images);
+                    (Ok((scene, images, viewport)), decoded)
+                }
+                Err(e) => (Err(e), DecodedImages::new()),
+            };
             let outcome = LoadOutcome {
                 path: path.clone(),
                 result: result.map_err(|e| e.to_string()),
+                decoded,
             };
             let _ = tx.send(outcome);
             ctx2.request_repaint();
@@ -196,7 +241,7 @@ impl BackgroundOps {
         ctx: &egui::Context,
         path: PathBuf,
         scene: Scene,
-        images: HashMap<String, Vec<u8>>,
+        images: HashMap<String, std::sync::Arc<Vec<u8>>>,
         viewport: ViewportMeta,
         msg: String,
     ) {
@@ -212,12 +257,54 @@ impl BackgroundOps {
                 } else {
                     PrzFile::create(&path)?
                 };
-                prz.save_scene(&scene, &images, viewport)
+                prz.save_scene_shared(&scene, &images, viewport)
             })();
             let _ = tx.send(SaveOutcome {
                 path: path.clone(),
                 result: result.map_err(|e| e.to_string()),
             });
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 启动后台批量格式转换（选中 Pixmap 的存储字节 → 目标格式）。
+    /// 已是目标格式的图片直接跳过（不重复有损编码）。
+    pub(crate) fn start_convert(
+        &mut self,
+        ctx: &egui::Context,
+        items: Vec<(u64, std::sync::Arc<Vec<u8>>)>,
+        format: ExportFormat,
+        msg: String,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.convert_rx = Some(rx);
+        self.pending += 1;
+        self.msg = Some(msg);
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let target = match format {
+                ExportFormat::Png => image::ImageFormat::Png,
+                ExportFormat::Jpeg => image::ImageFormat::Jpeg,
+                ExportFormat::WebP => image::ImageFormat::WebP,
+            };
+            let results = items
+                .into_iter()
+                .map(|(id, bytes)| {
+                    let res = (|| -> ConvertResult {
+                        if image::guess_format(&bytes).ok() == Some(target) {
+                            return Ok(None);
+                        }
+                        let img = image::load_from_memory(&bytes)
+                            .map_err(|e| format!("解码失败: {e}"))?;
+                        let rgba = img.to_rgba8();
+                        let (w, h) = (rgba.width(), rgba.height());
+                        encode_rgba_to_bytes(rgba.as_raw(), w, h, format)
+                            .map(|b| Some(std::sync::Arc::new(b)))
+                    })();
+                    (id, res)
+                })
+                .collect();
+            let _ = tx.send(ConvertOutcome { results });
             ctx2.request_repaint();
         });
     }
@@ -298,6 +385,21 @@ impl BackgroundOps {
                     self.msg = None;
                 }
                 self.export_rx = None;
+                return Some(outcome);
+            }
+        }
+        None
+    }
+
+    /// 取出并处理已完成的格式转换结果（由 PReferZApp::poll_background 调用）。
+    pub(crate) fn take_convert(&mut self) -> Option<ConvertOutcome> {
+        if let Some(rx) = &self.convert_rx {
+            if let Ok(outcome) = rx.try_recv() {
+                self.pending = self.pending.saturating_sub(1);
+                if self.pending == 0 {
+                    self.msg = None;
+                }
+                self.convert_rx = None;
                 return Some(outcome);
             }
         }

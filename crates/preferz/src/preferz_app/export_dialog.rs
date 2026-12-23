@@ -37,10 +37,23 @@ pub(crate) struct ExportDialogState {
 }
 
 impl ExportDialogState {
+    /// 打开对话框并快照导出项：有选中按选区（含绑定文本双向联动），
+    /// 无选中 = 整张画布全部元素（与旧 PNG/JPG (All) 语义一致）。
     pub(crate) fn open_with(&mut self, scene: &Scene) {
-        self.item_ids = expanded_export_ids(scene);
+        self.item_ids = if scene.selection.is_empty() {
+            scene.items.iter().map(|it| it.id).collect()
+        } else {
+            expanded_export_ids(scene)
+        };
         self.open = true;
     }
+}
+
+/// 「导出选中图片到目录…」小窗状态：先选格式（PNG/JPG/WebP/原格式）再选目录。
+pub(crate) struct ExportImagesDialogState {
+    /// true = 仅选中 Pixmap；false = 全部 Pixmap（菜单入口已按选区解析）。
+    pub(crate) selection_only: bool,
+    pub(crate) format: DirExportFormat,
 }
 
 /// 选区 → 导出集合：容器与绑定文本**双向联动**（同 delete/duplicate 的
@@ -167,17 +180,20 @@ impl PReferZApp {
                     t(lang, T::ExportTransparentBg),
                 );
 
-                // ── 操作按钮 ──
+                // ── 操作按钮：PNG / JPG / WebP(无损) / SVG / 复制到剪贴板 ──
                 ui.horizontal(|ui| {
                     if ui.button(t(lang, T::ExportToPng)).clicked() {
-                        let picked = rfd::FileDialog::new()
-                            .add_filter("PNG", &["png"])
-                            .set_file_name("selection.png")
-                            .save_file();
-                        if let Some(mut path) = picked {
-                            path.set_extension("png");
-                            self.start_selection_raster_export(ctx, Some(path));
-                        }
+                        self.pick_and_export_selection(ctx, ExportFormat::Png);
+                    }
+                    // JPEG 不支持 alpha：透明底勾选时不可用（需先取消透明底）
+                    if ui
+                        .add_enabled(!transparent, egui::Button::new(t(lang, T::ExportToJpg)))
+                        .clicked()
+                    {
+                        self.pick_and_export_selection(ctx, ExportFormat::Jpeg);
+                    }
+                    if ui.button(t(lang, T::ExportToWebP)).clicked() {
+                        self.pick_and_export_selection(ctx, ExportFormat::WebP);
                     }
                     if ui.button(t(lang, T::ExportToSvg)).clicked() {
                         let picked = rfd::FileDialog::new()
@@ -190,7 +206,7 @@ impl PReferZApp {
                         }
                     }
                     if ui.button(t(lang, T::ExportCopyToClipboard)).clicked() {
-                        self.start_selection_raster_export(ctx, None);
+                        self.start_selection_raster_export(ctx, None, ExportFormat::Png);
                     }
                 });
             });
@@ -297,11 +313,32 @@ impl PReferZApp {
         ui.painter().add(egui::Shape::mesh(mesh));
     }
 
+    /// 弹保存对话框并按所选光栅格式导出选区/整页合成图。
+    fn pick_and_export_selection(&mut self, ctx: &egui::Context, format: ExportFormat) {
+        let ext = format.extension();
+        let picked = rfd::FileDialog::new()
+            .add_filter(format.display_name(), &[ext])
+            .set_file_name(format!("selection.{ext}"))
+            .save_file();
+        if let Some(mut path) = picked {
+            if !super::file_io::has_extension(&path, ext) {
+                path.set_extension(ext);
+            }
+            self.start_selection_raster_export(ctx, Some(path), format);
+        }
+    }
+
     /// 离屏收集 + tessellate + 后台光栅化。
     ///
-    /// `Some(path)` → 编码 PNG 写文件（复用 ExportOutcome 通道）；`None` → 光栅
-    /// 结果送回 UI 线程写系统剪贴板（`clipboard_rx`）。
-    fn start_selection_raster_export(&mut self, ctx: &egui::Context, target: Option<PathBuf>) {
+    /// `Some(path)` → 按 `format` 编码写文件（复用 ExportOutcome 通道）；
+    /// `None` → 光栅结果送回 UI 线程写系统剪贴板（`clipboard_rx`，剪贴板只有
+    /// 原始 RGBA 位图，无容器格式）。
+    fn start_selection_raster_export(
+        &mut self,
+        ctx: &egui::Context,
+        target: Option<PathBuf>,
+        format: ExportFormat,
+    ) {
         let items = self.export_selection_items();
         let Some(region) = Self::selection_region_for(&items) else {
             return;
@@ -334,7 +371,9 @@ impl PReferZApp {
                 let ctx2 = ctx.clone();
                 std::thread::spawn(move || {
                     let result = rasterize_primitives(&prims, &textures, out_w, out_h, export_bg)
-                        .and_then(|rgba| encode_png(&rgba, out_w, out_h))
+                        .and_then(|rgba| {
+                            encode_rgba_to_bytes(&rgba, out_w as u32, out_h as u32, format)
+                        })
                         .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
                         .map(|_| String::new());
                     let _ = tx.send(ExportOutcome { path, result });
@@ -357,6 +396,62 @@ impl PReferZApp {
         }
     }
 
+    /// 渲染「导出选中图片到目录…」小窗：先选格式（PNG / JPG / WebP / 原格式）
+    /// 再选目录，随后走后台批量导出。
+    pub(crate) fn render_export_images_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.export_images_dialog.take() else {
+            return;
+        };
+        let lang = self.lang;
+        let mut window_open = true;
+        let mut keep_open = true;
+        let mut pick_dir = false;
+        egui::Window::new(t(lang, T::ExportImagesDialogTitle))
+            .open(&mut window_open)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label(t(
+                    lang,
+                    if state.selection_only {
+                        T::ExportImagesScopeSelected
+                    } else {
+                        T::ExportImagesScopeAll
+                    },
+                ));
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut state.format, DirExportFormat::Png, "PNG");
+                    ui.radio_value(&mut state.format, DirExportFormat::Jpeg, "JPG");
+                    ui.radio_value(&mut state.format, DirExportFormat::WebP, "WebP");
+                    ui.radio_value(
+                        &mut state.format,
+                        DirExportFormat::Original,
+                        t(lang, T::ExportFormatOriginal),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    if ui.button(t(lang, T::ExportImagesChooseDir)).clicked() {
+                        pick_dir = true;
+                    }
+                    if ui.button(t(lang, T::ExportImagesCancel)).clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+        if !window_open || !keep_open {
+            return;
+        }
+        if pick_dir {
+            let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+                self.export_images_dialog = Some(state);
+                return;
+            };
+            self.start_export_images_to_dir(ctx, dir, state.selection_only, state.format);
+        } else {
+            self.export_images_dialog = Some(state);
+        }
+    }
+
     /// 生成选区 SVG 并写文件（同步：形状收集 + 字符串拼接均为毫秒级）。
     fn export_selection_svg(&mut self, ctx: &egui::Context, path: PathBuf) {
         let items = self.export_selection_items();
@@ -369,8 +464,8 @@ impl PReferZApp {
         let mut image_bytes: HashMap<u64, Vec<u8>> = HashMap::new();
         for item in &scene.items {
             if let ItemKind::Pixmap { texture_id, .. } = &item.kind {
-                if let Some(bytes) = self.image_data_cache.get(texture_id) {
-                    image_bytes.insert(*texture_id, bytes.clone());
+                if let Some(bytes) = self.image_bytes(*texture_id) {
+                    image_bytes.insert(*texture_id, bytes.as_ref().clone());
                 }
             }
         }
@@ -389,21 +484,6 @@ impl PReferZApp {
             Err(e) => self.flash(format!("{}: {}", t(self.lang, T::FlashExportFailed), e)),
         }
     }
-}
-
-/// RGBA8 直通像素 → PNG 字节。
-fn encode_png(rgba: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let encoder = image::codecs::png::PngEncoder::new(&mut out);
-    image::ImageEncoder::write_image(
-        encoder,
-        rgba,
-        w as u32,
-        h as u32,
-        image::ExtendedColorType::Rgba8,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(out)
 }
 
 #[cfg(test)]

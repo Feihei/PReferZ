@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -205,6 +206,26 @@ impl PrzFile {
         images: &HashMap<String, Vec<u8>>,
         viewport: ViewportMeta,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let shared: HashMap<String, Arc<Vec<u8>>> = images
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::new(v.clone())))
+            .collect();
+        self.save_scene_shared(scene, &shared, viewport)
+    }
+
+    /// 与 [`Self::save_scene`] 相同，但图片字节按 `Arc` 共享（GUI 保存用：
+    /// 避免每次保存把全部图片克隆一份进后台线程）。语义同上：`images` 里只
+    /// 需包含需要写入/更新的条目，其余 sqlar 条目原样保留。
+    ///
+    /// 仅当本次保存确实删除了孤儿（或全部）sqlar 条目时才 `VACUUM`：此前
+    /// 每次保存都无条件 VACUUM（整库重写）是保存慢的主因之一。
+    pub fn save_scene_shared(
+        &mut self,
+        scene: &Scene,
+        images: &HashMap<String, Arc<Vec<u8>>>,
+        viewport: ViewportMeta,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut sqlar_deleted = false;
         let tx = self.connection.transaction()?;
 
         // 1) 全量替换 items：先清空再插入（MVP 简化实现，配合 VACUUM 收缩空间）
@@ -240,7 +261,7 @@ impl PrzFile {
             let mut stmt =
                 tx.prepare("INSERT OR REPLACE INTO sqlar (name, sz, data) VALUES (?, ?, ?)")?;
             for (name, bytes) in images {
-                stmt.execute(params![name, bytes.len() as i64, bytes])?;
+                stmt.execute(params![name, bytes.len() as i64, bytes.as_slice()])?;
             }
         }
 
@@ -256,11 +277,11 @@ impl PrzFile {
             };
             for name in all_names {
                 if !live_textures.contains(&name) {
-                    stmt.execute(params![name])?;
+                    sqlar_deleted |= stmt.execute(params![name])? > 0;
                 }
             }
         } else {
-            tx.execute("DELETE FROM sqlar", [])?;
+            sqlar_deleted |= tx.execute("DELETE FROM sqlar", [])? > 0;
         }
 
         // 5) 视口元数据
@@ -286,8 +307,11 @@ impl PrzFile {
 
         tx.commit()?;
 
-        // 6) VACUUM 收缩空间（事务外执行）
-        self.connection.execute("VACUUM", [])?;
+        // 6) 仅在确实删除了 sqlar 条目时才 VACUUM 收缩空间（事务外执行）：
+        //    无条件 VACUUM 会把整库重写一遍，是每次保存慢的主因之一。
+        if sqlar_deleted {
+            self.connection.execute("VACUUM", [])?;
+        }
         Ok(())
     }
 

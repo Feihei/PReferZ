@@ -418,6 +418,9 @@ pub enum Action {
     Undo,
     Redo,
     Paste,
+    /// 以指定格式粘贴系统剪贴板图片（`Ctrl+Alt+C`，仿 PowerPoint「粘贴为」）：
+    /// 弹小窗选 PNG / JPG / WebP(无损)，后台重编码后入库。
+    PasteAs,
     /// 复制选中项（Excalidraw 同款 `Ctrl+C`）。单张图片时同时写入系统剪贴板
     /// （可粘到外部应用）；多张图 / 形状 / 混合选区只进应用内剪贴板缓冲。
     /// 必须用释放沿，同 Paste（egui-winit 拦截 `is_copy_command`）。
@@ -516,6 +519,7 @@ impl Action {
         Action::Undo,
         Action::Redo,
         Action::Paste,
+        Action::PasteAs,
         Action::Copy,
         Action::Cut,
         Action::DeleteSelected,
@@ -580,6 +584,8 @@ impl Action {
             Redo => vec![KeyBind::new(Z).ctrl().shift(), KeyBind::new(Y).ctrl()],
             // 粘贴必须用释放沿，见模块文档第 1 条
             Paste => vec![KeyBind::new(V).ctrl().on_release()],
+            // 粘贴为：Ctrl+Alt+C（仿 PowerPoint Paste Special）
+            PasteAs => vec![KeyBind::new(C).ctrl().alt()],
             // 复制/剪切同 Paste：egui-winit 拦截 is_copy_command，按下沿触发不了
             Copy => vec![KeyBind::new(C).ctrl().on_release()],
             Cut => vec![KeyBind::new(X).ctrl().on_release()],
