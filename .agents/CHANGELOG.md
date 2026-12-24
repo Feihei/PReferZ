@@ -2517,3 +2517,14 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - 合成图导出对话框新增倍率四选 **1× / 1.5× / 2× / 3×**（默认 2×，会话内记忆，`ExportDialogState.scale`）；尺寸信息行与光栅化按所选倍率计算（SVG 仍 1:1）。新增 `ExportScaleLabel`（倍率/Scale）。
 - 导出对话框内的选项控件统一为 `selectable_label` 按钮样式：倍率、透明背景开关（原 checkbox）以及目录导出弹窗的范围/格式（原 radio）；与属性栏/设置面板的选项按钮观感一致。
 - 质量门 fmt / clippy / test 全绿。
+
+## 保存丢图 P0 与剪贴板粘贴修复（2026-12-24，`57d05b5`、`0e844de`）
+
+> 规划与根因证据见 `plan.md` §G1、§CB 批次（规划文档 `6fffdef` 先行入库）。人工复验（G1 手测 + CB-B 7 项）待做。
+
+- **G1（`57d05b5`，P0 普通保存丢图/错图）**：`install_loaded_assets` 不再为加载项重分配递增运行时 `texture_id`（原实现与 `99ba2bd` dirty-only 增量保存叠加时，重映射后的 id 与磁盘 `sqlar.name` 错位，导致原图行被当孤儿删除或撞号张冠李戴），改为**保留磁盘 `texture_id`（即 `sqlar.name` 键）**、只把 `next_texture_id` 水位线推进到已用最大值之后；同一 `texture_id` 的副本只解码上传一次、共享缓存（顺带消除 G2 在加载时的副本拆分）。抽 `collect_save_images` 纯函数。回归测试覆盖：跳号 `1,3` + 水位线冲突 + 副本共享装载、「打开→只移动图形普通增量保存→重开」字节一致与无孤儿、同会话后续导入新图再增量保存新旧图完好。
+- **CB1 内部缓冲 vs 系统剪贴板仲裁**：新增零依赖 `clipboard_token.rs`（Windows FFI `GetClipboardSequenceNumber`）；`copy_selected` 在写系统剪贴板之后记录序号 `clipboard_token_at_copy`。粘贴时序号未变 → 内部缓冲优先；序号已变（外部复制过）→ 系统剪贴板优先，系统无可粘贴内容再回退内部缓冲。不支持序号的平台降级为 `WindowFocused(false)` 清空内部缓冲。右键菜单「粘贴」与 `Ctrl+V` 同一入口同一仲裁。
+- **CB3 `Ctrl+V` 触发统一**：`keymap::paste_trigger_from_events` 按下沿三态归一（`Event::Paste(text)` / `Event::PasteImage(img)` / 带精确 `modifiers` 的 `Key(V, press)`），外加**释放沿兜底**——源码核实 `egui-winit 0.38` 在剪贴板既无非空文本又无可读位图（`CF_HDROP` 文件列表 / 空剪贴板 / `CF_DIB`）时 `is_paste_command` 分支**按下沿一个事件都不发只 `return`**，仅靠按下沿收不到文件列表。用 `press_consumed` 跨帧标记吞掉已触发手势的释放沿与按住 repeat，保证不双粘；兼容旧 `config.json` 里 `Paste` 残留的 `on_release: true`。`pressed_bind` 改用 `Event::Key` 自带 `modifiers`（修同帧先松 Ctrl 后松 C/V 竞态），Copy/Cut 仍为释放沿。
+- **CB2 系统剪贴板格式扩展**：按 ① 文件列表（`clipboard.get().file_list()` 过滤图片扩展名 → `pending_import` 逆序入队保持正序后台导入）→ ② 文本（两列数值维持图表浮层；非空普通文本在鼠标处生成默认风格自由 `Text` item，一条 undo，自动转 `\r\n`、去末尾换行、选中并标脏）→ ③ 位图（默认 PNG 后台编码；`PasteImage` 事件自带像素经 `to_srgba_unmultiplied` 直接入编码管线不重复读剪贴板）。两空且内部回退也失败时弹新文案 `FlashNoClipboardContent`（中英双语）。`Ctrl+Alt+C`「粘贴为」保持原语义不变。
+- **测试与门禁**：新增 keymap 三态/防双粘/事件 modifiers 测试、token 优先级纯函数测试、内部优先/系统优先/系统空回退/纯文本便签 undo 测试；`cargo fmt --all --check`、`clippy -D warnings`、`cargo test --workspace` 全绿。
+- **CB4（复制单图按 crop/flip 裁出所见像素）**：仍为可选项未做，独立 commit 候选。
