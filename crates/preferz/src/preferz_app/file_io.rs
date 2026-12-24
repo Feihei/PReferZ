@@ -121,7 +121,7 @@ impl PReferZApp {
         self.dirty_images.insert(texture_id);
         // 缓存 RGBA 像素（懒生成灰度纹理 + 颜色采样用）
         self.rgba_pixel_cache
-            .insert(texture_id, outcome.rgba.clone());
+            .insert(texture_id, std::sync::Arc::new(outcome.rgba));
         self.rgba_size_cache
             .insert(texture_id, (outcome.width, outcome.height));
 
@@ -199,7 +199,7 @@ impl PReferZApp {
                         );
                         self.texture_cache.insert(id, handle);
                         self.store_image_bytes(id, std::sync::Arc::new(bytes.clone()));
-                        self.rgba_pixel_cache.insert(id, rgba);
+                        self.rgba_pixel_cache.insert(id, std::sync::Arc::new(rgba));
                         self.rgba_size_cache.insert(id, (w, h));
                     }
                     None => {
@@ -880,7 +880,7 @@ impl PReferZApp {
                     .rgba_pixel_cache
                     .get(texture_id)
                     .zip(self.rgba_size_cache.get(texture_id))
-                    .map(|(rgba, size)| (rgba.clone(), size.0, size.1));
+                    .map(|(rgba, size)| (rgba.as_ref().clone(), size.0, size.1));
                 let raw = if format == DirExportFormat::Original {
                     self.image_bytes(*texture_id)
                 } else {

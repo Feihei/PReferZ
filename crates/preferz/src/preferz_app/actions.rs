@@ -174,7 +174,7 @@ impl PReferZApp {
     /// 像素缓存缺失（理论上不该发生：可见 Pixmap 均已解码）或剪贴板打开失败
     /// 时静默降级——内部缓冲已存，Ctrl+V 仍可用。
     fn copy_pixmap_to_system_clipboard(&mut self, texture_id: u64) {
-        let Some(rgba) = self.rgba_pixel_cache.get(&texture_id).cloned() else {
+        let Some(rgba) = self.rgba_pixel_cache.get(&texture_id) else {
             return;
         };
         let Some(&(w, h)) = self.rgba_size_cache.get(&texture_id) else {
@@ -183,10 +183,11 @@ impl PReferZApp {
         let Ok(mut clipboard) = arboard::Clipboard::new() else {
             return;
         };
+        // set_image 同步把像素拷进 Win32 全局内存后才返回，借用缓存即可，无需 clone 全图。
         let _ = clipboard.set_image(arboard::ImageData {
             width: w as usize,
             height: h as usize,
-            bytes: std::borrow::Cow::Owned(rgba),
+            bytes: std::borrow::Cow::Borrowed(rgba.as_slice()),
         });
     }
 
@@ -949,29 +950,20 @@ impl PReferZApp {
                 return;
             }
         };
-        let (texture_id, original_size) = match &item.kind {
-            ItemKind::Pixmap {
-                texture_id,
-                original_size,
-                ..
-            } => (*texture_id, *original_size),
+        let texture_id = match &item.kind {
+            ItemKind::Pixmap { texture_id, .. } => *texture_id,
             _ => {
                 self.flash(t(self.lang, T::FlashColorPickerImageOnly).to_string());
                 return;
             }
         };
-        // 鼠标 item 局部坐
+        // 鼠标 item 局部坐标（未翻转的 [0, base_w]×[0, base_h] 空间，与渲染 mesh 顶点一致）
         let inv = match item.local_to_canvas().inverse() {
             Some(m) => m,
             None => return,
         };
         let canvas_pos = self.session.viewport.pos2_to_canvas(screen_pos);
         let local = inv.transform_point(canvas_pos);
-        let ow = original_size.0 as f32;
-        let oh = original_size.1 as f32;
-        if local.x < 0.0 || local.x > ow || local.y < 0.0 || local.y > oh {
-            return;
-        }
         let (w, h) = match self.rgba_size_cache.get(&texture_id) {
             Some(s) => *s,
             None => return,
@@ -980,24 +972,17 @@ impl PReferZApp {
             Some(b) => b,
             None => return,
         };
-        let px = ((local.x / ow) * w as f32).round() as i64;
-        let py = ((local.y / oh) * h as f32).round() as i64;
-        let px = px.clamp(0, (w as i64) - 1);
-        let py = py.clamp(0, (h as i64) - 1);
-        let idx = (py * w as i64 + px) as usize * 4;
-        if idx + 3 < rgba.len() {
-            let r = rgba[idx];
-            let g = rgba[idx + 1];
-            let b = rgba[idx + 2];
-            let a = rgba[idx + 3];
+        if let Some((px, py, [r, g, b, a])) =
+            pixmap_sample_pixel(item, local.x, local.y, (w, h), rgba.as_slice())
+        {
             self.color_sample = Some(ColorSample {
                 r,
                 g,
                 b,
                 a,
                 screen_pos,
-                px: px as u32,
-                py: py as u32,
+                px,
+                py,
             });
         }
     }
@@ -1151,5 +1136,172 @@ impl PReferZApp {
             t(self.lang, T::FlashNormalized),
             &[mode_name.to_string()],
         ));
+    }
+}
+
+/// 按 `render.rs` 渲染 mesh 的 UV 映射在 item 局部坐标 `(local_x, local_y)` 处采样原图像素（G5）。
+///
+/// 与 `Item::local_to_canvas` / `render.rs` 的约定完全一致：
+/// - `local` 是 `local_to_canvas().inverse()` 求得的未翻转局部坐标，quad 范围为 `[0, base_w]×[0, base_h]`；
+///   flip 由 `local_to_canvas` 交换几何顶点位置实现、UV 不翻转，所以这里用逆变换后的 `local` 即可，不再额外翻转；
+/// - crop 只改 UV 子矩形：局部比例 `t = local / base_size` 线性映射进 `[u_min, u_max]×[v_min, v_max]`。
+///
+/// 返回 `(原图像素列 px, 行 py, [r, g, b, a])`；点在 quad 外或缓存尺寸不符时返回 `None`。
+pub(crate) fn pixmap_sample_pixel(
+    item: &Item,
+    local_x: f32,
+    local_y: f32,
+    rgba_size: (u32, u32),
+    rgba: &[u8],
+) -> Option<(u32, u32, [u8; 4])> {
+    let ItemKind::Pixmap { crop, .. } = &item.kind else {
+        return None;
+    };
+    let (w, h) = rgba_size;
+    if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    let bw = item.base_size().x.max(1.0);
+    let bh = item.base_size().y.max(1.0);
+    if local_x < 0.0 || local_x > bw || local_y < 0.0 || local_y > bh {
+        return None;
+    }
+    let (u_min, u_max, v_min, v_max) = match crop {
+        Some(c) => (
+            (c.x / bw).clamp(0.0, 1.0),
+            ((c.x + c.width) / bw).clamp(0.0, 1.0),
+            (c.y / bh).clamp(0.0, 1.0),
+            ((c.y + c.height) / bh).clamp(0.0, 1.0),
+        ),
+        None => (0.0, 1.0, 0.0, 1.0),
+    };
+    let u = u_min + (local_x / bw).clamp(0.0, 1.0) * (u_max - u_min);
+    let v = v_min + (local_y / bh).clamp(0.0, 1.0) * (v_max - v_min);
+    let px = ((u * w as f32).floor() as i64).clamp(0, i64::from(w) - 1) as u32;
+    let py = ((v * h as f32).floor() as i64).clamp(0, i64::from(h) - 1) as u32;
+    let idx = (usize::try_from(py).ok()? * w as usize + usize::try_from(px).ok()?) * 4;
+    Some((
+        px,
+        py,
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]],
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pixmap_sample_pixel, Item, ItemKind};
+    use preferz_core::item::{CropRect, ItemLocalSpace};
+    use preferz_core::spaces::CanvasPoint;
+    type ItemLocalPoint = euclid::Point2D<f32, ItemLocalSpace>;
+
+    /// 构造 4×4 象限纯色图（左上红、右上绿、左下蓝、右下黄），
+    /// 每个象限内部还有编号像素以区分局部位置。
+    fn quadrant_rgba() -> (u32, u32, Vec<u8>) {
+        let (w, h) = (16u32, 16u32);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let col = if x < w / 2 && y < h / 2 {
+                    [255, 0, 0, 255]
+                } else if x >= w / 2 && y < h / 2 {
+                    [0, 255, 0, 255]
+                } else if x < w / 2 && y >= h / 2 {
+                    [0, 0, 255, 255]
+                } else {
+                    [255, 255, 0, 255]
+                };
+                let i = ((y * w + x) * 4) as usize;
+                buf[i..i + 4].copy_from_slice(&col);
+            }
+        }
+        (w, h, buf)
+    }
+
+    fn sample_via_canvas(
+        item: &Item,
+        local_x: f32,
+        local_y: f32,
+        rgba_size: (u32, u32),
+        rgba: &[u8],
+    ) -> Option<(u32, u32, [u8; 4])> {
+        let canvas_pt = item
+            .local_to_canvas()
+            .transform_point(ItemLocalPoint::new(local_x, local_y));
+        let back = item
+            .local_to_canvas()
+            .inverse()?
+            .transform_point(CanvasPoint::new(canvas_pt.x, canvas_pt.y));
+        pixmap_sample_pixel(item, back.x, back.y, rgba_size, rgba)
+    }
+
+    #[test]
+    fn cropped_pixmap_samples_crop_uv_subrect_not_full_image() {
+        let (w, h, rgba) = quadrant_rgba();
+        // 原图 16×16，裁剪左上红象限 [0..8]×[0..8] 内的一小块 [4..8]×[4..8]；
+        // transform.scale 同步缩到 crop 比例（crop 宽高 / 原图宽高）
+        let mut item = Item::new_pixmap(1, None, (16, 16), 100.0, 50.0, 4.0 / 16.0, 4.0 / 16.0);
+        if let ItemKind::Pixmap { crop, .. } = &mut item.kind {
+            *crop = Some(CropRect::new(4.0, 4.0, 4.0, 4.0));
+        }
+
+        // quad 左上角（local 0,0）对应原图像素 (4,4) 红；右下方向 3/4 处对应原图 (7,7) 红；
+        // 右下角 local (16,16) 对应 u_max=(4+4)/16=0.5 → floor(0.5*16)=8（像素 8 已属绿象限，取 0.99 验证红）
+        let top_left = sample_via_canvas(&item, 0.0, 0.0, (w, h), &rgba).expect("inside");
+        assert_eq!((top_left.0, top_left.1, top_left.2[0]), (4, 4, 255));
+        let near_br = sample_via_canvas(&item, 15.8, 15.8, (w, h), &rgba).expect("inside");
+        assert_eq!(near_br.2, [255, 0, 0, 255]);
+        assert_eq!(
+            (near_br.0, near_br.1),
+            (7, 7),
+            "裁剪右下内部应落在原图 (7,7)，旧实现会错取全图比例"
+        );
+
+        // 裁剪到右上绿象限 [8..16]×[0..8]，quad 中心应取到原图绿象限像素而非全图中心边界
+        if let ItemKind::Pixmap { crop, .. } = &mut item.kind {
+            *crop = Some(CropRect::new(8.0, 0.0, 8.0, 8.0));
+        }
+        let center = sample_via_canvas(&item, 8.0, 8.0, (w, h), &rgba).expect("center");
+        assert_eq!(center.2, [0, 255, 0, 255]);
+        assert_eq!((center.0, center.1), (12, 4));
+
+        // quad 外返回 None
+        assert!(pixmap_sample_pixel(&item, -0.5, 1.0, (w, h), &rgba).is_none());
+        assert!(pixmap_sample_pixel(&item, 1.0, 16.5, (w, h), &rgba).is_none());
+    }
+
+    #[test]
+    fn cropped_pixmap_sampling_matches_mesh_with_flip_and_rotation() {
+        let (w, h, rgba) = quadrant_rgba();
+        let mut item = Item::new_pixmap(1, None, (16, 16), 30.0, -20.0, 0.5, 0.5);
+        if let ItemKind::Pixmap { crop, .. } = &mut item.kind {
+            *crop = Some(CropRect::new(8.0, 8.0, 8.0, 8.0)); // 右下黄象限
+        }
+        for (fh, fv, rot) in [
+            (false, false, 0.0),
+            (true, false, 0.0),
+            (false, true, 0.0),
+            (true, true, 0.4),
+            (false, false, 0.7),
+        ] {
+            item.transform.flip_h = fh;
+            item.transform.flip_v = fv;
+            item.transform.rotation = rot;
+            // 局部未翻转空间：左上靠内 (1,1) 和右下靠内 (15,15) 在 UV 上都在 crop 黄象限内部；
+            // 验证几何顶点 canvas_corners() 映射与像素一致：通过 local_to_canvas 正向构造点再逆变换回来
+            for (lx, ly) in [(0.8, 0.8), (8.0, 8.0), (15.2, 15.2)] {
+                let got = sample_via_canvas(&item, lx, ly, (w, h), &rgba)
+                    .unwrap_or_else(|| panic!("inside quad for {lx},{ly}"));
+                assert_eq!(got.2, [255, 255, 0, 255], "flip=({fh},{fv}) rot={rot}");
+            }
+            // flip_h 后，画布局部右侧顶点（local_to_canvas(0,0) 对应 local x=0）采样 u_min（黄），
+            // 交换后 quad 左外边界以外的点仍应拒绝（用 bbox 内未翻转 local 验证）
+            let canvas_left = item
+                .local_to_canvas()
+                .transform_point(ItemLocalPoint::new(0.0, 0.0));
+            let inv = item.local_to_canvas().inverse().unwrap();
+            let p_local = inv.transform_point(canvas_left);
+            let sampled = pixmap_sample_pixel(&item, p_local.x, p_local.y, (w, h), &rgba).unwrap();
+            assert_eq!(sampled.2, [255, 255, 0, 255]);
+        }
     }
 }

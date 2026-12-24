@@ -391,8 +391,8 @@ pub struct PReferZApp {
     /// 最近一次普通保存快照的图片 id（成功落盘后从 `dirty_images` 移除；
     /// 保存途中新变脏的图保留）。
     pending_saved_images: HashSet<u64>,
-    /// 解码后的 RGBA 像素缓存（texture_id RGBA 字节），用于懒生成灰度纹+ 颜色采样
-    rgba_pixel_cache: HashMap<u64, Vec<u8>>,
+    /// 解码后的 RGBA 像素缓存（texture_id → Arc 共享字节，副本零拷贝共用），用于懒生成灰度纹理 + 颜色采样
+    rgba_pixel_cache: HashMap<u64, std::sync::Arc<Vec<u8>>>,
     /// RGBA 像素尺寸（texture_id (w, h)），用于灰度生成和颜色采样
     rgba_size_cache: HashMap<u64, (u32, u32)>,
     next_texture_id: u64,

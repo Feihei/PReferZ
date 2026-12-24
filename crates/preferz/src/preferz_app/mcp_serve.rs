@@ -712,7 +712,9 @@ impl RpcDoc for GuiDoc<'_> {
         self.app
             .store_image_bytes(texture_id, std::sync::Arc::new(bytes));
         self.app.dirty_images.insert(texture_id);
-        self.app.rgba_pixel_cache.insert(texture_id, rgba);
+        self.app
+            .rgba_pixel_cache
+            .insert(texture_id, std::sync::Arc::new(rgba));
         self.app.rgba_size_cache.insert(texture_id, (width, height));
         Ok(RpcImage {
             texture_id,

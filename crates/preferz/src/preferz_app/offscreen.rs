@@ -105,7 +105,7 @@ impl PReferZApp {
                 let Some(&(w, h)) = self.rgba_size_cache.get(texture_id) else {
                     continue;
                 };
-                let mut px = rgba.clone();
+                let mut px = rgba.as_ref().clone();
                 if *grayscale {
                     grayscale_rgba(&mut px);
                 }

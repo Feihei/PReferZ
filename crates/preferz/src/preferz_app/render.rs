@@ -928,7 +928,7 @@ impl PReferZApp {
                 Some(b) => b,
                 None => continue,
             };
-            let mut gray = rgba;
+            let mut gray = rgba.as_ref().clone();
             for chunk in gray.chunks_mut(4) {
                 let r = chunk[0] as f32;
                 let g = chunk[1] as f32;
