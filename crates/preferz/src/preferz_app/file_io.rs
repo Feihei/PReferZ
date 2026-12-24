@@ -17,6 +17,47 @@ fn in_export_scope(
     }
 }
 
+/// 粘贴输入载体（CB3）：`Ctrl+V` 按下沿从 `Event::Paste` / `Event::PasteImage` 直接
+/// 带来的内容不必再开一次系统剪贴板；右键菜单「粘贴」与文件列表释放沿兜底用 `ReadClipboard`。
+pub(crate) enum PastePre {
+    ReadClipboard,
+    Text(String),
+    Image(std::sync::Arc<egui::ColorImage>),
+}
+
+/// CB1 内部缓冲 vs 系统剪贴板优先级：token 可用且未变 → 内部优先；token 变了 → 系统优先。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PasteOrder {
+    InternalFirst,
+    SystemFirst,
+}
+
+pub(crate) fn paste_source_order(
+    has_internal: bool,
+    copied_token: Option<u64>,
+    current_token: Option<u64>,
+) -> PasteOrder {
+    if !has_internal {
+        return PasteOrder::SystemFirst;
+    }
+    if let (Some(a), Some(b)) = (copied_token, current_token) {
+        if a != b {
+            return PasteOrder::SystemFirst;
+        }
+    }
+    PasteOrder::InternalFirst
+}
+
+/// 文件列表里可作为图片导入的扩展名（与「导入图片」文件对话框过滤一致）。
+fn is_clipboard_image_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
+        )
+    })
+}
+
 /// 路径的扩展名是否已经是 `ext`（ASCII 大小写不敏感）。
 ///
 /// macOS / Windows 的文件系统本身不区分大小写：`Board.PRZ` 已经是一个合法的
@@ -403,28 +444,174 @@ impl PReferZApp {
         }
     }
 
-    /// Ctrl+V 与右键菜单「粘贴」的统一入口：应用内缓冲优先，空则回退
-    /// 系统剪贴板图片（避免菜单粘贴绕过复制元素后的内部缓冲）。
+    /// `Ctrl+V`（释放兜底）与右键菜单「粘贴」的统一入口（CB1：按系统剪贴板变更序号
+    /// 仲裁内部缓冲与系统剪贴板的优先级）。
     pub(crate) fn paste_at_pointer(&mut self, ctx: &egui::Context) {
-        let mouse = ctx.input(|i| i.pointer.latest_pos());
-        if !self.paste_internal(mouse) {
-            self.paste_from_clipboard(ctx);
-        }
+        let token_now = crate::clipboard_token::clipboard_change_token();
+        self.paste_at_pointer_with_token(ctx, token_now);
     }
 
-    /// 从剪贴板粘贴图片到画布（spec §2.1 剪贴板粘贴），默认 PNG 无损。
-    pub(crate) fn paste_from_clipboard(&mut self, ctx: &egui::Context) {
-        self.paste_from_clipboard_as(ctx, ExportFormat::Png);
+    pub(crate) fn paste_at_pointer_with_token(
+        &mut self,
+        ctx: &egui::Context,
+        token_now: Option<u64>,
+    ) {
+        let order = paste_source_order(
+            !self.clipboard_items.is_empty(),
+            self.clipboard_token_at_copy,
+            token_now,
+        );
+        self.paste_with_order(ctx, PastePre::ReadClipboard, order);
+    }
+
+    /// `Ctrl+V` 按下沿携带内容（`Event::Paste` / `Event::PasteImage`）入口。
+    pub(crate) fn paste_with_pre(&mut self, ctx: &egui::Context, pre: PastePre) {
+        let token_now = crate::clipboard_token::clipboard_change_token();
+        self.paste_with_pre_and_token(ctx, pre, token_now);
+    }
+
+    pub(crate) fn paste_with_pre_and_token(
+        &mut self,
+        ctx: &egui::Context,
+        pre: PastePre,
+        token_now: Option<u64>,
+    ) {
+        let order = paste_source_order(
+            !self.clipboard_items.is_empty(),
+            self.clipboard_token_at_copy,
+            token_now,
+        );
+        self.paste_with_order(ctx, pre, order);
+    }
+
+    fn paste_with_order(&mut self, ctx: &egui::Context, pre: PastePre, order: PasteOrder) {
+        let mouse = ctx.input(|i| i.pointer.latest_pos());
+        match order {
+            PasteOrder::InternalFirst => {
+                if self.paste_internal(mouse) {
+                    return;
+                }
+                if self.try_paste_system(ctx, pre, mouse) {
+                    return;
+                }
+            }
+            PasteOrder::SystemFirst => {
+                if self.try_paste_system(ctx, pre, mouse) {
+                    return;
+                }
+                if self.paste_internal(mouse) {
+                    return;
+                }
+            }
+        }
+        self.flash(t(self.lang, T::FlashNoClipboardContent).to_string());
+    }
+
+    /// 尝试从系统剪贴板粘贴（CB2 分流顺序：图片文件列表 → 文本[图表/普通文本便签] → 位图）。
+    /// `pre` 已带文本或位图时直接用该内容，不再开系统剪贴板重读。返回是否已处理。
+    fn try_paste_system(
+        &mut self,
+        ctx: &egui::Context,
+        pre: PastePre,
+        mouse: Option<egui::Pos2>,
+    ) -> bool {
+        match pre {
+            PastePre::Text(text) => return self.paste_system_text(Some(text), ctx, mouse),
+            PastePre::Image(img) => {
+                let (w, h) = (img.width() as u32, img.height() as u32);
+                let rgba: Vec<u8> = img
+                    .pixels()
+                    .iter()
+                    .flat_map(|c| c.to_srgba_unmultiplied())
+                    .collect();
+                self.start_paste_image_encode(ctx, rgba, w, h, ExportFormat::Png);
+                return true;
+            }
+            PastePre::ReadClipboard => {}
+        }
+
+        let mut clipboard = match arboard::Clipboard::new() {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("打开系统剪贴板失败: {e}");
+                return false;
+            }
+        };
+
+        // ① 文件列表（资源管理器复制图片文件 CF_HDROP）→ 走现有后台导入队列
+        if let Ok(files) = clipboard.get().file_list() {
+            let image_files: Vec<PathBuf> = files
+                .into_iter()
+                .filter(|p| is_clipboard_image_path(p))
+                .collect();
+            if !image_files.is_empty() {
+                // pending_import 由 update() 里 pop()（LIFO）消费，逆序入队以保持正序导入
+                for path in image_files.into_iter().rev() {
+                    self.pending_import.push(path);
+                }
+                ctx.request_repaint();
+                return true;
+            }
+        }
+
+        // ② 文本：两列数值转图表；普通文本生成可编辑文本便签
+        if self.paste_system_text(clipboard.get_text().ok(), ctx, mouse) {
+            return true;
+        }
+
+        // ③ 位图 → 后台编码 PNG 入库
+        if let Ok(img) = clipboard.get_image() {
+            let (w, h) = (img.width as u32, img.height as u32);
+            let rgba: Vec<u8> = img.bytes.into_owned();
+            self.start_paste_image_encode(ctx, rgba, w, h, ExportFormat::Png);
+            return true;
+        }
+        false
+    }
+
+    /// 系统文本分流（CB2）：两列数值 → 图表浮层；非空普通文本 → 鼠标处自由 Text item（一条 undo）。
+    fn paste_system_text(
+        &mut self,
+        text: Option<String>,
+        ctx: &egui::Context,
+        mouse: Option<egui::Pos2>,
+    ) -> bool {
+        let Some(text) = text.map(|s| s.replace("\r\n", "\n")) else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
+        }
+        if let Some((labels, values)) = parse_two_column_data(&text) {
+            self.pending_chart = Some(PendingChartData { labels, values });
+            ctx.request_repaint();
+            return true;
+        }
+        let content = text.trim_end_matches('\n');
+        if content.trim().is_empty() {
+            return false;
+        }
+        let screen_pt = mouse.unwrap_or_else(|| ctx.content_rect().center());
+        let canvas_pt = self.session.viewport.pos2_to_canvas(screen_pt);
+        // 默认字号/颜色/字体族与文字工具落点（begin_free_text_at）保持一致
+        let item = Item::new_text(
+            content.to_string(),
+            canvas_pt.x,
+            canvas_pt.y,
+            24.0,
+            self.default_stroke.color,
+        )
+        .with_font_family(self.default_font_family);
+        let id = item.id;
+        self.push_cmd(Box::new(AddItem::new(item)));
+        self.session.scene.select(id);
+        self.flash(t(self.lang, T::FlashTextCreated).to_string());
+        ctx.request_repaint();
+        true
     }
 
     /// 从剪贴板粘贴图片并按 `format` 重新编码入库（`Ctrl+Alt+C` 粘贴为）。
-    /// UI 线程：读剪贴板（毫秒级，arboard 同步访问）；后台线程：目标格式编码
-    /// （大图会卡 UI）。通过 bg_ops.import_rx 复用 finish_import 完成纹理上传 + item 创建。
-    ///
-    /// plan #8：**先检文本**——Excel/表格软件复制单元格时剪贴板同时带位图和
-    /// 文本，若图片优先会把数据表截成位图。文本解析为 2 列数值（TSV/CSV）→
-    /// 暂存 `pending_chart` 并弹「柱状/折线/取消」选择浮层；非 2 列数值文本
-    /// 继续走图片路径（`get_image` 失败 → 既有「剪贴板无图片」提示）。
+    /// 刻意绕过内部缓冲直读系统剪贴板。文本仅接受两列数值转图表，普通文本走 `Ctrl+V` 粘贴。
     pub(crate) fn paste_from_clipboard_as(&mut self, ctx: &egui::Context, format: ExportFormat) {
         let mut clipboard = match arboard::Clipboard::new() {
             Ok(c) => c,
@@ -452,8 +639,18 @@ impl PReferZApp {
         };
         let (w, h) = (img_data.width as u32, img_data.height as u32);
         let rgba: Vec<u8> = img_data.bytes.into_owned();
+        self.start_paste_image_encode(ctx, rgba, w, h, format);
+    }
 
-        // 后台线程：目标格式编码（避免大图卡 UI）
+    /// 位图字节后台编码目标格式后复用 `bg_ops.import_rx` 走 `finish_import`（避免大图卡 UI）。
+    fn start_paste_image_encode(
+        &mut self,
+        ctx: &egui::Context,
+        rgba: Vec<u8>,
+        w: u32,
+        h: u32,
+        format: ExportFormat,
+    ) {
         let tx = self
             .bg_ops
             .begin_import(t(self.lang, T::FlashPasteImage).to_string());
@@ -805,6 +1002,36 @@ mod tests {
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> CanvasRect {
         CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(w, h))
+    }
+
+    #[test]
+    fn paste_source_order_follows_change_token() {
+        use super::{paste_source_order, PasteOrder};
+        assert_eq!(
+            paste_source_order(true, Some(10), Some(10)),
+            PasteOrder::InternalFirst,
+            "token 未变 → 内部优先"
+        );
+        assert_eq!(
+            paste_source_order(true, Some(10), Some(11)),
+            PasteOrder::SystemFirst,
+            "token 已变 → 系统优先"
+        );
+        assert_eq!(
+            paste_source_order(true, Some(10), None),
+            PasteOrder::InternalFirst,
+            "系统序号变为不可用时不盲切，维持内部优先"
+        );
+        assert_eq!(
+            paste_source_order(true, None, Some(10)),
+            PasteOrder::InternalFirst,
+            "平台不支持序号时维持内部优先（由失焦清缓冲兜底）"
+        );
+        assert_eq!(
+            paste_source_order(false, Some(10), Some(10)),
+            PasteOrder::SystemFirst,
+            "内部为空 → 直接读系统剪贴板"
+        );
     }
 
     #[test]

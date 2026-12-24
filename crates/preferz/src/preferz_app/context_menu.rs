@@ -211,7 +211,7 @@ impl PReferZApp {
     /// 画布空白处右键菜单：只保留画布级操作（粘贴）。
     /// 视图/模式项已迁到左下 HUD（适应画布）与工具栏开关组（取色器）。
     fn render_canvas_menu_items(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // 粘贴：与 Ctrl+V 同一分发（应用内缓冲优先，空则回退系统剪贴板图片）
+        // 粘贴：与 Ctrl+V 同一分发（CB1 序号仲裁内部缓冲与系统剪贴板优先级）
         if ui
             .button(format!(
                 "\u{1F4CB} {}",

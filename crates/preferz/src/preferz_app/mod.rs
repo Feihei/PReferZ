@@ -1,6 +1,6 @@
 use crate::i18n::{t, Lang, T};
 use crate::interaction;
-use crate::keymap::{Action, BindKey, KeyBind, Keymap, KeymapMap};
+use crate::keymap::{Action, BindKey, KeyBind, Keymap, KeymapMap, PasteTrigger};
 use crate::theme::{self, ThemeMode};
 use crate::ui::chrome;
 use crate::ui::stylers::{
@@ -438,9 +438,15 @@ pub struct PReferZApp {
     /// 释放；窗口关闭随 App Drop 自动释放。只读态 UI 与保存拦截见 T2。
     doc_lock: DocLockState,
     /// 应用内剪贴板缓冲（Ctrl+C / Ctrl+X 存选中项快照）。单张图片时同时写系统
-    /// 剪贴板；粘贴（Ctrl+V）优先于此缓冲，缓冲为空才回退系统剪贴板图片。
+    /// 剪贴板；粘贴优先级由 CB1 变更序号仲裁（外部没动系统剪贴板 → 本缓冲优先，
+    /// 外部改过 → 系统剪贴板优先，系统无可粘贴内容再回退本缓冲）。
     /// 存原位置快照，粘贴时分配新 id 并重定位到鼠标处。
     clipboard_items: Vec<Item>,
+    /// `copy_selected` 完成写入后的系统剪贴板变更序号（CB1）。外部改写系统剪贴板
+    /// 后系统序号会递增，与本字段不等即说明内部缓冲已过期。
+    clipboard_token_at_copy: Option<u64>,
+    /// `Ctrl+V` 本次手势是否已在按下沿触发过（CB3 防双粘 / 防连发）；松开 V 时清零。
+    paste_press_consumed: bool,
     /// 待粘贴的图表数据（plan #8）：系统剪贴板文本解析为 2 列数值后暂存，
     /// 等用户在「柱状/折线/取消」选择浮层里拍板；`None` = 无待决数据。
     pending_chart: Option<PendingChartData>,
@@ -1074,6 +1080,8 @@ impl PReferZApp {
             current_file: None,
             doc_lock: DocLockState::NoDocument,
             clipboard_items: Vec::new(),
+            clipboard_token_at_copy: None,
+            paste_press_consumed: false,
             pending_chart: None,
             mermaid_open: false,
             mermaid_buf: String::new(),
@@ -3685,6 +3693,19 @@ impl PReferZApp {
             return;
         }
 
+        // 不支持剪贴板变更序号的平台（非 Windows）：外部复制可能发生在窗口失焦期间，
+        // 失焦时清空内部缓冲作为降级失效手段（Windows 走序号比对，失焦不清缓冲）。
+        if !crate::clipboard_token::token_platform_supported()
+            && ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|ev| matches!(ev, egui::Event::WindowFocused(false)))
+            })
+        {
+            self.clipboard_items.clear();
+            self.clipboard_token_at_copy = None;
+        }
+
         // 文本编辑中不派发场景快捷键（Esc/Enter 由 render_text_editor 自行处理）
         // HUD 缩放输入框持焦时同理：回车用于提交缩放，不能被 EditText/Confirm 抢占。
         // 链接输入框持焦时同理（plan #6）：字母键不能切工具、Enter 用于提交链接。
@@ -3897,17 +3918,28 @@ impl PReferZApp {
         if self.keymap.pressed(Action::NewCanvas, ctx) {
             self.new_canvas(ctx);
         }
-        // 复制 / 剪切（释放沿，同 Paste，见 keymap 模块文档第 1 条）
+        // 复制 / 剪切（释放沿，读 Event::Key 自带 modifiers 修同帧先松 Ctrl 竞态）
         if self.keymap.pressed(Action::Copy, ctx) {
             self.copy_selected();
         }
         if self.keymap.pressed(Action::Cut, ctx) {
             self.cut_selected();
         }
-        // 粘贴必须用释放沿，见 keymap 模块文档第 1 条。
-        // 分流：应用内缓冲非空 → 粘缓冲到鼠标位置；空 → 回退系统剪贴板图片。
-        if self.keymap.pressed(Action::Paste, ctx) {
-            self.paste_at_pointer(ctx);
+        // 粘贴（CB3）：按下沿三态归一（Paste 文本 / PasteImage 位图 / Key 按下）
+        // 外加文件列表无按下事件时的释放沿兜底；内部与系统优先级由 CB1 序号仲裁。
+        if let Some(trig) = self
+            .keymap
+            .paste_trigger(ctx, &mut self.paste_press_consumed)
+        {
+            match trig {
+                PasteTrigger::Text(text) => {
+                    self.paste_with_pre(ctx, file_io::PastePre::Text(text));
+                }
+                PasteTrigger::Image(img) => {
+                    self.paste_with_pre(ctx, file_io::PastePre::Image(img));
+                }
+                PasteTrigger::ReadClipboard => self.paste_at_pointer(ctx),
+            }
         }
         // 粘贴为（Ctrl+Alt+C）：弹格式小窗，选 PNG/JPG/WebP(无损) 后重编码粘贴
         if self.keymap.pressed(Action::PasteAs, ctx) {
@@ -5441,16 +5473,83 @@ mod tests {
     }
 
     #[test]
-    fn paste_at_pointer_uses_internal_clipboard_before_system_clipboard() {
-        // 右键菜单「粘贴」与 Ctrl+V 共用入口：复制元素后应粘贴内部缓冲，
-        // 而不是去系统剪贴板找图片（后者为空会直接失败）。
+    fn paste_at_pointer_uses_internal_clipboard_when_token_unchanged() {
+        // CB1：系统剪贴板序号自复制后未变 → 内部缓冲优先，不读系统剪贴板。
         let mut app = PReferZApp::new();
         let id = add_rect_at(&mut app, 0.0, 0.0);
         app.session.scene.select(id);
         app.copy_selected();
+        let token = app.clipboard_token_at_copy;
         let ctx = egui::Context::default();
-        app.paste_at_pointer(&ctx);
-        assert_eq!(app.session.scene.items.len(), 2, "应粘贴内部缓冲副本");
+        app.paste_at_pointer_with_token(&ctx, token);
+        assert_eq!(
+            app.session.scene.items.len(),
+            2,
+            "序号未变时应粘贴内部缓冲副本"
+        );
+    }
+
+    #[test]
+    fn paste_at_pointer_prefers_system_when_token_changed_and_falls_back_when_empty() {
+        // CB1：序号变了 → 系统内容优先，粘出新文本便签而不是旧的矩形副本
+        let mut app = PReferZApp::new();
+        let id = add_rect_at(&mut app, 0.0, 0.0);
+        app.session.scene.select(id);
+        app.copy_selected();
+        app.clipboard_token_at_copy = Some(100);
+
+        let ctx = egui::Context::default();
+        app.paste_with_pre_and_token(
+            &ctx,
+            file_io::PastePre::Text("外部粘贴文本".to_string()),
+            Some(101),
+        );
+        assert_eq!(app.session.scene.items.len(), 2, "只应新增 1 个系统文本项");
+        assert!(
+            app.session.scene.items.iter().any(
+                |it| matches!(&it.kind, ItemKind::Text { content, .. } if content == "外部粘贴文本")
+            ),
+            "token 变化后应粘贴系统文本而非内部矩形"
+        );
+
+        // 序号变了但系统剪贴板无可粘贴内容（空文本）→ 回退内部缓冲，不丢内部复制能力
+        let mut app2 = PReferZApp::new();
+        let id2 = add_rect_at(&mut app2, 0.0, 0.0);
+        app2.session.scene.select(id2);
+        app2.copy_selected();
+        app2.clipboard_token_at_copy = Some(100);
+        app2.paste_with_pre_and_token(&ctx, file_io::PastePre::Text("".to_string()), Some(101));
+        assert_eq!(
+            app2.session.scene.items.len(),
+            2,
+            "系统无内容时应回退内部缓冲"
+        );
+        assert!(matches!(
+            app2.session.scene.items.last().map(|it| &it.kind),
+            Some(ItemKind::Shape { .. })
+        ));
+    }
+
+    #[test]
+    fn paste_plain_text_creates_undoable_text_item_at_mouse() {
+        let mut app = PReferZApp::new();
+        let ctx = egui::Context::default();
+        ctx.input_mut(|i| {
+            i.events
+                .push(egui::Event::PointerMoved(egui::pos2(300.0, 200.0)));
+        });
+        app.paste_with_pre(
+            &ctx,
+            file_io::PastePre::Text("第一行\r\n第二行\n".to_string()),
+        );
+        assert_eq!(app.session.scene.items.len(), 1);
+        assert!(
+            matches!(&app.session.scene.items[0].kind, ItemKind::Text { content, .. } if content == "第一行\n第二行"),
+            "普通文本应转为文本项并统一换行、去掉末尾换行"
+        );
+        assert!(app.dirty, "粘贴文本必须标脏并可撤销");
+        assert!(app.perform_undo());
+        assert!(app.session.scene.items.is_empty(), "一次 undo 撤销粘贴文本");
     }
 
     // ───────── 自动保存（plan #5） ─────────

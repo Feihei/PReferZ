@@ -2,9 +2,12 @@
 //!
 //! 设计要点见 `.agents/CHANGELOG.md` §Phase 6（原 keymap-config-plan 已归档）。三条容易踩的约束：
 //!
-//! 1. [`KeyBind::on_release`] —— egui-winit 0.29 会在 `pressed=true` 时拦截
-//!    `Ctrl+V`（`is_paste_command`），导致 `key_pressed(V)` 永不触发。粘贴必须
-//!    用释放沿检测，所以绑定要能表达「按下触发 / 释放触发」两种语义。
+//! 1. [`KeyBind::on_release`] —— 绑定可表达「按下触发 / 释放触发」。Copy/Cut 因
+//!    egui-winit 拦截按下沿的 `is_copy_command` / `is_cut_command` 而发 `Event::Copy` /
+//!    `Event::Cut`，仍用释放沿（修饰键读 `Event::Key` 自带的 `modifiers`）。
+//!    Paste 自 CB3 起改走 [`paste_trigger_from_events`] 按下沿三态归一（消费 egui-winit
+//!    发出的 `Event::Paste` / `Event::PasteImage` / `Key` 按下，外加无事件时的释放沿兜底），
+//!    不再依赖释放沿，与持久化 `on_release` 标志解耦（兼容旧 config.json）。
 //! 2. 修饰键**严格匹配**（ctrl/shift/alt 三者全等），否则 `Ctrl+Alt+S` 会误触发
 //!    绑定在 `Ctrl+S` 上的动作。
 //! 3. `Esc` 有硬兜底（D1-a）：无论怎么改绑，都能退出裁剪 / 绘制工具 / 取色器。
@@ -317,7 +320,8 @@ pub struct KeyBind {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
-    /// `true` = 释放时触发。目前只有 `Ctrl+V` 需要，见模块文档第 1 条。
+    /// `true` = 释放时触发（目前 Copy/Cut 使用，见模块文档第 1 条）。
+    /// Paste 走 `paste_trigger_from_events`，忽略此标志。
     #[serde(default)]
     pub on_release: bool,
 }
@@ -583,10 +587,12 @@ impl Action {
             // 重做保留两个绑定：Ctrl+Shift+Z 与 Ctrl+Y（与改造前行为一致）
             Redo => vec![KeyBind::new(Z).ctrl().shift(), KeyBind::new(Y).ctrl()],
             // 粘贴必须用释放沿，见模块文档第 1 条
-            Paste => vec![KeyBind::new(V).ctrl().on_release()],
+            // Paste 默认 Ctrl+V；触发由 paste_trigger 统一（按下沿三态归一 + 释放兜底），
+            // on_release 字段保留 false 仅作展示/兼容，paste_trigger 不读它。
+            Paste => vec![KeyBind::new(V).ctrl()],
             // 粘贴为：Ctrl+Alt+C（仿 PowerPoint Paste Special）
             PasteAs => vec![KeyBind::new(C).ctrl().alt()],
-            // 复制/剪切同 Paste：egui-winit 拦截 is_copy_command，按下沿触发不了
+            // 复制/剪切：egui-winit 拦截 is_copy_command 发 Event::Copy，释放沿触发（读事件自带 modifiers）
             Copy => vec![KeyBind::new(C).ctrl().on_release()],
             Cut => vec![KeyBind::new(X).ctrl().on_release()],
             // macOS 键盘的主删除键是 Backspace(⌫)，Forward Delete 要 Fn+⌫；两者都绑。
@@ -675,6 +681,108 @@ impl Action {
 /// 动作 → 绑定列表。序列化时就是这张表，缺失的动作回落到默认值。
 pub type KeymapMap = HashMap<Action, Vec<KeyBind>>;
 
+/// Ctrl+V 粘贴触发输入（CB3：统一 egui-winit 0.38 按下沿拦截后的三种事件形态）。
+#[derive(Debug, Clone)]
+pub enum PasteTrigger {
+    /// egui-winit 已读出非空文本（`Event::Paste`），避免再读一次剪贴板。
+    Text(String),
+    /// egui-winit 已读出位图（`Event::PasteImage`），避免再 `arboard.get_image()`。
+    Image(std::sync::Arc<egui::ColorImage>),
+    /// 事件未携带内容（裸 `Key` 命中或文件列表 `CF_HDROP` 的释放沿兜底），自行读系统剪贴板。
+    ReadClipboard,
+}
+
+/// 按下沿三态归一 + 释放沿兜底（纯函数，`press_consumed` 跨帧记忆本次手势是否已在按下沿触发）：
+///
+/// egui-winit 0.38 `is_paste_command` 在 V **按下**时无条件 `return`，按剪贴板内容只发其一：
+/// 1. 有非空文本 → `[Event::Paste(text)]`（无 `Key` 按下）；
+/// 2. 无可读文本但有位图 → `[Event::PasteImage(img)]`（无 `Key` 按下）；
+/// 3. 既无非空文本又无可读位图（`CF_HDROP` 文件列表、空剪贴板、`CF_DIB` 等）→ **一个按下事件都不发**，
+///    只在松开时发 `Key(V, pressed: false)`。
+///
+/// 本函数对 1/2 在按下沿立即触发并记 `press_consumed = true` 吞掉后续释放沿；对 3 在释放沿兜底触发；
+/// 若按下与释放恰好落在同一帧（`events` 同时含按下与释放），触发后不留下跨帧标记。
+/// `binds` 的 `on_release` 字段被有意忽略，从而兼容 config.json 里旧版序列化的 `on_release: true`。
+pub fn paste_trigger_from_events(
+    binds: &[KeyBind],
+    events: &[egui::Event],
+    press_consumed: &mut bool,
+) -> Option<PasteTrigger> {
+    if binds.is_empty() {
+        return None;
+    }
+    let key_match = |b: &KeyBind, key: egui::Key, physical: Option<egui::Key>| -> bool {
+        let want = b.key.to_egui();
+        key == want || physical == Some(want)
+    };
+    let mods_match = |b: &KeyBind, m: egui::Modifiers| -> bool {
+        m.matches_exact(egui::Modifiers {
+            alt: b.alt,
+            shift: b.shift,
+            command: b.ctrl,
+            ..egui::Modifiers::NONE
+        })
+    };
+    let release_hit = events.iter().any(|ev| match ev {
+        egui::Event::Key {
+            key,
+            physical_key,
+            pressed: false,
+            modifiers,
+            ..
+        } => binds
+            .iter()
+            .any(|b| key_match(b, *key, *physical_key) && mods_match(b, *modifiers)),
+        _ => false,
+    });
+
+    for ev in events {
+        if let egui::Event::Paste(text) = ev {
+            *press_consumed = !release_hit;
+            return Some(PasteTrigger::Text(text.clone()));
+        }
+    }
+    for ev in events {
+        if let egui::Event::PasteImage(img) = ev {
+            *press_consumed = !release_hit;
+            return Some(PasteTrigger::Image(std::sync::Arc::clone(img)));
+        }
+    }
+
+    let press_hit = events.iter().any(|ev| match ev {
+        egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } => {
+            !*repeat
+                && binds
+                    .iter()
+                    .any(|b| key_match(b, *key, *physical_key) && mods_match(b, *modifiers))
+        }
+        _ => false,
+    });
+    if press_hit {
+        if *press_consumed {
+            return None;
+        }
+        *press_consumed = !release_hit;
+        return Some(PasteTrigger::ReadClipboard);
+    }
+
+    if release_hit {
+        if *press_consumed {
+            *press_consumed = false;
+            return None;
+        }
+        return Some(PasteTrigger::ReadClipboard);
+    }
+    None
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Keymap {
     map: KeymapMap,
@@ -718,6 +826,16 @@ impl Keymap {
         self.pressed_bind(action, ctx).is_some()
     }
 
+    /// 统一的 `Action::Paste` 手势触发（`press_consumed` 由 `PReferZApp` 跨帧持有）。
+    pub fn paste_trigger(
+        &self,
+        ctx: &egui::Context,
+        press_consumed: &mut bool,
+    ) -> Option<PasteTrigger> {
+        let binds = self.bindings(Action::Paste);
+        ctx.input(|i| paste_trigger_from_events(binds, &i.events, press_consumed))
+    }
+
     /// 返回该动作当前**实际命中**的绑定（多绑定时取第一个）。供"方向由物理键
     /// 决定"的动作使用（plan #7：`Ctrl+↑↓←→` / `Alt+↑↓←→` 共用一个 Action，
     /// 改绑后仍按命中的键解释方向）。
@@ -729,37 +847,34 @@ impl Keymap {
         ctx.input(|i| {
             // 0.36 起 Event::Key.key 是「逻辑键」（跟随布局/符号），按 Shift+数字时
             // 逻辑键变成 '!'/'@' 等而不再等于 Key::Num1，故这里同时接受 physical_key，
-            // 让 Shift+数字这类绑定仍能命中物理键位。触发沿语义与原 key_pressed /
-            // key_released 等价（按下沿看任一 pressed 事件，释放沿看任一 !pressed 事件）。
-            let edge_hit = |b: &KeyBind| -> bool {
+            // 让 Shift+数字这类绑定仍能命中物理键位。触发沿与修饰键都读**该事件自带的
+            // modifiers / pressed**，不用帧末全局 `i.modifiers`——同一帧内先触发按键再松开
+            // Ctrl 时，帧末 `i.modifiers` 已丢 Ctrl，会造成 Copy/Cut/Paste 偶发漏触发。
+            binds.iter().copied().find(|b| {
                 let want = b.key.to_egui();
                 i.events.iter().any(|ev| match ev {
                     egui::Event::Key {
                         key,
                         physical_key,
                         pressed,
+                        modifiers,
                         ..
                     } => {
                         let same_key = *key == want || *physical_key == Some(want);
-                        same_key && (if b.on_release { !*pressed } else { *pressed })
+                        same_key
+                            && (if b.on_release { !*pressed } else { *pressed })
+                            // 用 `command` 而非字面 `ctrl`：Win/Linux 上 command==ctrl，
+                            // macOS 上 command==⌘。matches_exact 同时严格匹配 alt/shift。
+                            && modifiers.matches_exact(egui::Modifiers {
+                                alt: b.alt,
+                                shift: b.shift,
+                                command: b.ctrl,
+                                ..egui::Modifiers::NONE
+                            })
                     }
                     _ => false,
                 })
-            };
-            binds
-                .iter()
-                .find(|b| {
-                    edge_hit(b)
-                        // 用 `command` 而非字面 `ctrl`：Win/Linux 上 command==ctrl，
-                        // macOS 上 command==⌘。matches_exact 同时严格匹配 alt/shift。
-                        && i.modifiers.matches_exact(egui::Modifiers {
-                            alt: b.alt,
-                            shift: b.shift,
-                            command: b.ctrl,
-                            ..egui::Modifiers::NONE
-                        })
-                })
-                .copied()
+            })
         })
     }
 
@@ -781,7 +896,7 @@ impl Keymap {
         }
         if let Some(binds) = self.map.get_mut(&action) {
             if index < binds.len() {
-                // 触发沿是动作/槽位的属性（受 egui-winit 拦截约束），改绑只换键不换沿
+                // 触发沿是动作/槽位的属性，改绑只换键不换沿
                 let mut new = bind;
                 new.on_release = binds[index].on_release;
                 binds[index] = new;
@@ -796,9 +911,8 @@ impl Keymap {
 
     /// 用「捕获到的按键 + 修饰键」改绑，触发沿沿用该位置原有绑定。
     ///
-    /// 触发沿是**动作**的属性而非按键的属性：`Ctrl+V` 被 egui-winit 拦截按下事件，
-    /// 只能用释放沿（见模块文档第 1 条）。若捕获时一律置为按下沿，用户把粘贴改绑回
-    /// `Ctrl+V` 就会得到一个永远触发不了的绑定。
+    /// 触发沿是**动作**的属性而非按键的属性（如 Copy/Cut 受 egui-winit 拦截须用释放沿），
+    /// 捕获改绑只换按键与修饰键，保留原有 `on_release` 标志。
     pub fn rebind_captured(
         &mut self,
         action: Action,
@@ -920,14 +1034,126 @@ mod tests {
     }
 
     #[test]
-    fn paste_uses_release_edge() {
-        // Ctrl+V 必须用释放沿，否则 egui-winit 拦截后永远触发不了
+    fn paste_default_is_ctrl_v() {
+        // CB3 起 Paste 由 paste_trigger_from_events 统一按下沿三态归一；
+        // 默认绑定声明按下沿，且持久化里的 on_release 不影响触发。
         let km = Keymap::new();
         let paste = km.bindings(Action::Paste);
         assert_eq!(paste.len(), 1);
-        assert!(paste[0].on_release, "Ctrl+V 必须是释放触发");
+        assert!(!paste[0].on_release);
         assert!(paste[0].ctrl);
         assert_eq!(paste[0].key, BindKey::V);
+    }
+
+    fn v_key_event(pressed: bool, command: bool, repeat: bool) -> egui::Event {
+        let modifiers = egui::Modifiers {
+            ctrl: command,
+            command,
+            ..egui::Modifiers::NONE
+        };
+        egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: Some(egui::Key::V),
+            pressed,
+            repeat,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn paste_trigger_text_and_image_swallow_release_no_double_paste() {
+        let binds = Action::Paste.default_binds();
+        let mut consumed = false;
+
+        // 情形 1：文本 → 按下沿发 Paste(text)，释放沿不得二次触发
+        let press = [egui::Event::Paste("hello".to_string())];
+        match paste_trigger_from_events(&binds, &press, &mut consumed) {
+            Some(PasteTrigger::Text(s)) => assert_eq!(s, "hello"),
+            other => panic!("应为 Text 触发: {other:?}"),
+        }
+        assert!(consumed);
+        let release = [v_key_event(false, true, false)];
+        assert!(paste_trigger_from_events(&binds, &release, &mut consumed).is_none());
+        assert!(!consumed);
+
+        // 情形 2：位图 → 按下沿发 PasteImage，释放沿不触发
+        let img = egui::ColorImage::from_rgba_unmultiplied([2, 2], &[255, 0, 0, 255].repeat(4));
+        let press_img = [egui::Event::PasteImage(std::sync::Arc::new(img))];
+        assert!(matches!(
+            paste_trigger_from_events(&binds, &press_img, &mut consumed),
+            Some(PasteTrigger::Image(_))
+        ));
+        assert!(consumed);
+        assert!(paste_trigger_from_events(&binds, &release, &mut consumed).is_none());
+        assert!(!consumed);
+    }
+
+    #[test]
+    fn paste_trigger_file_list_release_fallback_and_keypress_repeat_guard() {
+        let binds = Action::Paste.default_binds();
+        let mut consumed = false;
+
+        // 情形 3：文件列表 CF_HDROP 按下沿无任何事件 → 释放沿兜底触发一次
+        assert!(paste_trigger_from_events(&binds, &[], &mut consumed).is_none());
+        let release = [v_key_event(false, true, false)];
+        assert!(matches!(
+            paste_trigger_from_events(&binds, &release, &mut consumed),
+            Some(PasteTrigger::ReadClipboard)
+        ));
+        assert!(!consumed);
+
+        // 裸 Key 按下命中：触发一次，按住连发 repeat 不重复触发，释放只清标记
+        let press_k = [v_key_event(true, true, false)];
+        assert!(matches!(
+            paste_trigger_from_events(&binds, &press_k, &mut consumed),
+            Some(PasteTrigger::ReadClipboard)
+        ));
+        assert!(consumed);
+        let repeat_k = [v_key_event(true, true, true)];
+        assert!(paste_trigger_from_events(&binds, &repeat_k, &mut consumed).is_none());
+        assert!(paste_trigger_from_events(&binds, &release, &mut consumed).is_none());
+        assert!(!consumed);
+
+        // 修饰键不符：裸 V 按下与释放都不触发
+        assert!(paste_trigger_from_events(
+            &binds,
+            &[v_key_event(true, false, false)],
+            &mut consumed
+        )
+        .is_none());
+        assert!(paste_trigger_from_events(
+            &binds,
+            &[v_key_event(false, false, false)],
+            &mut consumed
+        )
+        .is_none());
+
+        // 兼容旧 config.json：bind 里残留 on_release: true 也不影响按下沿触发
+        let legacy_binds = vec![KeyBind::new(BindKey::V).ctrl().on_release()];
+        assert!(matches!(
+            paste_trigger_from_events(
+                &legacy_binds,
+                &[egui::Event::Paste("x".into())],
+                &mut consumed
+            ),
+            Some(PasteTrigger::Text(_))
+        ));
+    }
+
+    #[test]
+    fn paste_trigger_same_frame_press_and_release_leaves_no_stale_flag() {
+        let binds = Action::Paste.default_binds();
+        let mut consumed = false;
+        let both = [
+            egui::Event::Paste("same-frame".to_string()),
+            v_key_event(false, true, false),
+        ];
+        assert!(matches!(
+            paste_trigger_from_events(&binds, &both, &mut consumed),
+            Some(PasteTrigger::Text(_))
+        ));
+        assert!(!consumed, "同帧已含释放事件时不应残留跨帧标记");
+        assert!(paste_trigger_from_events(&binds, &[], &mut consumed).is_none());
     }
 
     #[test]
@@ -1013,27 +1239,72 @@ mod tests {
 
     #[test]
     fn captured_rebind_inherits_release_edge() {
-        // 把 Paste 改绑到 Ctrl+V：触发沿必须从原绑定继承，否则永远触发不了
+        // Copy 仍是释放沿动作：改绑到无默认归属的 Ctrl+J 后应保留释放沿
         let mut km = Keymap::new();
-        km.rebind(Action::Paste, 0, KeyBind::new(BindKey::X).ctrl());
+        km.rebind(Action::Copy, 0, KeyBind::new(BindKey::J).ctrl());
         assert!(
-            km.bindings(Action::Paste)[0].on_release,
-            "改绑后应沿用释放沿"
+            km.bindings(Action::Copy)[0].on_release,
+            "Copy 改绑后应沿用释放沿"
         );
-        // 捕获式改绑（模拟 UI 捕获到 Ctrl+V）
+        // Paste 默认按下沿（paste_trigger 忽略 on_release，声明本身保持一致）
+        km.rebind(Action::Paste, 0, KeyBind::new(BindKey::J).ctrl());
+        assert!(!km.bindings(Action::Paste)[0].on_release);
         let evicted = km.rebind_captured(
-            Action::Paste,
+            Action::Copy,
             0,
-            BindKey::V,
+            BindKey::J,
             egui::Modifiers {
                 command: true,
                 ..egui::Modifiers::NONE
             },
         );
         assert!(evicted.is_empty());
-        let bind = km.bindings(Action::Paste)[0];
-        assert_eq!(bind.key, BindKey::V);
+        let bind = km.bindings(Action::Copy)[0];
+        assert_eq!(bind.key, BindKey::J);
         assert!(bind.ctrl && bind.on_release);
+    }
+
+    #[test]
+    fn release_bind_uses_event_modifiers_not_end_of_frame_modifiers() {
+        // 同一帧内「C 释放时 Ctrl 还按着、帧末 Ctrl 已松」：应按事件自带 modifiers 命中
+        let km = Keymap::new();
+        let ctx = egui::Context::default();
+        let ctrl_mods = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        ctx.input_mut(|i| {
+            i.modifiers = egui::Modifiers::NONE; // 帧末 Ctrl 已松
+            i.events.push(egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: Some(egui::Key::C),
+                pressed: false,
+                repeat: false,
+                modifiers: ctrl_mods, // 但 C 释放那一刻 Ctrl 仍按着
+            });
+        });
+        assert!(
+            km.pressed(Action::Copy, &ctx),
+            "同一帧内先松 C 后松 Ctrl 应触发 Copy"
+        );
+
+        // 反例：事件自带 modifiers 无 Ctrl（先松 Ctrl 再松 C 隔帧场景）不触发
+        ctx.input_mut(|i| {
+            i.modifiers = ctrl_mods;
+            i.events.clear();
+            i.events.push(egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: Some(egui::Key::C),
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        });
+        assert!(
+            !km.pressed(Action::Copy, &ctx),
+            "事件本身无 Ctrl 时不应误触发"
+        );
     }
 
     #[test]
