@@ -202,6 +202,7 @@
   5. 资源管理器选中 `.jpg`/`.png` 文件 `Ctrl+C` → 画布 `Ctrl+V` 作为图片导入；
   6. 外部网页复制普通文字 → `Ctrl+V` 生成可编辑文本便签；
   7. 故意「先松 Ctrl 后松 V」按 `Ctrl+V` 也能稳定触发粘贴；右键菜单「粘贴」与 `Ctrl+V` 行为一致。
+  - 复验反馈跟进（2026-12-24，`1d09d88`）：真机发现「复制画布内元素后**第一次** `Win+V` 选图片仍粘旧画布元素，外部复制后及后续 `Win+V` 全部正常」。根因是 `GetClipboardSequenceNumber` 对**延迟渲染**（`SetClipboardData` 传 NULL，Win+V 历史面板 OLE 回写即用此机制）在数据被实际读取渲染前**不递增序号**；注入的 `Ctrl+V` 到达时序号未变 → 误判 `InternalFirst` → 直接粘内部缓冲且不读系统剪贴板，序号始终不涨。修法：令牌扩展为 `(seq, WM_CLIPBOARDUPDATE 计数)`——本线程 `HWND_MESSAGE` 消息专用窗口（`"Static"` 预定义类，零新依赖、零额外线程）+ `AddClipboardFormatListener`，每次取令牌前 `PeekMessageW` 同步排空本窗口通知计数（自写剪贴板通知也在采样时计入，不会跨帧误判）。单测补「`seq` 不变但 `updates` 递增 → 系统优先」与纯投递消息计数测试。**待用户复验「画布复制后立刻第一次 `Win+V` 选图片」**。
 - [ ] **CB-C（可选，独立 `fix:` commit）**：CB4 复制单图按 crop/flip 裁出所见内容
 
 ---
