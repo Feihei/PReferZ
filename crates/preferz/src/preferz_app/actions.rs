@@ -147,8 +147,9 @@ impl PReferZApp {
             }
         }
         self.clipboard_items = items;
-        // CB1：在写系统剪贴板之后采样序列号——我们自己写系统剪贴板也会推进序号。
-        // 后续粘贴若序号未变说明外部没动过剪贴板 → 内部缓冲优先；变了则系统优先。
+        // CB1：在写系统剪贴板之后采样令牌——我们自己写系统剪贴板也会推进令牌
+        // （采样时同步排空本窗口 WM_CLIPBOARDUPDATE，不会把自写通知留到下次粘贴误判）。
+        // 后续粘贴若令牌未变说明外部没动过剪贴板 → 内部缓冲优先；变了则系统优先。
         self.clipboard_token_at_copy = crate::clipboard_token::clipboard_change_token();
         self.flash(fill(t(self.lang, T::FlashCopied), &[n.to_string()]));
     }

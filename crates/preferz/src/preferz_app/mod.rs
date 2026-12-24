@@ -442,9 +442,9 @@ pub struct PReferZApp {
     /// 外部改过 → 系统剪贴板优先，系统无可粘贴内容再回退本缓冲）。
     /// 存原位置快照，粘贴时分配新 id 并重定位到鼠标处。
     clipboard_items: Vec<Item>,
-    /// `copy_selected` 完成写入后的系统剪贴板变更序号（CB1）。外部改写系统剪贴板
-    /// 后系统序号会递增，与本字段不等即说明内部缓冲已过期。
-    clipboard_token_at_copy: Option<u64>,
+    /// `copy_selected` 完成写入后的系统剪贴板变更令牌（CB1：序列号 + WM_CLIPBOARDUPDATE
+    /// 计数）。外部改写系统剪贴板（含 Win+V 延迟渲染）后令牌变化，与本字段不等即说明内部缓冲已过期。
+    clipboard_token_at_copy: Option<crate::clipboard_token::ClipboardToken>,
     /// `Ctrl+V` 本次手势是否已在按下沿触发过（CB3 防双粘 / 防连发）；松开 V 时清零。
     paste_press_consumed: bool,
     /// 待粘贴的图表数据（plan #8）：系统剪贴板文本解析为 2 列数值后暂存，
@@ -5491,18 +5491,20 @@ mod tests {
 
     #[test]
     fn paste_at_pointer_prefers_system_when_token_changed_and_falls_back_when_empty() {
-        // CB1：序号变了 → 系统内容优先，粘出新文本便签而不是旧的矩形副本
+        use crate::clipboard_token::ClipboardToken;
+        let tok = |seq: u64| Some(ClipboardToken { seq, updates: 0 });
+        // CB1：令牌变了 → 系统内容优先，粘出新文本便签而不是旧的矩形副本
         let mut app = PReferZApp::new();
         let id = add_rect_at(&mut app, 0.0, 0.0);
         app.session.scene.select(id);
         app.copy_selected();
-        app.clipboard_token_at_copy = Some(100);
+        app.clipboard_token_at_copy = tok(100);
 
         let ctx = egui::Context::default();
         app.paste_with_pre_and_token(
             &ctx,
             file_io::PastePre::Text("外部粘贴文本".to_string()),
-            Some(101),
+            tok(101),
         );
         assert_eq!(app.session.scene.items.len(), 2, "只应新增 1 个系统文本项");
         assert!(
@@ -5517,8 +5519,8 @@ mod tests {
         let id2 = add_rect_at(&mut app2, 0.0, 0.0);
         app2.session.scene.select(id2);
         app2.copy_selected();
-        app2.clipboard_token_at_copy = Some(100);
-        app2.paste_with_pre_and_token(&ctx, file_io::PastePre::Text("".to_string()), Some(101));
+        app2.clipboard_token_at_copy = tok(100);
+        app2.paste_with_pre_and_token(&ctx, file_io::PastePre::Text("".to_string()), tok(101));
         assert_eq!(
             app2.session.scene.items.len(),
             2,

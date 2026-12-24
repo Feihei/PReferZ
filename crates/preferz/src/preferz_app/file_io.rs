@@ -34,8 +34,8 @@ pub(crate) enum PasteOrder {
 
 pub(crate) fn paste_source_order(
     has_internal: bool,
-    copied_token: Option<u64>,
-    current_token: Option<u64>,
+    copied_token: Option<crate::clipboard_token::ClipboardToken>,
+    current_token: Option<crate::clipboard_token::ClipboardToken>,
 ) -> PasteOrder {
     if !has_internal {
         return PasteOrder::SystemFirst;
@@ -454,7 +454,7 @@ impl PReferZApp {
     pub(crate) fn paste_at_pointer_with_token(
         &mut self,
         ctx: &egui::Context,
-        token_now: Option<u64>,
+        token_now: Option<crate::clipboard_token::ClipboardToken>,
     ) {
         let order = paste_source_order(
             !self.clipboard_items.is_empty(),
@@ -474,7 +474,7 @@ impl PReferZApp {
         &mut self,
         ctx: &egui::Context,
         pre: PastePre,
-        token_now: Option<u64>,
+        token_now: Option<crate::clipboard_token::ClipboardToken>,
     ) {
         let order = paste_source_order(
             !self.clipboard_items.is_empty(),
@@ -1007,28 +1007,35 @@ mod tests {
     #[test]
     fn paste_source_order_follows_change_token() {
         use super::{paste_source_order, PasteOrder};
+        use crate::clipboard_token::ClipboardToken;
+        let tok = |seq: u64, updates: u64| Some(ClipboardToken { seq, updates });
         assert_eq!(
-            paste_source_order(true, Some(10), Some(10)),
+            paste_source_order(true, tok(10, 0), tok(10, 0)),
             PasteOrder::InternalFirst,
             "token 未变 → 内部优先"
         );
         assert_eq!(
-            paste_source_order(true, Some(10), Some(11)),
+            paste_source_order(true, tok(10, 0), tok(11, 0)),
             PasteOrder::SystemFirst,
-            "token 已变 → 系统优先"
+            "seq 已变 → 系统优先"
         );
         assert_eq!(
-            paste_source_order(true, Some(10), None),
+            paste_source_order(true, tok(10, 0), tok(10, 1)),
+            PasteOrder::SystemFirst,
+            "Win+V 延迟渲染场景：seq 尚未因渲染递增，但 WM_CLIPBOARDUPDATE 已到达 → 系统优先"
+        );
+        assert_eq!(
+            paste_source_order(true, tok(10, 0), None),
             PasteOrder::InternalFirst,
-            "系统序号变为不可用时不盲切，维持内部优先"
+            "系统令牌变为不可用时不盲切，维持内部优先"
         );
         assert_eq!(
-            paste_source_order(true, None, Some(10)),
+            paste_source_order(true, None, tok(10, 0)),
             PasteOrder::InternalFirst,
-            "平台不支持序号时维持内部优先（由失焦清缓冲兜底）"
+            "平台不支持令牌时维持内部优先（由失焦清缓冲兜底）"
         );
         assert_eq!(
-            paste_source_order(false, Some(10), Some(10)),
+            paste_source_order(false, tok(10, 0), tok(10, 0)),
             PasteOrder::SystemFirst,
             "内部为空 → 直接读系统剪贴板"
         );
