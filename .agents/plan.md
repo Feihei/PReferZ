@@ -259,9 +259,22 @@
 
 - [x] **G-P0**：修 G1（`57d05b5`；根因侧修法：`install_loaded_assets` 保留磁盘 `texture_id` 只推进 `next_texture_id` 水位线 + 副本共享装载 + `collect_save_images` 纯函数与闭环测试，无需改 fileio 增量 API）——已完成，2026-12-24 人工复验通过
 - [x] **CB**：CB 批次（剪贴板 CB-A，`0e844de` + 延迟渲染跟进 `1d09d88`）——已完成，2026-12-24 人工复验通过
-- [ ] **G-IMG-1**：G2（副本共享 asset）+ G5（裁剪取色 UV 修正）——独立 `fix(pixmap):` commit
-- [ ] **G-IMG-2**：G3（预览纹理随放大按需高清重建）+ G4（灰度先缩后算）——独立 `fix(render):` 或 `perf(render):` commit
-- [ ] **G-REL**：G6 EXIF（先单独）→ G7 Undo 上限 + G8 边角清理——按项拆独立 commit
+- [x] **G-IMG-1**：G2（副本共享 asset）+ G5（裁剪取色 UV 修正）——`40f4393`（`fix(pixmap)`，2026-12-24）
+  - G2：副本共享装载与 `texture_id` 保持已由 G1 完成；本批将 `rgba_pixel_cache` 改为 `HashMap<u64, Arc<Vec<u8>>>`（副本/读写零拷贝共享），单图复制写系统剪贴板改借用 `Cow::Borrowed` 不再 clone 全图 RGBA。
+  - G5：抽 `pixmap_sample_pixel` 纯函数，按 `render.rs` mesh UV 公式 `u_min + (local.x/base_w)*(u_max-u_min)` 映射到 crop 子区并返回真实原图 `px/py`；核对 `local_to_canvas().inverse()` 已还原翻转、渲染 UV 本身不翻，故 flip 下无需额外翻转 UV。补「裁剪四象限采样」与「crop × flip_h/v × rotation 组合」单测。
+- [x] **G-IMG-2**：G3（预览纹理随放大按需高清重建）+ G4（灰度先缩后算）——`d10048f`（`perf(render)`，2026-12-24）
+  - G3：新增 `lod.rs`（`DisplayLodState`），高清句柄单独存 `lod.hires`、不动 `texture_cache` 预览句柄（offscreen 导出以预览句柄 id 作 key 不受影响）。触发条件：可见非灰度 Pixmap 按屏幕物理像素 ÷ crop UV 跨度折算的全图需求分辨率超当前纹理 `1.25×`（迟滞回退：需求回到预览 `1.15×` 以内自动删 `hires` 回退预览）；150ms 缩放静止防抖 + 并发后台任务上限 2 + 每帧最多上传替换 1 张 + 最长边封顶 `min(原图, 4096)` + 高清显存字节预算 384MB LRU 淘汰；重采样在后台线程对 `rgba_pixel_cache` 的 `Arc` 像素做 Triangle resize，切文档/删除清理 `hires` 且只接收 `texture_cache` 仍存在的预览对应结果防串档。编辑与 Present 两处 Pixmap mesh 绘制均走 `display_texture_for_pixmap`。
+  - G4：抽 `preview_dims` 与 `grayscale_preview_rgba`（先 `downsample_rgba` 到 ≤2048 预览缓冲、再原地 `grayscale_rgba`），灰度尺寸与彩色预览纹理一致，不再克隆全尺寸 Vec 做全像素浮点循环。补 `grayscale_preview_rgba` 尺寸与 BT.601 值测试。
+- [x] **G-REL**：G6 EXIF（先单独）→ G7 Undo 上限 → G8 边角清理——按项独立 commit（2026-12-24）
+  - G6 EXIF：`da4c434` + 文档缩进 lint 补修 `19cfb54`。新增 `image_util::orient_and_reencode_for_storage`（`into_decoder` 读 `orientation()` → `apply_orientation` → 非默认方向按原格式重编码剥离 EXIF、JPEG 用 q95；默认方向原字节不动）；接入 GUI 后台导入 `start_import`、GUI MCP `load_image`、CLI `load_image`（剪贴板像素无 EXIF 不动）。测试手工构造 APP1 TIFF EXIF orientation=6 的 4×2 JPEG → 转正 2×4、存盘字节无 EXIF 标签且默认解码正立、orientation=1 字节零改动。**G6-ICC 未做**：需引 `qcms` 新依赖，留待拍板（广色域参考图颜色偏灰/吸色差异为已知风险）。
+  - G7 Undo 上限：`d006faa`（`perf(undo)`）。`Command::memory_weight()` 默认 0，`MultiCommand` 求和，`ReplacePixmapBytes` 计 `old.len() + new.len()`；`UndoStack` 默认上限 100 条 + 512MB 字节预算（`with_limits` 可调，`max_bytes=0` 关字节预算），入栈/undo/redo 同步维护字节计数从队首淘汰最老项且始终保留最新 1 条可撤。3 项 L1 单测。
+  - G8 边角与文档：`a4edb6e`（`fix(fileio)`）。`tx.commit()` 后 `VACUUM` 失败降级 `log::warn!` 不返回 `Err`（避免误报保存失败与脏标记残留）；`live_textures` 改 `HashSet<String>` 消 O(N²)；`prz.rs` 注释、README 中英文主菜单导出说明（PNG/JPG/WebP/SVG/剪贴板 + 导出图片到目录）、AGENTS.md `PrzFile::open()` 同步。
+- [ ] **G-V 人工复验（G-IMG-1/2、G6、G7 建议真机确认）**：
+  1. 6000px 级大图放大到 3×~5× 后笔触/材质明显变清晰（150ms 内后台替换），连续快速缩放不卡帧；缩回 100% 后回到 2048 预览；
+  2. 切灰度开关响应快、画面与彩色图比例一致无拉伸；
+  3. 带非对称 crop（裁左上角）+ 旋转 + 水平翻转的图片进入取色模式，点可见图四角与已知色块中心，色值与原图像素一致；
+  4. 手机竖拍 EXIF orientation=6 的 JPG 导入即正立，保存重开仍正立、尺寸宽高一致，「原格式」导出文件也是正立；orientation=1 的图片导入后字节不变；
+  5. 连续做 20+ 次不同图批量格式转换后 Ctrl+Z 可逐步撤销，历史超 100 步后最老步被淘汰但近期操作正常撤销/重做。
 - [x] **全量人工复验清账**（2026-12-24 通过）：G1 手测、CB-B 7 项、首次 `Win+V` 延迟渲染跟进、F-F 清单全部通过；可考虑发 v0.8.1
 
 ---

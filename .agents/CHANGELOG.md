@@ -2529,3 +2529,15 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **测试与门禁**：新增 keymap 三态/防双粘/事件 modifiers 测试、token 优先级纯函数测试、内部优先/系统优先/系统空回退/纯文本便签 undo 测试；`cargo fmt --all --check`、`clippy -D warnings`、`cargo test --workspace` 全绿。
 - **CB4（复制单图按 crop/flip 裁出所见像素）**：仍为可选项未做，独立 commit 候选。
 - **CB 跟进：`Win+V` 首次粘贴延迟渲染漏判（`1d09d88`）**：真机复验其余项均通过，仅「画布内复制后第一次 `Win+V` 选图片仍粘原画布元素，外部复制后及后续全部正常」。根因：`GetClipboardSequenceNumber` 对延迟渲染剪贴板在数据实际渲染前不递增（微软官方文档 Remarks），`Win+V` 历史面板选条回写即延迟渲染，导致按下/释放粘贴时序号仍等于内部复制时序号，内部缓冲先赢且不再读取系统剪贴板（不触发渲染），后续外部普通复制递增序号后即恢复。修复：`clipboard_token.rs` 变更令牌改为 `(seq, WM_CLIPBOARDUPDATE 累计次数)`，用本线程 `HWND_MESSAGE`（`"Static"` 系统预定义类）+ `AddClipboardFormatListener` 在每次采样时 `PeekMessageW` 同步排空计数——延迟渲染在 `SetClipboardData(NULL)` 瞬间即广播该消息，无需后台线程、无跨线程自写竞态；2026-12-24 复验通过。
+
+### G2–G8 代码审计问题批修（2026-12-24，`40f4393`、`d10048f`、`da4c434`/`19cfb54`、`d006faa`、`a4edb6e`）
+
+> 按 `plan.md` §G 批次既定顺序与提交边界逐批实现，每步独立代码 commit、文档最后单独提交；未 push。
+> G6 的 ICC 色彩配置部分因需新增 `qcms` 依赖未经拍板而暂缓（广色域偏色/吸色差为已知风险）。
+
+- **G-IMG-1（`40f4393`）**：`rgba_pixel_cache` 改 `Arc<Vec<u8>>` 共享、单图复制借用像素写系统剪贴板；取色器改 `pixmap_sample_pixel` 按渲染 mesh UV 公式采样 crop 子区（修正裁剪后取色偏移），flip 由 `local_to_canvas` 逆变换自然覆盖，补 crop 与 flip/rotation 组合单测。
+- **G-IMG-2（`d10048f`）**：新增 `lod.rs` 大图显示纹理 LOD——预览纹理（≤2048）保留在 `texture_cache` 不动，高清纹理单独管理；放大超预览需求 1.25× 触发 150ms 防抖 + 后台 Triangle 重采样（并发 ≤2、每帧上传 ≤1 张、封顶原图与 4096），缩小回预览 1.15× 内切回预览，384MB 显存预算 LRU 淘汰；灰度纹理改 `grayscale_preview_rgba` 先降采样到预览尺寸再算 BT.601。
+- **G6 EXIF（`da4c434` + lint 补修 `19cfb54`）**：本地文件图片导入（GUI 后台导入、GUI MCP、CLI）统一走 `orient_and_reencode_for_storage`：非默认 EXIF 方向转正像素并按原格式重编码剥离 EXIF 标记（JPEG q95），默认方向原字节不动；存盘字节即正立朝向。补手工构造 EXIF APP1 方向 6 的 JPEG 测试。注：`19cfb54` 单独修了 `da4c434` 提交时因管道未开 `pipefail` 漏拦的一处 clippy 文档缩进告警，后续门禁已全部加 `pipefail`。
+- **G7 Undo 上限（`d006faa`）**：`UndoStack` 默认上限 100 条 + 512MB 字节预算；新增 `Command::memory_weight()`（`MultiCommand` 求和、`ReplacePixmapBytes` 计新旧字节），历史超限时淘汰最老记录但始终保留最新一条可撤销。
+- **G8 边角与文档（`a4edb6e`）**：提交后 `VACUUM` 失败降级 `log::warn!` 不再误报保存失败；`live_textures` 改 `HashSet`；同步 `prz.rs` 注释、README 中英文导出菜单文案与 AGENTS.md `PrzFile::open()`。
+- **测试与门禁**：新增 crop/flip 取色、LOD 尺寸与迟滞、灰度预览尺寸与 BT.601、EXIF 方向 6 与剥离验证、Undo 条数/字节预算淘汰共 10+ 项单测；每批均非沙箱跑 `cargo fmt --all --check` / `clippy -D warnings` / `cargo test --workspace` 全绿。G-V 人工复验 5 项待用户真机确认。
