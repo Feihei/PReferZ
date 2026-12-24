@@ -16,9 +16,18 @@ use crate::viewport::ViewportState;
 ///
 /// 历史上该类型住在 binary 层 `preferz_app/mod.rs`；CLI 化改造时下沉到 core，
 /// 因为它只依赖 `Command` + `Scene`，是纯领域逻辑。
+/// 默认最多保留的可撤销条数（G7）。
+pub const DEFAULT_MAX_UNDO_ENTRIES: usize = 100;
+/// 默认 undo/redo 命令快照内存预算（512MB；`max_bytes` 为 0 时禁用字节上限）。
+pub const DEFAULT_MAX_UNDO_BYTES: usize = 512 * 1024 * 1024;
+
 pub struct UndoStack {
     undo: Vec<Box<dyn Command>>,
     redo: Vec<Box<dyn Command>>,
+    max_entries: usize,
+    max_bytes: usize,
+    undo_bytes: usize,
+    redo_bytes: usize,
 }
 
 impl Default for UndoStack {
@@ -29,9 +38,18 @@ impl Default for UndoStack {
 
 impl UndoStack {
     pub fn new() -> Self {
+        Self::with_limits(DEFAULT_MAX_UNDO_ENTRIES, DEFAULT_MAX_UNDO_BYTES)
+    }
+
+    /// 指定容量条数与字节预算（`max_bytes == 0` 表示不限字节；`max_entries` 至少为 1）。
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             undo: Vec::new(),
             redo: Vec::new(),
+            max_entries: max_entries.max(1),
+            max_bytes,
+            undo_bytes: 0,
+            redo_bytes: 0,
         }
     }
 
@@ -41,13 +59,29 @@ impl UndoStack {
             cmd.redo(scene);
         }
         self.redo.clear();
+        self.redo_bytes = 0;
+        self.undo_bytes = self.undo_bytes.saturating_add(cmd.memory_weight());
         self.undo.push(cmd);
+        trim_stack(
+            &mut self.undo,
+            &mut self.undo_bytes,
+            self.max_entries,
+            self.max_bytes,
+        );
     }
 
     pub fn undo(&mut self, scene: &mut Scene) -> bool {
         if let Some(mut cmd) = self.undo.pop() {
             cmd.undo(scene);
+            self.undo_bytes = self.undo_bytes.saturating_sub(cmd.memory_weight());
+            self.redo_bytes = self.redo_bytes.saturating_add(cmd.memory_weight());
             self.redo.push(cmd);
+            trim_stack(
+                &mut self.redo,
+                &mut self.redo_bytes,
+                self.max_entries,
+                self.max_bytes,
+            );
             true
         } else {
             false
@@ -57,7 +91,15 @@ impl UndoStack {
     pub fn redo(&mut self, scene: &mut Scene) -> bool {
         if let Some(mut cmd) = self.redo.pop() {
             cmd.redo(scene);
+            self.redo_bytes = self.redo_bytes.saturating_sub(cmd.memory_weight());
+            self.undo_bytes = self.undo_bytes.saturating_add(cmd.memory_weight());
             self.undo.push(cmd);
+            trim_stack(
+                &mut self.undo,
+                &mut self.undo_bytes,
+                self.max_entries,
+                self.max_bytes,
+            );
             true
         } else {
             false
@@ -78,6 +120,27 @@ impl UndoStack {
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.undo_bytes = 0;
+        self.redo_bytes = 0;
+    }
+}
+
+/// 从队首（最老、最久不会被立即重放的一端）淘汰，直到满足条数与字节预算。
+/// 始终保留最新 1 条，避免单条超大图片转换命令永远无法撤销。
+fn trim_stack(
+    stack: &mut Vec<Box<dyn Command>>,
+    total_bytes: &mut usize,
+    max_entries: usize,
+    max_bytes: usize,
+) {
+    while stack.len() > max_entries
+        || (max_bytes > 0 && *total_bytes > max_bytes && stack.len() > 1)
+    {
+        if stack.is_empty() {
+            break;
+        }
+        let removed = stack.remove(0);
+        *total_bytes = total_bytes.saturating_sub(removed.memory_weight());
     }
 }
 
@@ -187,5 +250,83 @@ mod tests {
         assert!(!session.undo());
         assert!(!session.redo());
         assert_eq!(session.undo_stack.undo_len(), 0);
+    }
+
+    struct WeightedCmd {
+        weight: usize,
+        applied: bool,
+    }
+
+    impl Command for WeightedCmd {
+        fn redo(&mut self, _scene: &mut Scene) {
+            self.applied = true;
+        }
+        fn undo(&mut self, _scene: &mut Scene) {
+            self.applied = false;
+        }
+        fn memory_weight(&self) -> usize {
+            self.weight
+        }
+    }
+
+    fn wcmd(w: usize) -> Box<dyn Command> {
+        Box::new(WeightedCmd {
+            weight: w,
+            applied: false,
+        })
+    }
+
+    #[test]
+    fn undo_stack_enforces_entry_limit_evicting_oldest() {
+        let mut stack = UndoStack::with_limits(3, 0);
+        let mut scene = Scene::new();
+        for _ in 0..5 {
+            stack.push(wcmd(0), &mut scene);
+        }
+        assert_eq!(stack.undo_len(), 3, "超出 3 条上限应丢最老记录");
+        assert_eq!(stack.redo_len(), 0);
+        assert!(stack.undo(&mut scene));
+        assert!(stack.undo(&mut scene));
+        assert!(stack.undo(&mut scene));
+        assert!(!stack.undo(&mut scene), "第 4 次撤销已无记录可撤");
+        assert_eq!(stack.redo_len(), 3);
+        assert!(stack.redo(&mut scene));
+        assert_eq!(stack.undo_bytes, 0);
+        assert_eq!(stack.redo_bytes, 0);
+    }
+
+    #[test]
+    fn undo_stack_byte_budget_evicts_oldest_but_keeps_newest_one() {
+        let mut stack = UndoStack::with_limits(100, 100);
+        let mut scene = Scene::new();
+        stack.push(wcmd(40), &mut scene);
+        stack.push(wcmd(40), &mut scene);
+        stack.push(wcmd(40), &mut scene); // 累计 120 > 100 → 淘汰最老一条，剩 80
+        assert_eq!(stack.undo_len(), 2);
+        assert_eq!(stack.undo_bytes, 80);
+
+        // 单条自身就超过预算：仍保留最新 1 条可撤
+        stack.push(wcmd(500), &mut scene);
+        assert_eq!(stack.undo_len(), 1);
+        assert_eq!(stack.undo_bytes, 500);
+        assert!(stack.undo(&mut scene));
+        assert!(!stack.undo(&mut scene));
+
+        // redo 预算同步约束
+        stack.push(wcmd(40), &mut scene); // push 清空 redo
+        stack.push(wcmd(40), &mut scene);
+        assert_eq!(stack.redo_len(), 0);
+        assert!(stack.undo(&mut scene));
+        assert!(stack.undo(&mut scene));
+        assert_eq!(stack.redo_bytes, 80);
+        stack.clear();
+        assert_eq!((stack.undo_bytes, stack.redo_bytes), (0, 0));
+    }
+
+    #[test]
+    fn multi_command_sums_memory_weight() {
+        use crate::commands::MultiCommand;
+        let m = MultiCommand::new(vec![wcmd(120), wcmd(80)]);
+        assert_eq!(m.memory_weight(), 200);
     }
 }

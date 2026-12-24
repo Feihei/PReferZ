@@ -31,6 +31,11 @@ impl Command for ReplacePixmapBytes {
             .unwrap()
             .insert(self.texture_id, Arc::clone(&self.old));
     }
+
+    fn memory_weight(&self) -> usize {
+        // 保守计入新旧两份字节长度（即使其中一份仍被当前缓存共享，按上限估算预算）
+        self.old.len() + self.new.len()
+    }
 }
 
 impl PReferZApp {

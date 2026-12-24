@@ -18,6 +18,13 @@ pub trait Command {
     fn skip_first_redo(&self) -> bool {
         false
     }
+
+    /// 该命令在 undo/redo 历史里常驻的内存权重估计（字节），供 [`crate::session::UndoStack`]
+    /// 做总字节预算淘汰（G7）。默认 0（轻量几何/属性快照命令只受条数上限约束）；
+    /// 持有大字节缓冲快照的命令（如图片字节替换）覆盖此方法返回保守字节数。
+    fn memory_weight(&self) -> usize {
+        0
+    }
 }
 
 /// 复合命令：把多条命令打包成**一条** undo 记录（整体重做 / 整体撤销）。
@@ -52,6 +59,10 @@ impl Command for MultiCommand {
 
     fn skip_first_redo(&self) -> bool {
         self.cmds.iter().any(|cmd| cmd.skip_first_redo())
+    }
+
+    fn memory_weight(&self) -> usize {
+        self.cmds.iter().map(|cmd| cmd.memory_weight()).sum()
     }
 }
 
