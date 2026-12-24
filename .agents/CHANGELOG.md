@@ -2504,7 +2504,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **F-D 画布内批量转换**：右键菜单选中 ≥1 个 Pixmap 出现「转换格式」子菜单（PNG/JPG/WebP 无损）；后台线程重编码（已是目标格式跳过，避免重复有损编码），完成后以 `ReplacePixmapBytes`（`pixmap_convert.rs`）经 `push_cmd` 入 undo 栈（批量 `MultiCommand`，undo/redo 直接换回旧/新字节；undo/redo 时把全部 Pixmap 标脏保证保存一致）；不重建纹理/像素缓存。
 - **F-E 导出菜单收敛（F6/F7）**：主菜单导出只留两项——「导出当前选择…」（无选中=整画布，开 `Ctrl+Shift+E` 对话框）与「导出选中图片到目录…」（无选中=全部图片）；移除 PNG/JPG (All/Selection) 与「全部图片…/仅选中图片…」旧项。对话框：PNG / JPG（透明底勾选时禁用）/ WebP 无损 / SVG（保留按钮）/ 复制到剪贴板；透明底/2x 缩放保留。目录导出新增格式小窗：PNG / JPG / WebP / **原格式**（按 `image_data_cache` 存储字节原样写出，扩展名 `image::guess_format` 推断，推断不出回退 PNG 重编码）；JPG 透明像素白底合成。新增/清理 i18n 键（`ExportSelectionMenu`、`ExportImagesMenu`、`ExportToJpg`、`ExportToWebP`、`ExportFormatOriginal`、`ExportImages*`、`PasteAsDialogTitle`、`MenuConvertFormat`、`FlashConverting`/`FlashConvertedImages`/`FlashNothingToConvert`/`FlashConvertFailed` 等）；`ExportFormat` 枚举扩为 Png/Jpeg/WebP；移除旧的 `export_scene_to_file` 逐像素简化导出与 `start_export*` 直出菜单路径。
 - **测试**：新增导出编码三格式解码/格式探测、目录原格式原样写出、单位统一色降采样/面积平均、`ReplacePixmapBytes` redo/undo 换字节等单测；质量门 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -D warnings` / `cargo test --workspace` 全绿。
-- **待人工复验**：多张大图保存耗时、拖动/缩放帧率、`Ctrl+Alt+C` 三格式粘贴与右键「粘贴为」、右键「转换格式」+ undo/重做 + 保存重开、导出两项（有/无选中、四格式目录导出含原格式、对话框四按钮与透明底 JPG 禁用）。
+- **已人工复验**（2026-12-24，Feihei）：多张大图保存耗时前后对比、拖动/缩放帧率、`Ctrl+Alt+C` 三格式粘贴后文件大小与右键「粘贴为」、右键「转换格式」+ undo/重做 + 保存重开一致性、导出两项（有/无选中、PNG/JPG/WebP/SVG/复制到剪贴板、目录四格式含原格式、对话框四按钮与透明底 JPG 禁用）。
 
 ### 导出菜单扁平化 + 目录导出范围（2026-12-23，`5c35e50`）
 
