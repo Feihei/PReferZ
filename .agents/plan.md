@@ -138,6 +138,154 @@
 
 ---
 
+## 剪贴板粘贴修复（CB 批次，2026-12-24 用户实测反馈立项，CB1–CB3 已拍板）
+
+> 用户实测（Win10）：① 在画布上复制图片后，再到外部复制图片到系统剪贴板，回画布按
+> `Ctrl+V` 只粘贴原先画布复制的图片；② `Win+V`（Windows 剪贴板历史）选中后好像也不起作用。
+>
+> 代码核实结论：**根因在应用内粘贴仲裁逻辑，不是 Windows 剪贴板坏了**，三个根因叠加导致上述现象。
+> 以下为静态代码审计证据（附文件与行号），尚未改代码。
+
+### 根因（证据）
+
+1. **根因 A：内部缓冲 `clipboard_items` 恒优先，且永不过期/失效**（直接解释现象 ①，也是 `Win+V` 粘错内容的主因）
+   - `actions.rs:120` `copy_selected()`：无条件写 `self.clipboard_items = items`；仅当 `n == 1` 且为 Pixmap 时
+     额外调 `copy_pixmap_to_system_clipboard`（`actions.rs:172`）写系统剪贴板。
+   - `file_io.rs:375` `paste_at_pointer()`：先调 `paste_internal(mouse)`，只要 `clipboard_items` 非空就
+     恒返回 `true`（`actions.rs:193`）；只有缓冲为空才回退 `paste_from_clipboard(ctx)` 读系统剪贴板。
+   - 全仓没有任何机制在外部改写系统剪贴板后清空或失效 `clipboard_items`（无序列号比对、无窗口失焦清理）。
+     只要在本应用里复制过一次，它就一直留在内存里「截胡」后续所有 `Ctrl+V` 和右键「粘贴」。
+   - 现有单测 `paste_at_pointer_uses_internal_clipboard_before_system_clipboard`（`mod.rs`）把
+     「无条件内部优先」写成了预期行为，因此单测全绿也发现不了。
+   - 旁证：`Ctrl+Alt+C`「粘贴为」（`paste_from_clipboard_as`）不走 `paste_internal`、直读系统剪贴板，
+     所以它能粘到新图，而 `Ctrl+V` 粘旧图。
+
+2. **根因 B：`Ctrl+V` 按下沿被 egui-winit 截走一部分事件，而 PPreferZ 只押注在「释放沿 + 当前全局 `i.modifiers`」上**
+   - **egui-winit 0.38 原生行为（源码 `egui-winit-0.38.1/src/lib.rs:1141-1167` 核实）**：`Ctrl+V` **按下**（`pressed && clipboard_shortcuts`）
+     时 `is_paste_command` 命中就**直接 `return`，不再往下生成 `Event::Key`**——转而先读剪贴板发 `egui::Event::Paste(text)`，
+     文本为空则发 `egui::Event::PasteImage(ColorImage)`；只有文本和图片都读不到（如文件列表 `CF_HDROP`、纯 `CF_DIB`、剪贴板读取失败）
+     才会往下发 `Event::Key { pressed: true }`。松开 `Ctrl+V` 时正常发 `Event::Key { pressed: false }`。
+   - PPreferZ **完全没有消费 `egui::Event::Paste` 和 `egui::Event::PasteImage`**，而是在释放沿（`Action::Paste` 配 `on_release`）
+     自己重新 `arboard::Clipboard::new()` 读一遍剪贴板。
+   - `keymap.rs:724` `pressed_bind()` 在释放事件命中后，还用 **`i.modifiers`（整帧结束时的当前修饰键状态）** 做 `matches_exact`：
+     - 手工 `Ctrl+V` / `Ctrl+C` / `Ctrl+X`：用户先松 Ctrl 后松 V（手指释放顺序差几毫秒很常见）时，`i.modifiers.command` 已变 false → 粘贴静默失效。
+     - `Win+V` 由 Windows Shell 占用打开历史浮层（这是系统预期行为，应用不该拦 `Win+V` 本身）；用户点选历史项后，系统把该历史项放回
+       剪贴板并向原窗口注入合成 `Ctrl+V`。若注入的 `Ctrl+V` 在 egui-winit 按下沿走了 `Paste` / `PasteImage` 而释放沿 `command` 状态丢失，
+       就出现「完全没反应」；若释放沿 `command` 仍为 true，则进入 `paste_at_pointer` → 落进根因 A 粘出旧画布图 → 表现为「`Win+V` 不起作用/粘不对」。
+
+3. **根因 C：系统剪贴板可读格式过窄**（解释部分来源粘出来报「剪贴板中无图片」）
+   - `file_io.rs:395` `paste_from_clipboard_as` 只尝试 `get_text()`（且只接受两列数值表格转图表，普通文字文本直接忽略）
+     和 `arboard.get_image()`。
+   - 核对本机 `arboard 3.7.0` 源码（`platform/windows.rs:625`）：`get_image()` 优先读 `"PNG"` 注册格式，
+     否则**只认 `CF_DIBV5`**——老式 `CF_DIB` / `CF_BITMAP`（不少 Win32 软件和截图工具只写这两种）直接报 `ContentNotAvailable`。
+   - 不支持 `CF_HDROP` 文件列表（在资源管理器里复制一个 `.jpg` 文件，剪贴板里是文件路径而非位图）：
+     `arboard 3.7` 已自带 `clipboard.get().file_list()`，可直接复用，无需自己解析 `DROPFILES` 结构。
+   - 顺带更正 F 批次背景注记中的说法：「资源管理器 Ctrl+V 存成 PNG 是系统固定行为」不严谨——资源管理器文件夹粘贴文件
+     需要 `CF_HDROP`。画布单图 `copy_pixmap_to_system_clipboard` 只写 PNG + CF_DIBV5，不写文件列表；而且它复制的是
+     **未裁剪、未翻转的原始 RGBA**，与画布上裁剪后的所见不一致。
+
+### 决策点（CB1–CB3 已拍板：2026-12-24 用户确认「CB2 文本分支一起做」，CB4 暂不捆绑）
+
+| # | 决策点 | 倾向方案 |
+|---|---|---|
+| CB1 | 内部缓冲 vs 系统剪贴板的优先级判据 | **剪贴板变更令牌（change token）比对**：Windows 用 `GetClipboardSequenceNumber()`（`user32.dll` 仅一个函数，直接写 5 行 `unsafe extern "system"` FFI 即可，**零新依赖**，不必引 `windows-sys`）；抽象 `fn clipboard_change_token() -> Option<u64>` 以便注入 mock 测试。本应用 `copy_selected` 写入系统剪贴板后记录当前 token（若只复制形状等不写系统剪贴板的内容，先记录复制时刻 token）。`Ctrl+V` / 右键粘贴时：① 当前系统 token == 记录 token（说明外部没动过剪贴板）→ 内部缓冲优先；② token 变了（外部复制过）→ **系统剪贴板优先**，系统剪贴板里无可粘贴内容时才回退内部缓冲。macOS 可后续映射 `NSPasteboard.changeCount`；取不到 token 的平台降级为 `Event::WindowFocused(false)` 失焦时清空内部缓冲。**单测更新**：原 `paste_at_pointer_uses_internal_clipboard_before_system_clipboard` 改为「token 未变时内部优先」，另加「token 已变时优先系统剪贴板」单测（token 函数与剪贴板读取抽参数/闭包注入，单测不碰真实系统剪贴板） |
+| CB2 | 系统剪贴板内容扩展顺序 | 粘贴系统剪贴板按以下顺序分流（抽成纯决策函数便于 L1/单测）：① 文件列表 `clipboard.get().file_list()` → 过滤图片扩展名 → 直接调现有 `start_import`（后台线程解码导入，保留原文件格式字节）；② `get_text()`：两列数值 → 维持图表浮层；非空普通文本 → 在鼠标画布位置创建自由文本 `Text` item（一条 undo）；③ 位图 `get_image()` → 现有后台编码管线；④ 都为空且内部缓冲非空 → 回退 `paste_internal`；⑤ 都空 → 报「剪贴板中无图片」（文案同步改 i18n 为「剪贴板中没有可粘贴的图片、文件或文本」，避免误导）。`CF_DIB` 兼容兜底作为可选项，除非实测常用软件缺 `CF_DIBV5` 再补，不预加复杂度 |
+| CB3 | `Ctrl+V` 触发通道统一（改为按下沿三态归一，**去掉旧的释放沿粘贴触发**） | 利用 egui-winit 每次 `Ctrl+V` 按下**恰好发出以下三者之一**的事实，在 `keymap` 内把 `Action::Paste` 的触发统一归一为按下沿三态：① `egui::Event::Paste(text)`（文本已给出，传给 CB2 文本分支）；② `egui::Event::PasteImage(img)`（位图已给出，直接进 CB2 编码管线，不必再 `arboard` 重读一次）；③ `Event::Key { pressed: true }` 且 **`Event::Key` 自带的 `modifiers`** 匹配 `command_only`（处理 `CF_HDROP` 文件列表 / 无图无文本时的内部缓冲与报错）。每次按下三种情况互斥、只命中一次 → 既不双重粘贴，也彻底摆脱释放沿全局 `i.modifiers` 竞态；右键菜单「粘贴」继续直调同一个 `paste_at_pointer` 决策函数。**严禁只加 `Event::PasteImage` 消费而保留原 `Action::Paste` 释放沿触发，否则会一次按键粘两份**。同时把 `keymap.rs` 其它 `on_release` 绑定（Copy/Cut）也改为读 `Event::Key` 事件自带 `modifiers`（修「先松 Ctrl 后松 C/X」失灵），并同步修正 `keymap.rs` 测试夹具（原先手动设 `i.modifiers` 而 `Event::Key.modifiers` 各写各的） |
+| CB4 | 复制单图与画布所见一致（可选，独立 commit） | `copy_pixmap_to_system_clipboard` 按当前 `crop` 裁出 UV 子区并应用 `flip` 后再 `set_image`（或写文件列表到临时文件，后者改动大不推荐）；不做就不动，单列避免 scope creep |
+
+- [ ] **CB-A 核心修复**：CB1（change token 仲裁）+ CB3（按下沿三态归一 + 事件自带 `modifiers`）+ CB2（文件列表 / 普通文本生成文本便签 / 位图分流）+ 更新与新增单测
+- [ ] **CB-B 人工复验（Win10 真机逐项确认）**：
+  1. 画布复制单图 → 浏览器右键复制另一张图 → 回画布 `Ctrl+V` 粘出**新图**；
+  2. 画布复制形状/多选元素 → 外部复制图片 → `Ctrl+V` 粘外部图片；
+  3. 画布复制形状 → 未做外部复制直接 `Ctrl+V` → 仍粘出形状副本（内部缓冲能力不退化）；
+  4. `Win+V` 历史里先后选不同图片项 → 画布分别粘出对应项；`Win+V` 选普通文本 → 生成文本便签；
+  5. 资源管理器选中 `.jpg`/`.png` 文件 `Ctrl+C` → 画布 `Ctrl+V` 作为图片导入；
+  6. 外部网页复制普通文字 → `Ctrl+V` 生成可编辑文本便签；
+  7. 故意「先松 Ctrl 后松 V」按 `Ctrl+V` 也能稳定触发粘贴；右键菜单「粘贴」与 `Ctrl+V` 行为一致。
+- [ ] **CB-C（可选，独立 `fix:` commit）**：CB4 复制单图按 crop/flip 裁出所见内容
+
+---
+
+## 代码审计问题修复（G 批次，2026-12-24 代码审计立项，G1 已拍板先修）
+
+> 审计基线：HEAD `d6e087b`，`cargo fmt --all --check` / `clippy -D warnings` / `cargo test --workspace`
+> （548 passed, 0 failed, 2 ignored）全绿，但缺少「GUI 打开 → 普通保存 → 重开」闭环测试。
+> **G1 是 P0 数据丢失问题，建议在 F-F 人工复验和任何新版本发布之前先修。**
+
+### G1（P0）：打开后普通 `Ctrl+S` 会误删 sqlar 图片字节（丢图/错图）
+
+- **现象**：打开已有 `.prz`（或只读跟随重载）后，不做图片改动只移动图形，按 `Ctrl+S` 保存；
+  若本次会话分配的运行时 `texture_id` 与磁盘 `sqlar.name` 没刚好对齐，重开文件后部分或全部图片消失/变灰块，甚至张冠李戴。
+- **根因链路（四环叠加）**：
+  1. `file_io.rs:90` `install_loaded_assets()`：为每个 Pixmap item 重新分配递增的 `new_id`（`self.next_texture_id`），
+     把 `item.kind.texture_id` 改成新运行时 id，并把字节存进 `image_data_cache[new_id]`；
+     `texture_id` 是持久化在 `items.data` JSON 里的字段（`prz.rs:237` 原样序列化 `item.kind`）。
+  2. `file_io.rs:155` `finish_load()`：清空 `dirty_images` 且不回填；`doc_sync.rs` 跟随重载同样清空 `dirty_images` 后重分配 id。
+  3. `file_io.rs:572` `start_save_common()`：普通保存（同路径）`full_save = false`，只收集 `dirty_images` 中的字节；
+     只移动图形不会让图片字节进 `dirty_images` → 发送的 `images` 为空。
+  4. `prz.rs:268-285` `save_scene_shared()`：写入引用新 `texture_id` 的 `items` 后，**删除所有不在 `live_textures` 里的
+     `sqlar` 行**（磁盘旧 `name` 因此全部被当孤儿删除），新 `texture_id` 又没被写入 → 悬空引用；
+     若新 id 恰好等于另一条旧 sqlar `name`，则指向了别的图。且发生删除后 `sqlar_deleted=true` → 触发第 313 行全库 `VACUUM`。
+- **为什么以前手工测试没炸**：新进程第一次打开无删图缺口的小工程时，`next_texture_id` 从 1 递增，恰好与旧 `sqlar` 编号
+  `"1","2"...` 一一对齐（侥幸相等）；一旦先导入过图再打开别的文件（`next_texture_id` 已变大）或历史上删过图（旧编号 `"1","3"`），就中招。
+  另存为、`.autosave`（路径不同 → `full_save=true`）与 MCP `save_path`（全量发字节）均不受影响。
+- **推荐修复方案（保存侧不变量兜底，小改且自愈）**：
+  - `start_save_common` 普通保存不再只传 `dirty` 的 `Arc` 进 map——改为把场景全部 Pixmap 的 `image_bytes`（`Arc<Vec<u8>>`）
+    **浅拷贝 Arc 指针**放进 map（只加引用计数、**不拷贝像素字节**，微秒级），连同 `dirty_ids: HashSet<String>` 一起传给后台保存。
+  - `save_scene_shared` 在事务内先 `SELECT name FROM sqlar` 取 `existing_names`（图片行数级，开销极小），写入某条 `sqlar`
+    的条件改为：**`dirty_ids.contains(name) || !existing_names.contains(name)`**；孤儿删除与 `live_textures` 逻辑不变。
+  - 这样保证一条硬不变量：**凡当前 `items` 引用的 `texture_id`，保存后 `sqlar` 里必有对应字节**，与前端如何重映射 id 解耦；
+    同时保留 F-A「不重写未变更图片字节、不克隆像素字节」的性能收益。`doc_sync` 重载后再保存同样被兜住。
+- **回归测试（必补）**：
+  - fileio 层单测：`save_scene_shared` 增量保存时，场景引用了一个磁盘 sqlar 不存在的 `texture_id` → 自动补写该图字节、不误删其它图。
+  - binary 层测试（`PReferZApp` 状态级）：构造 `next_texture_id` 已推进（如先导入再重开，或磁盘原 id 含跳号）的场景走
+    `install_loaded_assets` + 普通保存收集逻辑（抽纯函数便于不依赖线程断言 map 内容）→ 模拟重开 `load_scene` 校验每张图字节一致。
+  - 人工验证：造一个 `texture_id` 为 `1,3` 的 `.prz`（先放 3 张图删掉第 2 张保存）→ 重开 → 只移动一个形状 `Ctrl+S` → 再重开确认两张图都在。
+
+### 其余审计问题与修复建议（G2–G8）
+
+| # | 优先级 | 问题与代码证据 | 修复建议（倾向） |
+|---|---|---|---|
+| G2 | P1 | **同图多副本在保存重开后被拆成独立资产**：`install_loaded_assets`（`file_io.rs:98-138`）逐 item 发新 `new_id`，`decoded.remove(&key)` 只消费一次预解码结果，其余副本回退 **UI 线程同步 `image::load_from_memory` 解码**；`rgba_pixel_cache` 各存一份 `Vec<u8>`；下次全量保存时 sqlar 由 1 行膨胀成 N 行。局部变量 `id_remap` 只写不读（死状态） | `old_id -> new_id` 映射用 `HashMap` 复用（同一 `old_id` 共享同一个 `new_id`、同一份 `texture_cache` 句柄与 `image_data_cache`）；预解码结果也按新 id 缓存或共享 `Arc<Vec<u8>>`；`rgba_pixel_cache` 改 `HashMap<u64, Arc<Vec<u8>>>` 使多副本零拷贝共享；删掉无用的 `id_remap` 或真正用对。补「同 `old_id` 两 item 加载后共享 `new_id`」单测 |
+| G3 | P1 | **大图放大后模糊，plan F-B 承诺的「缩放时按需重建」未实现**：`MAX_DISPLAY_TEXTURE_DIM = 2048`（`mod.rs:1477`）在导入/打开时一次性把 >2048 的图降采样进 `texture_cache`，`render.rs` 每帧直接画这张固定纹理，任何缩放级别都不换高清图 | 保留 2048 预览纹理做快速浏览；当某 Pixmap 在屏幕上的显示尺寸（或 crop 对应区域）持续超过当前纹理分辨率 ×1.25 时，后台线程从原图重新采样（目标尺寸按屏幕像素 × device_pixel_ratio，封顶原图与上限如 4096）生成高清纹理替换 handle；加 ~150ms 防抖 + 每帧最多替换 1–2 张防卡顿，缩小回低倍率时可选择切回 2048 或保留最近高清图并设显存预算。人工复验「6000px 原图放大看笔触细节不糊、拖动缩放不掉帧」 |
+| G4 | P2 | **切灰度卡 UI 线程**：`render.rs` `ensure_grayscale_textures` 先 `rgba_pixel_cache.get(&tex_id).cloned()` 克隆全尺寸 RGBA，在 UI 线程逐像素算 BT.601，最后才在 `display_texture_handle` 里降采样到 2048 | 先按目标预览尺寸降采样（直接复用或先生成 ≤2048 缓冲）再算灰度（像素量降到 1/16 以下），或移到后台线程完成后上传；灰度纹理与彩色预览纹理尺寸保持一致 |
+| G5 | P2 | **裁剪后取色位置错误**：`pick_color_at`（`actions.rs:939-983`）按 `0..original_size` 检查范围并用 `local.x / ow` 直接索引全图 RGBA，没套 `crop` 的 UV 子矩形偏移（`render.rs` 渲染时用的是 `cx0 + u*(cx1-cx0)`），也未核对 flip 方向 | 改为与 `render.rs` mesh UV 完全相同的映射公式：先算局部归一比例 `(local.x / base_w, local.y / base_h)`，映射进 `[u_min,u_max]×[v_min,v_max]`，再乘 `rgba_size_cache` 宽高；核对 `local_to_canvas` 在 flip 下的局部坐标系约定并补「带 crop 的图取四角颜色」单测 |
+| G6 | P2 | **EXIF 方向与 ICC 色彩配置未处理**：所有解码走 `image::load_from_memory` / `image::open`，已核实 `image 0.25.10` 的 `ImageReader::decode()` → `from_decoder()` 不自动应用 EXIF orientation；也不做 ICC→sRGB 转换 → 手机竖拍 JPEG 横躺、广色域参考图颜色偏灰且吸色值不准 | 分两步独立 commit：① EXIF：导入/粘贴读原文件时用 `ImageReader` 读 `orientation()` 并 `apply_orientation` 旋转像素，**把旋转后的像素重编码入库字节**（保证存盘字节即所见朝向，重开/导出原格式一致；`original_size` 同步用旋转后宽高），补一个带 EXIF orientation=6 的最小 JPEG 测试样本；② ICC：评估纯 Rust `qcms`（无 C 依赖，需拍板新增依赖）把嵌入 profile 转 sRGB 后编码，暂不做可先记入风险 |
+| G7 | P2 | **Undo 栈无界囤图**：`session.rs:19` `UndoStack` 无条数/字节上限；`ReplacePixmapBytes`（`pixmap_convert.rs:13`）每条常驻新旧两份压缩字节 `Arc` | `UndoStack` 加默认容量上限（如 100 条，超出丢最老 undo；`redo` 栈相应截断）+ 对携带字节替换的命令暴露可选 `memory_weight() -> usize` 做总字节预算（如 512MB）；L1 单测覆盖超容量淘汰顺序 |
+| G8 | P3 | **保存边角与注释漂移**：`prz.rs:313` `VACUUM` 在 `tx.commit()` 之后执行，失败会把**已提交成功**的保存报成 `Err`（前端误报保存失败、脏标记保留）；孤儿检测 `live_textures` 用 `Vec::contains` 是 O(N²)；`prz.rs` 文档注释仍写「最后 VACUUM」；README 中英文主菜单仍写「导出 PNG/JPG」（F6 后已收敛为两项并支持 WebP/SVG）；AGENTS.md `.prz` 条目仍写旧名 `BeeFile::open()` | `VACUUM` 失败降级 `log::warn!` 不返回 `Err`（或单独提示「已保存但空间回收失败」）；`live_textures` 改 `HashSet<String>`；同步更新 `prz.rs` 注释、README 中英文案、AGENTS.md 的 `PrzFile::open()`；本地 `.issues/issues.md` #3/#5 勾选已完成（本次文档修改已顺带处理 `.issues`） |
+
+### 分批实施（每批独立 commit，与文档 commit 分开）
+
+- [ ] **G-P0**：修 G1（`save_scene_shared` 补写缺失 key + 两层回归测试）——最先做，小步独立 `fix(fileio):` commit
+- [ ] **CB**：CB 批次（剪贴板 CB-A）——与 G1 并列最高优先，独立 `fix:` commit
+- [ ] **G-IMG-1**：G2（副本共享 asset）+ G5（裁剪取色 UV 修正）——独立 `fix(pixmap):` commit
+- [ ] **G-IMG-2**：G3（预览纹理随放大按需高清重建）+ G4（灰度先缩后算）——独立 `fix(render):` 或 `perf(render):` commit
+- [ ] **G-REL**：G6 EXIF（先单独）→ G7 Undo 上限 + G8 边角清理——按项拆独立 commit
+- [ ] **人工复验清账**：完成 G1 + CB 修复并过人工复验后，连同原 F-F 清单一起勾销，再考虑发 v0.8.1
+
+---
+
+## 对标 BeeRef / PureRef / Excalidraw 功能增强建议（E 批次，2026-12-24 立项，待拍板）
+
+> **BeeRef 覆盖核对结论**：BeeRef 官网列出的全部核心功能（移动/缩放/旋转/裁剪/翻转、按宽/高/面积批量归一、
+> 横/竖/最优排列、文字便签、置顶 + 无边框悬浮）PReferZ 均已覆盖且超集。**功能本体无欠账，唯一硬伤是 `.bee` 旧档不能直接打开**。
+> 下面的 E1–E8 是已核对代码确认「当前未实现」的建议，不代表已承诺排期，等用户点菜后把选中项移入实施批次。
+
+| # | 建议项 | 价值与对标 | 现状 / 实现思路与工作量预估 |
+|---|---|---|---|
+| E1 | `.bee` 一次性只读导入器 | 让老 BeeRef 用户无损搬家（补 BeeRef 覆盖的唯一硬缺口） | ADR-0004 维持 `.prz` 唯一读写格式不变，只在打开对话框额外允许选 `.bee` 做**单向只读导入**：用 `SQLITE_OPEN_READ_ONLY` 读 BeeRef 9 列 items + transform 分列 + sqlar 图片，映射为 Pixmap/Text（忽略不支持的属性），导入后 `current_file = None` 要求另存为 `.prz`。L1 解析放 `preferz-fileio` 纯函数，配真实 `.bee` fixture 单测。工作量：中 |
+| E2 | 防误触锁定（锁定画布 / 锁定选中项） | 对标 PureRef 的 Lock；与已有「置顶 + 无边框 + 背景透明悬浮看图板」组合后刚需 | 画布锁（或锁选中 item）：锁定项跳过移动/缩放/旋转/删除/对齐修改，仍可选中查看、画布仍可平移缩放；HUD 加锁图标按钮（图标需核对思源黑体 cmap 有字形，如 🔒 在单色 emoji 字体里要实测）。工作量：小–中 |
+| E3 | `F11` 全屏 + 一键纯净视图 | PureRef 的 borderless/全屏看图、BeeRef 极简无干扰界面 | `F11` 在 `BindKey` 里存在但当前无 Action 绑定 → 新增 `Action::ToggleFullscreen` 发 `ViewportCommand::Fullscreen`；另加「纯净视图」开关一次隐藏主菜单、左右面板、顶部工具栏、左下 HUD 等全部 chrome（Esc / 再按快捷键退出），现有 `T`/`N` 只管单个面板保留不动。工作量：小 |
+| E4 | 自定义画布背景色 + 画布透明棋盘格 | 画师对色值依赖 18% 中性灰；透明 PNG 参考图需要棋盘格看 alpha 边缘（对标 PureRef 自定义底色） | 现状 `theme.canvas_bg(ctx)` 只随 Dark/Light 主题；设置面板加底色预设（18% 中性灰 `#808080`、深灰、白）+ 自定义取色与棋盘格开关，棋盘格 draw 纹理在导出对话框 `draw_checkerboard` 已有现成实现可提炼复用；导出合成图背景色规则保持不变。工作量：小 |
+| E5 | 取色器升级（复制 HEX/RGB + 色卡浮层） | 参考图取色后填进 PS/Blender 色值是核心动作；对标 PureRef 取色复制 | 现状 `pick_color_at` 只更新 `color_sample` 浮层不复制；补「点击采样后自动复制 `#RRGGBB` 到剪贴板（或按钮复制）+ 浮层显示 Hex 字符串与 RGB 数值」。全局屏幕取色（跨窗口吸色）需 Win32 屏幕 DC 截图，列为二期可选，不和画布取色混在一起。工作量：小（依赖 G5 先修裁剪取色偏移） |
+| E6 | 选区主色板提取 | 参考图 → 一键生成配色色板放画布旁，画手/设计常用 | 纯 L1 算法放 `preferz-core`（从 `rgba_pixel_cache` 抽样像素做中位切分或 k-means 取 Top-N 主色，零新依赖），UI 侧生成一排小矩形 Shape 色块（或带 Hex 文本）`AddItems` 一条 undo。工作量：中 |
+| E7 | 对象间拖拽对齐参考线 + 边缘/中心磁吸 | **Excalidraw 对齐手感中最核心、目前最显差距的一块** | 现状 `core/snap.rs` 只算线性对象端点吸附轮廓，`drag.rs` 只有 `line_snaps`，移动图片/形状时无对齐提示。在 core 新增 L1 planner：拖动时以选中项组 AABB 的 left/centerX/right、top/centerY/bottom 对比其它可见项（排除自身与组内/选中项），屏幕阈值如 6px 换算画布容差，求最小吸附位移与匹配参考线线段；`drag.rs` 移动预览接入位移并在 L3 画虚线（Shift 约束轴与正交吸附规则需先定优先级）。工作量：中–大 |
+| E8 | 非破坏亮度/对比度/饱和度调节（可选，后置） | 压淡参考图当底稿、看明暗大关系；对标 PureRef 图像调节方向 | 与现有 `grayscale` 一样只存参数到 `ItemKind::Pixmap`（`#[serde(default)]` 零迁移），参数化纹理缓存（key 含亮度/对比度/饱和度哈希或只生成当前参数纹理）；排在后面不抢 P0/P1 资源。工作量：中 |
+
+**E 批次建议点菜顺序（供拍板参考）**：`E3 全屏/纯净` + `E4 背景色/棋盘格` + `E2 防误触锁定`（都很小，可直接合成一个「悬浮看图体验包」独立 `feat:` 批次）→ `E7 拖拽对齐参考线`（画布手感收益最大）→ `E5 取色复制` → `E1 .bee 导入` → `E6 色板` → `E8 调色`。
+
+---
+
 ## 远期 / 未决
 
 > 详细记录在本地 `.issues/issues.md`（gitignore 排除、不入库）。
