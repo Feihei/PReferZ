@@ -193,8 +193,8 @@
 | CB3 | `Ctrl+V` 触发通道统一（改为按下沿三态归一，**去掉旧的释放沿粘贴触发**） | 利用 egui-winit 每次 `Ctrl+V` 按下**恰好发出以下三者之一**的事实，在 `keymap` 内把 `Action::Paste` 的触发统一归一为按下沿三态：① `egui::Event::Paste(text)`（文本已给出，传给 CB2 文本分支）；② `egui::Event::PasteImage(img)`（位图已给出，直接进 CB2 编码管线，不必再 `arboard` 重读一次）；③ `Event::Key { pressed: true }` 且 **`Event::Key` 自带的 `modifiers`** 匹配 `command_only`（处理 `CF_HDROP` 文件列表 / 无图无文本时的内部缓冲与报错）。每次按下三种情况互斥、只命中一次 → 既不双重粘贴，也彻底摆脱释放沿全局 `i.modifiers` 竞态；右键菜单「粘贴」继续直调同一个 `paste_at_pointer` 决策函数。**严禁只加 `Event::PasteImage` 消费而保留原 `Action::Paste` 释放沿触发，否则会一次按键粘两份**。同时把 `keymap.rs` 其它 `on_release` 绑定（Copy/Cut）也改为读 `Event::Key` 事件自带 `modifiers`（修「先松 Ctrl 后松 C/X」失灵），并同步修正 `keymap.rs` 测试夹具（原先手动设 `i.modifiers` 而 `Event::Key.modifiers` 各写各的） |
 | CB4 | 复制单图与画布所见一致（可选，独立 commit） | `copy_pixmap_to_system_clipboard` 按当前 `crop` 裁出 UV 子区并应用 `flip` 后再 `set_image`（或写文件列表到临时文件，后者改动大不推荐）；不做就不动，单列避免 scope creep |
 
-- [x] **CB-A 核心修复**（`0e844de`，2026-12-24 交付，待 CB-B 人工复验）：CB1（change token 仲裁）+ CB3（按下沿三态归一 + 事件自带 `modifiers` + **文件列表/空剪贴板按下沿无事件时的释放沿兜底**——实现时核实 egui-winit 在 `get_text` 非空文本与 `get_image` 均失败时按下沿直接 `return` 不发任何事件，故补 `press_consumed` 状态防双粘）+ CB2（文件列表 / 普通文本生成文本便签 / 位图分流）+ 更新与新增单测
-- [ ] **CB-B 人工复验（Win10 真机逐项确认）**：
+- [x] **CB-A 核心修复**（`0e844de`，2026-12-24 交付；2026-12-24 人工复验通过）：CB1（change token 仲裁）+ CB3（按下沿三态归一 + 事件自带 `modifiers` + **文件列表/空剪贴板按下沿无事件时的释放沿兜底**——实现时核实 egui-winit 在 `get_text` 非空文本与 `get_image` 均失败时按下沿直接 `return` 不发任何事件，故补 `press_consumed` 状态防双粘）+ CB2（文件列表 / 普通文本生成文本便签 / 位图分流）+ 更新与新增单测
+- [x] **CB-B 人工复验（Win10 真机逐项确认，2026-12-24 通过）**：
   1. 画布复制单图 → 浏览器右键复制另一张图 → 回画布 `Ctrl+V` 粘出**新图**；
   2. 画布复制形状/多选元素 → 外部复制图片 → `Ctrl+V` 粘外部图片；
   3. 画布复制形状 → 未做外部复制直接 `Ctrl+V` → 仍粘出形状副本（内部缓冲能力不退化）；
@@ -202,7 +202,7 @@
   5. 资源管理器选中 `.jpg`/`.png` 文件 `Ctrl+C` → 画布 `Ctrl+V` 作为图片导入；
   6. 外部网页复制普通文字 → `Ctrl+V` 生成可编辑文本便签；
   7. 故意「先松 Ctrl 后松 V」按 `Ctrl+V` 也能稳定触发粘贴；右键菜单「粘贴」与 `Ctrl+V` 行为一致。
-  - 复验反馈跟进（2026-12-24，`1d09d88`）：真机发现「复制画布内元素后**第一次** `Win+V` 选图片仍粘旧画布元素，外部复制后及后续 `Win+V` 全部正常」。根因是 `GetClipboardSequenceNumber` 对**延迟渲染**（`SetClipboardData` 传 NULL，Win+V 历史面板 OLE 回写即用此机制）在数据被实际读取渲染前**不递增序号**；注入的 `Ctrl+V` 到达时序号未变 → 误判 `InternalFirst` → 直接粘内部缓冲且不读系统剪贴板，序号始终不涨。修法：令牌扩展为 `(seq, WM_CLIPBOARDUPDATE 计数)`——本线程 `HWND_MESSAGE` 消息专用窗口（`"Static"` 预定义类，零新依赖、零额外线程）+ `AddClipboardFormatListener`，每次取令牌前 `PeekMessageW` 同步排空本窗口通知计数（自写剪贴板通知也在采样时计入，不会跨帧误判）。单测补「`seq` 不变但 `updates` 递增 → 系统优先」与纯投递消息计数测试。**待用户复验「画布复制后立刻第一次 `Win+V` 选图片」**。
+  - 复验反馈跟进（2026-12-24，`1d09d88`）：真机发现「复制画布内元素后**第一次** `Win+V` 选图片仍粘旧画布元素，外部复制后及后续 `Win+V` 全部正常」。根因是 `GetClipboardSequenceNumber` 对**延迟渲染**（`SetClipboardData` 传 NULL，Win+V 历史面板 OLE 回写即用此机制）在数据被实际读取渲染前**不递增序号**；注入的 `Ctrl+V` 到达时序号未变 → 误判 `InternalFirst` → 直接粘内部缓冲且不读系统剪贴板，序号始终不涨。修法：令牌扩展为 `(seq, WM_CLIPBOARDUPDATE 计数)`——本线程 `HWND_MESSAGE` 消息专用窗口（`"Static"` 预定义类，零新依赖、零额外线程）+ `AddClipboardFormatListener`，每次取令牌前 `PeekMessageW` 同步排空本窗口通知计数（自写剪贴板通知也在采样时计入，不会跨帧误判）。单测补「`seq` 不变但 `updates` 递增 → 系统优先」与纯投递消息计数测试；2026-12-24 用户复验「画布复制后立刻第一次 `Win+V` 选图片」通过。
 - [ ] **CB-C（可选，独立 `fix:` commit）**：CB4 复制单图按 crop/flip 裁出所见内容
 
 ---
@@ -257,12 +257,12 @@
 
 ### 分批实施（每批独立 commit，与文档 commit 分开）
 
-- [x] **G-P0**：修 G1（`57d05b5`；根因侧修法：`install_loaded_assets` 保留磁盘 `texture_id` 只推进 `next_texture_id` 水位线 + 副本共享装载 + `collect_save_images` 纯函数与闭环测试，无需改 fileio 增量 API）——已完成，待人工复验
-- [x] **CB**：CB 批次（剪贴板 CB-A，`0e844de`）——已完成，待 CB-B 人工复验
+- [x] **G-P0**：修 G1（`57d05b5`；根因侧修法：`install_loaded_assets` 保留磁盘 `texture_id` 只推进 `next_texture_id` 水位线 + 副本共享装载 + `collect_save_images` 纯函数与闭环测试，无需改 fileio 增量 API）——已完成，2026-12-24 人工复验通过
+- [x] **CB**：CB 批次（剪贴板 CB-A，`0e844de` + 延迟渲染跟进 `1d09d88`）——已完成，2026-12-24 人工复验通过
 - [ ] **G-IMG-1**：G2（副本共享 asset）+ G5（裁剪取色 UV 修正）——独立 `fix(pixmap):` commit
 - [ ] **G-IMG-2**：G3（预览纹理随放大按需高清重建）+ G4（灰度先缩后算）——独立 `fix(render):` 或 `perf(render):` commit
 - [ ] **G-REL**：G6 EXIF（先单独）→ G7 Undo 上限 + G8 边角清理——按项拆独立 commit
-- [ ] **人工复验清账**：完成 G1 + CB 修复并过人工复验后，连同原 F-F 清单一起勾销，再考虑发 v0.8.1
+- [x] **G1 + CB 人工复验清账**（2026-12-24 通过）：G1 手测、CB-B 7 项、首次 `Win+V` 延迟渲染跟进全部通过；原 F-F 清单仍待复验（未在此次范围内勾销），完成 F-F 后再考虑发 v0.8.1
 
 ---
 

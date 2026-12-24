@@ -2520,7 +2520,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 
 ## 保存丢图 P0 与剪贴板粘贴修复（2026-12-24，`57d05b5`、`0e844de`）
 
-> 规划与根因证据见 `plan.md` §G1、§CB 批次（规划文档 `6fffdef` 先行入库）。人工复验（G1 手测 + CB-B 7 项）待做。
+> 规划与根因证据见 `plan.md` §G1、§CB 批次（规划文档 `6fffdef` 先行入库）。**已人工复验**（2026-12-24，Feihei）：G1 手测 + CB-B 7 项 + 首次 `Win+V` 延迟渲染跟进（`1d09d88`）全部通过。
 
 - **G1（`57d05b5`，P0 普通保存丢图/错图）**：`install_loaded_assets` 不再为加载项重分配递增运行时 `texture_id`（原实现与 `99ba2bd` dirty-only 增量保存叠加时，重映射后的 id 与磁盘 `sqlar.name` 错位，导致原图行被当孤儿删除或撞号张冠李戴），改为**保留磁盘 `texture_id`（即 `sqlar.name` 键）**、只把 `next_texture_id` 水位线推进到已用最大值之后；同一 `texture_id` 的副本只解码上传一次、共享缓存（顺带消除 G2 在加载时的副本拆分）。抽 `collect_save_images` 纯函数。回归测试覆盖：跳号 `1,3` + 水位线冲突 + 副本共享装载、「打开→只移动图形普通增量保存→重开」字节一致与无孤儿、同会话后续导入新图再增量保存新旧图完好。
 - **CB1 内部缓冲 vs 系统剪贴板仲裁**：新增零依赖 `clipboard_token.rs`（Windows FFI `GetClipboardSequenceNumber`）；`copy_selected` 在写系统剪贴板之后记录序号 `clipboard_token_at_copy`。粘贴时序号未变 → 内部缓冲优先；序号已变（外部复制过）→ 系统剪贴板优先，系统无可粘贴内容再回退内部缓冲。不支持序号的平台降级为 `WindowFocused(false)` 清空内部缓冲。右键菜单「粘贴」与 `Ctrl+V` 同一入口同一仲裁。
@@ -2528,4 +2528,4 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **CB2 系统剪贴板格式扩展**：按 ① 文件列表（`clipboard.get().file_list()` 过滤图片扩展名 → `pending_import` 逆序入队保持正序后台导入）→ ② 文本（两列数值维持图表浮层；非空普通文本在鼠标处生成默认风格自由 `Text` item，一条 undo，自动转 `\r\n`、去末尾换行、选中并标脏）→ ③ 位图（默认 PNG 后台编码；`PasteImage` 事件自带像素经 `to_srgba_unmultiplied` 直接入编码管线不重复读剪贴板）。两空且内部回退也失败时弹新文案 `FlashNoClipboardContent`（中英双语）。`Ctrl+Alt+C`「粘贴为」保持原语义不变。
 - **测试与门禁**：新增 keymap 三态/防双粘/事件 modifiers 测试、token 优先级纯函数测试、内部优先/系统优先/系统空回退/纯文本便签 undo 测试；`cargo fmt --all --check`、`clippy -D warnings`、`cargo test --workspace` 全绿。
 - **CB4（复制单图按 crop/flip 裁出所见像素）**：仍为可选项未做，独立 commit 候选。
-- **CB 跟进：`Win+V` 首次粘贴延迟渲染漏判（`1d09d88`）**：真机复验其余项均通过，仅「画布内复制后第一次 `Win+V` 选图片仍粘原画布元素，外部复制后及后续全部正常」。根因：`GetClipboardSequenceNumber` 对延迟渲染剪贴板在数据实际渲染前不递增（微软官方文档 Remarks），`Win+V` 历史面板选条回写即延迟渲染，导致按下/释放粘贴时序号仍等于内部复制时序号，内部缓冲先赢且不再读取系统剪贴板（不触发渲染），后续外部普通复制递增序号后即恢复。修复：`clipboard_token.rs` 变更令牌改为 `(seq, WM_CLIPBOARDUPDATE 累计次数)`，用本线程 `HWND_MESSAGE`（`"Static"` 系统预定义类）+ `AddClipboardFormatListener` 在每次采样时 `PeekMessageW` 同步排空计数——延迟渲染在 `SetClipboardData(NULL)` 瞬间即广播该消息，无需后台线程、无跨线程自写竞态。
+- **CB 跟进：`Win+V` 首次粘贴延迟渲染漏判（`1d09d88`）**：真机复验其余项均通过，仅「画布内复制后第一次 `Win+V` 选图片仍粘原画布元素，外部复制后及后续全部正常」。根因：`GetClipboardSequenceNumber` 对延迟渲染剪贴板在数据实际渲染前不递增（微软官方文档 Remarks），`Win+V` 历史面板选条回写即延迟渲染，导致按下/释放粘贴时序号仍等于内部复制时序号，内部缓冲先赢且不再读取系统剪贴板（不触发渲染），后续外部普通复制递增序号后即恢复。修复：`clipboard_token.rs` 变更令牌改为 `(seq, WM_CLIPBOARDUPDATE 累计次数)`，用本线程 `HWND_MESSAGE`（`"Static"` 系统预定义类）+ `AddClipboardFormatListener` 在每次采样时 `PeekMessageW` 同步排空计数——延迟渲染在 `SetClipboardData(NULL)` 瞬间即广播该消息，无需后台线程、无跨线程自写竞态；2026-12-24 复验通过。
