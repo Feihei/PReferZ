@@ -6,6 +6,7 @@
 //! 像素按原格式重编码入库字节**（新编码不带 EXIF 方向标记），使：
 //! - 存进 `.prz` `sqlar` 的字节即所见朝向，重开解码、`install_loaded_assets` 宽高、`original_size` 一致；
 //! - 「原格式」目录导出写出的文件本身就是正立像素（查看器不会因 EXIF 再转一次或横躺）。
+//!
 //! 方向为默认（`NoTransforms`）时保留原始字节不重编码（零额外损失、零耗时）。
 
 use image::metadata::Orientation;
