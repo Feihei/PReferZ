@@ -49,7 +49,7 @@ You never need the association to open a project: drag the file onto the window,
 - Images: import (drag & drop / file dialog / paste), crop, rotate & scale handles, opacity, grayscale, eyedropper
 - Hand-drawn-style shapes: rectangle / ellipse / diamond / line / arrow / polygon / frame, hachure & semi-transparent fills, sloppiness levels, line endpoints snap to shape edges
 - Freehand ink with velocity-tapered strokes (Catmull-Rom smoothing)
-- Top-left main menu for document / app actions (new, open, save, save as, load image, export PNG/JPG, Mermaid, present, settings, About with manual update check, exit); context menus stay focused on the element or canvas under the cursor
+- Top-left main menu for document / app actions (new, open, save, save as, load image, export selection as PNG/JPG/WebP/SVG or clipboard and export images to a folder, Mermaid, present, settings, About with manual update check, exit); context menus stay focused on the element or canvas under the cursor
 - Multi-window protection: the first window to open a `.prz` holds write access; later windows open read-only (local edits allowed, saving is intercepted with Save As / Discard / Re-check) and follow disk changes automatically; saving also detects external modifications (overwrite / save as / discard & reload)
 - Text notes — standalone or bound to shapes; font size is the single size source (dragging a free-text handle scales the font, no stretch or mirror); free text rotates with its transform; sans + handwriting fonts, H/V alignment
 - Flowcharts: `Ctrl+Arrows` clones a connected node, `Alt+Arrows` navigates along connections; import mermaid flowcharts from the top-left menu
@@ -155,7 +155,7 @@ PReferZ 不写注册表、也不注册 LaunchServices，所以 `.prz` **不会**
 - 图片：导入（拖放 / 对话框 / 粘贴）、裁剪、旋转与缩放手柄、不透明度、灰度、取色器
 - 手绘风图形：矩形 / 椭圆 / 菱形 / 直线 / 箭头 / 多边形 / 画框，斜线填充与半透明填充，手绘档位，线段端点吸附图形边缘
 - 徒手笔迹：按运笔速度锥形变宽（Catmull-Rom 平滑）
-- 左上角主菜单收纳文档 / 应用级操作（新建、打开、保存、另存为、载入图片、导出 PNG/JPG、Mermaid、演示、设置、关于与检查更新、退出）；右键菜单只保留与当前元素或画布相关的操作
+- 左上角主菜单收纳文档 / 应用级操作（新建、打开、保存、另存为、载入图片、导出当前选择为 PNG/JPG/WebP/SVG 或复制剪贴板、导出图片到目录、Mermaid、演示、设置、关于与检查更新、退出）；右键菜单只保留与当前元素或画布相关的操作
 - 多窗口保护：先打开 `.prz` 的窗口持有写权；后打开的窗口以只读方式启动（可本地编辑，但保存会被拦截，可选另存为 / 放弃改动 / 重新检测）并自动跟随磁盘变化；保存前还会检测外部修改（覆盖保存 / 另存为 / 放弃并重载）
 - 文本便签：独立或绑定图形；字号是唯一尺寸来源（拖动自由文本手柄等比改字号，不拉伸不镜像）；自由文本随对象一起旋转；黑体 + 手写体，水平/垂直对齐
 - 流程图：`Ctrl+方向` 克隆连接节点、`Alt+方向` 沿连接导航；左上角菜单导入 mermaid 流程图

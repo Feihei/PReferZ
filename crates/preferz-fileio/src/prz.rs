@@ -199,7 +199,8 @@ impl PrzFile {
     /// - `viewport`: 视口状态，写入 metadata 表。
     ///
     /// 策略：事务内全量替换 items + 增量同步 sqlar（仅写入 images 中提供的条目），
-    /// 删除场景中已不存在的 Pixmap texture_id 对应的 sqlar 条目，最后 VACUUM。
+    /// 删除场景中已不存在的 Pixmap texture_id 对应的 sqlar 条目；仅在有删除时于
+    /// commit 后尝试 VACUUM（VACUUM 失败降级为警告，不影响已提交的成功保存）。
     pub fn save_scene(
         &mut self,
         scene: &Scene,
@@ -228,7 +229,7 @@ impl PrzFile {
         let mut sqlar_deleted = false;
         let tx = self.connection.transaction()?;
 
-        // 1) 全量替换 items：先清空再插入（MVP 简化实现，配合 VACUUM 收缩空间）
+        // 1) 全量替换 items：先清空再插入
         tx.execute("DELETE FROM items", [])?;
 
         {
@@ -249,10 +250,10 @@ impl PrzFile {
         }
 
         // 2) 收集场景中所有 Pixmap 的 texture_id（字符串），用于清理孤儿 sqlar 条目
-        let mut live_textures: Vec<String> = Vec::new();
+        let mut live_textures: std::collections::HashSet<String> = std::collections::HashSet::new();
         for item in &scene.items {
             if let ItemKind::Pixmap { texture_id, .. } = &item.kind {
-                live_textures.push(texture_id.to_string());
+                live_textures.insert(texture_id.to_string());
             }
         }
 
@@ -309,8 +310,12 @@ impl PrzFile {
 
         // 6) 仅在确实删除了 sqlar 条目时才 VACUUM 收缩空间（事务外执行）：
         //    无条件 VACUUM 会把整库重写一遍，是每次保存慢的主因之一。
+        //    VACUUM 在 commit 之后执行，失败只代表空间未回收、数据已落盘成功，
+        //    降级为 log::warn! 而不返回 Err（G8：避免前端误报保存失败并保留脏标记）。
         if sqlar_deleted {
-            self.connection.execute("VACUUM", [])?;
+            if let Err(e) = self.connection.execute("VACUUM", []) {
+                log::warn!("保存已提交，但 VACUUM 空间回收失败（不影响数据）: {e}");
+            }
         }
         Ok(())
     }
