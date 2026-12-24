@@ -75,6 +75,7 @@ mod drag;
 mod export_dialog;
 mod file_io;
 mod link;
+mod lod;
 mod mcp_serve;
 mod offscreen;
 mod pixmap_convert;
@@ -381,6 +382,8 @@ pub struct PReferZApp {
     texture_cache: HashMap<u64, egui::TextureHandle>,
     /// 灰度纹理缓存（懒生成）。grayscale=true Pixmap 渲染时用此处的纹理
     grayscale_texture_cache: HashMap<u64, egui::TextureHandle>,
+    /// G3 高清纹理 LOD 状态（放大超预览分辨率时后台重采样高清句柄，不改动 `texture_cache` 预览句柄）
+    lod: lod::DisplayLodState,
     /// 原始图片字节缓存（texture_id 原始文件字节），保存时写 sqlar。
     /// `Arc<Mutex<..>>` 共享：保存时不再逐张 clone 图片字节进后台线程，
     /// 且批量格式转换命令（undo 栈内）可原地替换/恢复字节。
@@ -1047,6 +1050,7 @@ impl PReferZApp {
             context_menu_pos: egui::Pos2::ZERO,
             texture_cache: HashMap::new(),
             grayscale_texture_cache: HashMap::new(),
+            lod: lod::DisplayLodState::default(),
             image_data_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             dirty_images: HashSet::new(),
             pending_saved_images: HashSet::new(),
@@ -1509,12 +1513,34 @@ pub(crate) fn display_texture_handle(
     ctx.load_texture(name, ci, Default::default())
 }
 
-/// 面积平均降采样（BT.601 无关，直通 RGBA 四通道均值）。输出尺寸按最长边
-/// 缩到 `max_dim`，源像素恰好各被访问一次。
-pub(crate) fn downsample_rgba(rgba: &[u8], w: u32, h: u32, max_dim: u32) -> (u32, u32, Vec<u8>) {
+/// 预览纹理目标尺寸：最长边缩到 `max_dim`（小图保持原尺寸），与 `downsample_rgba` 输出一致。
+pub(crate) fn preview_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return (w, h);
+    }
     let scale = max_dim as f64 / w.max(h) as f64;
     let nw = ((w as f64 * scale).round() as u32).clamp(1, w);
     let nh = ((h as f64 * scale).round() as u32).clamp(1, h);
+    (nw, nh)
+}
+
+/// G4 灰度预览缓冲：先面积平均降采样到预览尺寸，再原地转 BT.601 灰度。
+/// 输出尺寸与彩色预览纹理一致，像素处理量降至全尺寸 `(max_dim/max(w,h))²`。
+pub(crate) fn grayscale_preview_rgba(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    max_dim: u32,
+) -> (u32, u32, Vec<u8>) {
+    let (nw, nh, mut px) = downsample_rgba(rgba, w, h, max_dim);
+    offscreen::grayscale_rgba(&mut px);
+    (nw, nh, px)
+}
+
+/// 面积平均降采样（BT.601 无关，直通 RGBA 四通道均值）。输出尺寸按最长边
+/// 缩到 `max_dim`，源像素恰好各被访问一次。
+pub(crate) fn downsample_rgba(rgba: &[u8], w: u32, h: u32, max_dim: u32) -> (u32, u32, Vec<u8>) {
+    let (nw, nh) = preview_dims(w, h, max_dim);
     let mut out = vec![0u8; (nw as usize) * (nh as usize) * 4];
     for dy in 0..nh {
         let y0 = (dy as u64 * h as u64 / nh as u64) as usize;
@@ -1730,6 +1756,8 @@ impl eframe::App for PReferZApp {
 
         // 懒重建缺失纹理：undo 恢复 / 共享纹理删除后兜底（修 .issues #1 灰方块）。
         self.ensure_pixmap_textures(ctx);
+        // G3 高清纹理 LOD：缩放静止后按需后台重采样、低倍率回退预览、显存预算淘汰。
+        self.tick_display_texture_lod(ctx);
 
         // 处理欢迎页最近文件点击
         if let Some(path) = self.pending_open_recent.take() {
@@ -6811,6 +6839,35 @@ mod tests {
 #[cfg(test)]
 mod image_perf_tests {
     use super::*;
+
+    #[test]
+    fn grayscale_preview_rgba_matches_preview_dims_and_bt601() {
+        // 8×4 纯红 + 右侧半幅纯蓝：灰度先在预览尺寸算，尺寸与 preview_dims / downsample_rgba 完全一致
+        let (w, h) = (8u32, 4u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if x < 4 {
+                    rgba.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    rgba.extend_from_slice(&[0, 0, 255, 255]);
+                }
+                let _ = y;
+            }
+        }
+        let (nw, nh, out) = grayscale_preview_rgba(&rgba, w, h, 4);
+        assert_eq!((nw, nh), preview_dims(w, h, 4));
+        assert_eq!((nw, nh), (4, 2));
+        assert_eq!(out.len(), (nw * nh * 4) as usize);
+        // 左半：纯红 lum = 0.299*255 = 76.245 → 76；右半：纯蓝 lum = 0.114*255 = 29.07 → 29
+        assert_eq!(&out[0..4], &[76, 76, 76, 255]);
+        let last_row_right = ((nh as usize - 1) * nw as usize + nw as usize - 1) * 4;
+        assert_eq!(&out[last_row_right..last_row_right + 4], &[29, 29, 29, 255]);
+        // 小图不放大：2×2 保持 2×2
+        let small = [10u8, 20, 30, 255].repeat(4);
+        let (sw, sh, _) = grayscale_preview_rgba(&small, 2, 2, 2048);
+        assert_eq!((sw, sh), (2, 2));
+    }
 
     #[test]
     fn downsample_rgba_uniform_keeps_color_and_shrinks() {

@@ -265,7 +265,7 @@ impl PReferZApp {
                         .get(&tex_id)
                         .or_else(|| self.texture_cache.get(&tex_id))
                 } else {
-                    self.texture_cache.get(&tex_id)
+                    self.display_texture_for_pixmap(tex_id)
                 };
                 if let Some(handle) = handle {
                     let (u_min, u_max, v_min, v_max) = if let Some(c) = crop {
@@ -676,7 +676,7 @@ impl PReferZApp {
                             .get(&tex_id)
                             .or_else(|| self.texture_cache.get(&tex_id))
                     } else {
-                        self.texture_cache.get(&tex_id)
+                        self.display_texture_for_pixmap(tex_id)
                     };
                     if let Some(handle) = handle_opt {
                         // UV 计算说明                        // - flip local_to_canvas 的几何翻转实现（canvas_corners flip 后位置交换）                        //   因此 mesh quad screen_corners 即可呈现镜像，UV 不再翻转                        //   否则会与几何翻转抵消，导flip 后图片看起来不变                        // - crop 通过 UV 子矩形采样（item 局部空间，未应flip），
@@ -908,46 +908,31 @@ impl PReferZApp {
 
     /// 懒生成所grayscale=true Pixmap 灰度纹理（spec §2.2 灰度）    /// 使用 ITU-R BT.601 亮度系数：Y = 0.299R + 0.587G + 0.114B（不引入 palette crate）
     pub(crate) fn ensure_grayscale_textures(&mut self, ctx: &egui::Context) {
-        // 收集需要生成的 (texture_id, original_size) 列表
+        // 收集需要生成的 (texture_id, 原图尺寸) 列表（尺寸以像素缓冲缓存为准）
         let mut to_generate: Vec<(u64, (u32, u32))> = Vec::new();
         for item in &self.session.scene.items {
             if let ItemKind::Pixmap {
                 texture_id,
-                original_size,
                 grayscale,
                 ..
             } = &item.kind
             {
                 if *grayscale && !self.grayscale_texture_cache.contains_key(texture_id) {
-                    to_generate.push((*texture_id, *original_size));
+                    if let Some(dims) = self.rgba_size_cache.get(texture_id).copied() {
+                        to_generate.push((*texture_id, dims));
+                    }
                 }
             }
         }
         for (tex_id, (w, h)) in to_generate {
-            let rgba = match self.rgba_pixel_cache.get(&tex_id).cloned() {
-                Some(b) => b,
-                None => continue,
+            // 先克隆 Arc（零拷贝）再只读借用降采样到预览尺寸，避免克隆全尺寸 Vec 再算灰度
+            let Some(rgba) = self.rgba_pixel_cache.get(&tex_id).cloned() else {
+                continue;
             };
-            let mut gray = rgba.as_ref().clone();
-            for chunk in gray.chunks_mut(4) {
-                let r = chunk[0] as f32;
-                let g = chunk[1] as f32;
-                let b = chunk[2] as f32;
-                let lum = (0.299 * r + 0.587 * g + 0.114 * b)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                chunk[0] = lum;
-                chunk[1] = lum;
-                chunk[2] = lum;
-            }
-            let handle = display_texture_handle(
-                ctx,
-                format!("img_gray_{}", tex_id),
-                &gray,
-                w,
-                h,
-                MAX_DISPLAY_TEXTURE_DIM,
-            );
+            let (nw, nh, gray) =
+                super::grayscale_preview_rgba(rgba.as_slice(), w, h, MAX_DISPLAY_TEXTURE_DIM);
+            let ci = egui::ColorImage::from_rgba_unmultiplied([nw as usize, nh as usize], &gray);
+            let handle = ctx.load_texture(format!("img_gray_{}", tex_id), ci, Default::default());
             self.grayscale_texture_cache.insert(tex_id, handle);
         }
     }

@@ -225,6 +225,7 @@ impl PReferZApp {
                 // 清空当前状态（纹理/字节缓存/undo 栈）
                 self.texture_cache.clear();
                 self.grayscale_texture_cache.clear();
+                self.clear_lod_textures();
                 self.clear_image_bytes();
                 self.dirty_images.clear();
                 self.pending_saved_images.clear();
@@ -381,6 +382,7 @@ impl PReferZApp {
         self.session.scene = Scene::new();
         self.texture_cache.clear();
         self.grayscale_texture_cache.clear();
+        self.clear_lod_textures();
         self.clear_image_bytes();
         self.dirty_images.clear();
         self.pending_saved_images.clear();

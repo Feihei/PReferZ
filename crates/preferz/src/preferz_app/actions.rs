@@ -72,6 +72,7 @@ impl PReferZApp {
             if !still_used {
                 self.texture_cache.remove(&tid);
                 self.grayscale_texture_cache.remove(&tid);
+                self.remove_lod_texture(tid);
             }
         }
     }

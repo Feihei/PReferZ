@@ -179,6 +179,7 @@ impl PReferZApp {
                 // 清空纹理/字节缓存与 undo 栈（重载不可撤销，历史作废）
                 self.texture_cache.clear();
                 self.grayscale_texture_cache.clear();
+                self.clear_lod_textures();
                 self.clear_image_bytes();
                 self.dirty_images.clear();
                 self.pending_saved_images.clear();
