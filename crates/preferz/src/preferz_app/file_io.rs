@@ -28,6 +28,31 @@ pub(crate) fn has_extension(path: &Path, ext: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
+/// 收集本次保存需发送给后台的图片字节与待清脏 id（纯函数，便于单测直接断言保存
+/// 负载而无需起后台线程）：普通增量保存只发 `dirty_images` 命中的条目，其余 sqlar
+/// 行由 `save_scene_shared` 原样保留；全量保存（另存为 / 自动保存）发全部引用图。
+pub(crate) fn collect_save_images(
+    scene: &Scene,
+    full_save: bool,
+    dirty_images: &HashSet<u64>,
+    mut bytes_of: impl FnMut(u64) -> Option<std::sync::Arc<Vec<u8>>>,
+) -> (HashMap<String, std::sync::Arc<Vec<u8>>>, HashSet<u64>) {
+    let mut sent_ids: HashSet<u64> = HashSet::new();
+    let mut images: HashMap<String, std::sync::Arc<Vec<u8>>> = HashMap::new();
+    for item in &scene.items {
+        if let ItemKind::Pixmap { texture_id, .. } = &item.kind {
+            if !full_save && !dirty_images.contains(texture_id) {
+                continue;
+            }
+            if let Some(bytes) = bytes_of(*texture_id) {
+                images.insert(texture_id.to_string(), bytes);
+                sent_ids.insert(*texture_id);
+            }
+        }
+    }
+    (images, sent_ids)
+}
+
 impl PReferZApp {
     pub(crate) fn finish_import(&mut self, ctx: &egui::Context, outcome: ImportOutcome) {
         if let Some(e) = outcome.error {
@@ -83,10 +108,13 @@ impl PReferZApp {
         ctx.request_repaint();
     }
 
-    /// 加载结果的公共收尾（plan #25 从 finish_load 抽出）：为场景里的
-    /// Pixmap 重新分配 texture_id、按 sqlar 图片字节解码上传纹理并填充
-    /// 四张缓存（color/bytes/rgba/size）。文件打开（finish_load）与内嵌
-    /// 帮助文档（load_embedded_help）共用；解码失败的条目留日志跳过。
+    /// 加载结果的公共收尾（plan #25 从 finish_load 抽出）：保留 Pixmap 的磁盘
+    /// `texture_id`（它同时是 `sqlar.name` 主键，必须与 items JSON 里的引用一致，
+    /// 否则增量保存会把未标脏图片的原 sqlar 行当孤儿删掉），只把 `next_texture_id`
+    /// 水位线推进到已用最大值之后；按 sqlar 图片字节解码上传纹理并填充四张缓存
+    /// （color/bytes/rgba/size）。同一 `texture_id` 的多个副本共享同一纹理与字节
+    /// 缓存，只装载一次。文件打开（finish_load）、只读跟随重载（doc_sync）与内嵌
+    /// 帮助文档（load_embedded_help，全新实例）共用；解码失败的条目留日志跳过。
     pub(crate) fn install_loaded_assets(
         &mut self,
         ctx: &egui::Context,
@@ -94,52 +122,57 @@ impl PReferZApp {
         images: &HashMap<String, Vec<u8>>,
         decoded: &mut background_ops::DecodedImages,
     ) {
-        let mut id_remap: HashMap<u64, u64> = HashMap::new();
+        let mut max_loaded_id: Option<u64> = None;
         for item in &mut scene.items {
             if let ItemKind::Pixmap { texture_id, .. } = &mut item.kind {
-                let old_id = *texture_id;
-                let new_id = self.next_texture_id;
-                self.next_texture_id += 1;
-                id_remap.insert(old_id, new_id);
+                let id = *texture_id;
+                max_loaded_id = Some(max_loaded_id.map_or(id, |m: u64| m.max(id)));
 
-                let key = old_id.to_string();
-                let bytes = images.get(&key);
-                if let Some(bytes) = bytes {
-                    // 优先用后台预解码结果（打开/跟随重载已在后台完成解码）；
-                    // 缺失时回退 UI 线程同步解码（MCP 同步路径等）。
-                    let pre = match decoded.remove(&key) {
-                        Some((rgba, w, h)) => Some((rgba, w, h)),
-                        None => image::load_from_memory(bytes).ok().map(|img| {
-                            let (w, h) = (img.dimensions().0, img.dimensions().1);
-                            (img.to_rgba8().into_vec(), w, h)
-                        }),
-                    };
-                    match pre {
-                        Some((rgba, w, h)) => {
-                            let handle = display_texture_handle(
-                                ctx,
-                                format!("img_{}", new_id),
-                                &rgba,
-                                w,
-                                h,
-                                MAX_DISPLAY_TEXTURE_DIM,
-                            );
-                            self.texture_cache.insert(new_id, handle);
-                            self.store_image_bytes(new_id, std::sync::Arc::new(bytes.clone()));
-                            self.rgba_pixel_cache.insert(new_id, rgba);
-                            self.rgba_size_cache.insert(new_id, (w, h));
-                        }
-                        None => {
-                            log::error!("解码图片 texture_id={} 失败", old_id);
-                        }
+                // 同图多副本共享 asset：纹理/字节缓存已就绪则跳过重复解码上传
+                if self.rgba_size_cache.contains_key(&id) {
+                    continue;
+                }
+
+                let key = id.to_string();
+                let Some(bytes) = images.get(&key) else {
+                    continue;
+                };
+                // 优先用后台预解码结果（打开/跟随重载已在后台完成解码）；
+                // 缺失时回退 UI 线程同步解码（MCP 同步路径等）。
+                let pre = match decoded.remove(&key) {
+                    Some((rgba, w, h)) => Some((rgba, w, h)),
+                    None => image::load_from_memory(bytes).ok().map(|img| {
+                        let (w, h) = (img.width(), img.height());
+                        (img.to_rgba8().into_vec(), w, h)
+                    }),
+                };
+                match pre {
+                    Some((rgba, w, h)) => {
+                        let handle = display_texture_handle(
+                            ctx,
+                            format!("img_{}", id),
+                            &rgba,
+                            w,
+                            h,
+                            MAX_DISPLAY_TEXTURE_DIM,
+                        );
+                        self.texture_cache.insert(id, handle);
+                        self.store_image_bytes(id, std::sync::Arc::new(bytes.clone()));
+                        self.rgba_pixel_cache.insert(id, rgba);
+                        self.rgba_size_cache.insert(id, (w, h));
+                    }
+                    None => {
+                        log::error!("解码图片 texture_id={} 失败", id);
                     }
                 }
-                *texture_id = new_id;
             }
+        }
+        if let Some(max_id) = max_loaded_id {
+            self.next_texture_id = self.next_texture_id.max(max_id.saturating_add(1));
         }
     }
 
-    /// 后台加载完成：重scene + 上传纹理 + 重新映射 texture_id（由 BackgroundOps::poll 调用）
+    /// 后台加载完成：重scene + 上传纹理（保留磁盘 texture_id，推进分配水位线）
     pub(crate) fn finish_load(&mut self, ctx: &egui::Context, outcome: LoadOutcome) {
         let LoadOutcome {
             result,
@@ -158,7 +191,7 @@ impl PReferZApp {
                 self.rgba_size_cache.clear();
                 self.session.clear_history();
 
-                // Pixmap 重分配 texture_id + 解码上传纹理（与内嵌帮助文档共用）
+                // 保留磁盘 texture_id + 解码上传纹理（与内嵌帮助文档共用）
                 self.install_loaded_assets(ctx, &mut scene, &images, &mut decoded);
 
                 // 应用视口元数据。zoom 不再按 min/max 钳制：fit 视图（Shift+1）
@@ -571,21 +604,12 @@ impl PReferZApp {
     /// （路径与 `current_file` 不同或当前无文件）必须全量发送图片字节。
     fn start_save_common(&mut self, ctx: &egui::Context, path: PathBuf, msg: String) {
         let full_save = self.current_file.as_deref() != Some(path.as_path());
-        let mut sent_ids: Vec<u64> = Vec::new();
-        let mut images: HashMap<String, std::sync::Arc<Vec<u8>>> = HashMap::new();
-        for item in &self.session.scene.items {
-            if let ItemKind::Pixmap { texture_id, .. } = &item.kind {
-                if !full_save && !self.dirty_images.contains(texture_id) {
-                    continue;
-                }
-                if let Some(bytes) = self.image_bytes(*texture_id) {
-                    images.insert(texture_id.to_string(), bytes);
-                    sent_ids.push(*texture_id);
-                }
-            }
-        }
+        let (images, sent_ids) =
+            collect_save_images(&self.session.scene, full_save, &self.dirty_images, |id| {
+                self.image_bytes(id)
+            });
         // 无选中的孤儿缓存不算待保存；快照本次发送的 id，成功落盘后清脏。
-        self.pending_saved_images = sent_ids.into_iter().collect();
+        self.pending_saved_images = sent_ids;
         let viewport = ViewportMeta {
             pan_x: self.session.viewport.pan.x,
             pan_y: self.session.viewport.pan.y,
@@ -747,10 +771,37 @@ impl PReferZApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_extension, in_export_scope};
-    use crate::preferz_app::ExportScope;
-    use preferz_core::spaces::{CanvasPoint, CanvasRect, CanvasSize};
+    use super::{collect_save_images, has_extension, in_export_scope};
+    use crate::preferz_app::{ExportScope, PReferZApp};
+    use preferz_core::item::{Item, ItemKind};
+    use preferz_core::scene::Scene;
+    use preferz_core::spaces::{CanvasPoint, CanvasRect, CanvasSize, CanvasVector};
+    use preferz_fileio::{PrzFile, ViewportMeta};
+    use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
+
+    fn tmp_prz_path(suffix: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "preferz_g1_test_{}_{}_{}.prz",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            suffix
+        ));
+        p
+    }
+
+    fn solid_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+        let rgba = [r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255];
+        let mut out = Vec::new();
+        let enc = image::codecs::png::PngEncoder::new(&mut out);
+        image::ImageEncoder::write_image(enc, &rgba, 2, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        out
+    }
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> CanvasRect {
         CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(w, h))
@@ -794,5 +845,160 @@ mod tests {
         assert!(!has_extension(&PathBuf::from("Board.txt"), "prz"));
         // 前缀相同但后缀不同，不能被当成命中
         assert!(!has_extension(&PathBuf::from("Board.przx"), "prz"));
+    }
+
+    #[test]
+    fn install_loaded_assets_keeps_disk_ids_and_shares_duplicate_texture() {
+        let png_a = solid_png(255, 0, 0);
+        let png_b = solid_png(0, 0, 255);
+        let mut images = HashMap::new();
+        images.insert("1".to_string(), png_a.clone());
+        images.insert("3".to_string(), png_b.clone());
+
+        // 磁盘 texture_id 有跳号（1、3），且 1 被两个 item 引用（副本共享）
+        let mut scene = Scene::new();
+        scene.add_item(Item::new_pixmap(1, None, (10, 10), 0.0, 0.0, 1.0, 1.0));
+        scene.add_item(Item::new_pixmap(3, None, (10, 10), 20.0, 0.0, 1.0, 1.0));
+        scene.add_item(Item::new_pixmap(1, None, (10, 10), 40.0, 0.0, 1.0, 1.0));
+
+        // 预填一条后台预解码结果，另一条留空走同步解码回退，两条路径都覆盖
+        let mut decoded = HashMap::new();
+        decoded.insert("3".to_string(), ([0, 0, 255, 255].repeat(4), 2, 2));
+
+        let mut app = PReferZApp::new();
+        app.next_texture_id = 1; // 模拟新进程第一次打开：旧 bug 会重排成 1,2,2
+        let ctx = egui::Context::default();
+        app.install_loaded_assets(&ctx, &mut scene, &images, &mut decoded);
+
+        let ids: Vec<u64> = scene
+            .items
+            .iter()
+            .filter_map(|it| match it.kind {
+                ItemKind::Pixmap { texture_id, .. } => Some(texture_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 3, 1], "加载后必须保留磁盘 texture_id");
+        assert!(
+            app.next_texture_id >= 4,
+            "next_texture_id 必须推进到已用 id 之后"
+        );
+        assert_eq!(app.image_bytes(1).unwrap().as_slice(), png_a.as_slice());
+        assert_eq!(app.image_bytes(3).unwrap().as_slice(), png_b.as_slice());
+        assert_eq!(
+            app.texture_cache.len(),
+            2,
+            "同 texture_id 副本只上传一张纹理"
+        );
+        assert_eq!(app.rgba_pixel_cache.len(), 2);
+
+        // 模拟会话内已导入过别的图（next_texture_id 水位线高于磁盘 id），也不回退
+        let mut app2 = PReferZApp::new();
+        app2.next_texture_id = 42;
+        let mut scene2 = Scene::new();
+        scene2.add_item(Item::new_pixmap(1, None, (10, 10), 0.0, 0.0, 1.0, 1.0));
+        app2.install_loaded_assets(&ctx, &mut scene2, &images, &mut HashMap::new());
+        assert_eq!(app2.next_texture_id, 42);
+        assert_eq!(
+            match scene2.items[0].kind {
+                ItemKind::Pixmap { texture_id, .. } => texture_id,
+                _ => unreachable!(),
+            },
+            1
+        );
+    }
+
+    #[test]
+    fn open_then_dirty_only_save_then_reload_preserves_all_images() {
+        let path = tmp_prz_path("roundtrip");
+        let png_a = solid_png(200, 30, 40);
+        let png_b = solid_png(10, 20, 230);
+
+        // 1) 造一个 sqlar key 为跳号 "1"、"3" 的 .prz（等价于先放 3 张删掉第 2 张）
+        let mut scene = Scene::new();
+        scene.add_item(Item::new_pixmap(1, None, (10, 10), 0.0, 0.0, 1.0, 1.0));
+        scene.add_item(Item::new_pixmap(3, None, (10, 10), 50.0, 0.0, 1.0, 1.0));
+        scene.add_item(Item::new_text(
+            "note".to_string(),
+            10.0,
+            80.0,
+            16.0,
+            [255, 255, 255, 255],
+        ));
+        let mut disk_images = HashMap::new();
+        disk_images.insert("1".to_string(), png_a.clone());
+        disk_images.insert("3".to_string(), png_b.clone());
+        {
+            let mut prz = PrzFile::create(&path).unwrap();
+            prz.save_scene(&scene, &disk_images, ViewportMeta::default())
+                .unwrap();
+        }
+
+        // 2) 模拟 GUI 打开：加载 + install_loaded_assets（这里模拟此前会话 next_texture_id
+        //    已推进到 3——旧代码会把 item 重映射成 3、4，与磁盘 "3" 错位碰撞）
+        let mut prz = PrzFile::open(&path).unwrap();
+        let (mut loaded_scene, loaded_images, _vp) = prz.load_scene().unwrap();
+        let mut app = PReferZApp::new();
+        app.next_texture_id = 3;
+        app.install_loaded_assets(
+            &egui::Context::default(),
+            &mut loaded_scene,
+            &loaded_images,
+            &mut HashMap::new(),
+        );
+        app.session.scene = loaded_scene;
+        app.current_file = Some(path.clone());
+        app.dirty_images.clear(); // finish_load 清空脏图
+
+        // 3) 只移动图形（不动图片字节），走普通增量保存收集 + save_scene_shared
+        app.session.scene.items[0].transform.pos += CanvasVector::new(15.0, 25.0);
+        let (images_to_send, sent_ids) =
+            collect_save_images(&app.session.scene, false, &app.dirty_images, |id| {
+                app.image_bytes(id)
+            });
+        assert!(
+            sent_ids.is_empty(),
+            "未改图片字节时增量保存不应重发图片字节"
+        );
+        let shared: HashMap<String, std::sync::Arc<Vec<u8>>> = images_to_send;
+        prz.save_scene_shared(&app.session.scene, &shared, ViewportMeta::default())
+            .unwrap();
+
+        // 4) 再次打开：每张 Pixmap 都能按自己的 texture_id 找到且只找到自己的原图
+        let (_re_scene, re_images, _re_vp) = prz.load_scene().unwrap();
+        assert_eq!(re_images.get("1"), Some(&png_a), "图 1 字节丢失或被替换");
+        assert_eq!(re_images.get("3"), Some(&png_b), "图 3 字节丢失或被替换");
+        assert_eq!(re_images.len(), 2, "不应残留孤儿 sqlar 条目");
+
+        // 5) 同一会话继续导入新图（水位线之后的新 id）再增量保存，新旧图都完好
+        let png_c = solid_png(0, 200, 90);
+        let new_id = app.next_texture_id;
+        app.store_image_bytes(new_id, std::sync::Arc::new(png_c.clone()));
+        app.dirty_images.insert(new_id);
+        app.session.scene.add_item(Item::new_pixmap(
+            new_id,
+            None,
+            (10, 10),
+            120.0,
+            0.0,
+            1.0,
+            1.0,
+        ));
+        let (inc_images, inc_sent) =
+            collect_save_images(&app.session.scene, false, &app.dirty_images, |id| {
+                app.image_bytes(id)
+            });
+        assert_eq!(inc_sent, HashSet::from([new_id]));
+        assert_eq!(inc_images.len(), 1, "增量保存只发新脏图");
+        let shared2: HashMap<String, std::sync::Arc<Vec<u8>>> = inc_images;
+        prz.save_scene_shared(&app.session.scene, &shared2, ViewportMeta::default())
+            .unwrap();
+        let (_s3, imgs3, _v3) = prz.load_scene().unwrap();
+        assert_eq!(imgs3.get("1"), Some(&png_a));
+        assert_eq!(imgs3.get("3"), Some(&png_b));
+        assert_eq!(imgs3.get(&new_id.to_string()), Some(&png_c));
+
+        drop(prz);
+        let _ = std::fs::remove_file(&path);
     }
 }

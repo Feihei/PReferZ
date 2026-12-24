@@ -185,7 +185,7 @@ impl PReferZApp {
                 self.rgba_pixel_cache.clear();
                 self.rgba_size_cache.clear();
                 self.session.clear_history();
-                // 复用完整 load 管线：重新分配 texture_id + 解码上传纹理
+                // 复用完整 load 管线：保留磁盘 texture_id + 解码上传纹理
                 self.install_loaded_assets(ctx, &mut scene, &images, &mut decoded);
                 self.session.scene = scene;
                 self.session.scene.cleanup_orphan_containers();
