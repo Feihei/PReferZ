@@ -117,34 +117,38 @@ impl BackgroundOps {
         let tx = self.begin_import(msg);
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let outcome = match (std::fs::read(&path), image::open(&path)) {
-                (Ok(bytes), Ok(img)) => {
-                    let (w, h) = img.dimensions();
-                    let rgba = img.to_rgba8().into_vec();
-                    ImportOutcome {
-                        path,
-                        bytes,
-                        width: w,
-                        height: h,
-                        rgba,
-                        error: None,
+            let outcome = match std::fs::read(&path) {
+                Ok(raw_bytes) => {
+                    match crate::image_util::orient_and_reencode_for_storage(&raw_bytes) {
+                        Ok((bytes, img)) => {
+                            let (w, h) = img.dimensions();
+                            let rgba = img.to_rgba8().into_vec();
+                            ImportOutcome {
+                                path,
+                                bytes,
+                                width: w,
+                                height: h,
+                                rgba,
+                                error: None,
+                            }
+                        }
+                        Err(msg) => ImportOutcome {
+                            path,
+                            bytes: Vec::new(),
+                            width: 0,
+                            height: 0,
+                            rgba: Vec::new(),
+                            error: Some(msg),
+                        },
                     }
                 }
-                (Err(e), _) => ImportOutcome {
+                Err(e) => ImportOutcome {
                     path,
                     bytes: Vec::new(),
                     width: 0,
                     height: 0,
                     rgba: Vec::new(),
                     error: Some(format!("读取失败: {}", e)),
-                },
-                (_, Err(e)) => ImportOutcome {
-                    path,
-                    bytes: Vec::new(),
-                    width: 0,
-                    height: 0,
-                    rgba: Vec::new(),
-                    error: Some(format!("解码失败: {}", e)),
                 },
             };
             let _ = tx.send(outcome);

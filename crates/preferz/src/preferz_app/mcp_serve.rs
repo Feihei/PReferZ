@@ -691,9 +691,9 @@ impl RpcDoc for GuiDoc<'_> {
     /// dispatch 的 add_image 走 AddItem undo 通道创建。MCP 调用频度低，
     /// 同步解码可接受（open_path 同语义）。
     fn load_image(&mut self, path: &Path) -> Result<RpcImage, RpcError> {
-        let bytes =
+        let raw =
             std::fs::read(path).map_err(|e| RpcError::new(format!("read image failed: {e}")))?;
-        let img = image::load_from_memory(&bytes)
+        let (bytes, img) = crate::image_util::orient_and_reencode_for_storage(&raw)
             .map_err(|e| RpcError::new(format!("decode failed: {e}")))?;
         let (width, height) = img.dimensions();
         let rgba = img.to_rgba8().into_vec();

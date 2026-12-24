@@ -212,9 +212,9 @@ impl RpcDoc for CliDoc {
     /// 同步读取 + 解码图片字节：字节进 `images`（保存时写 sqlar），
     /// 尺寸从解码结果取。headless 无纹理上传，texture_id 仅作资产键。
     fn load_image(&mut self, path: &Path) -> Result<RpcImage, RpcError> {
-        let bytes =
+        let raw =
             std::fs::read(path).map_err(|e| RpcError::new(format!("read image failed: {e}")))?;
-        let img = image::load_from_memory(&bytes)
+        let (bytes, img) = crate::image_util::orient_and_reencode_for_storage(&raw)
             .map_err(|e| RpcError::new(format!("decode failed: {e}")))?;
         let (width, height) = (img.width(), img.height());
         let texture_id = self.next_image_texture_id();

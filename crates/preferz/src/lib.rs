@@ -1,6 +1,7 @@
 pub mod cli;
 pub(crate) mod clipboard_token;
 pub mod i18n;
+pub(crate) mod image_util;
 pub mod interaction;
 pub mod keymap;
 pub mod logging;
