@@ -203,11 +203,11 @@
   6. 外部网页复制普通文字 → `Ctrl+V` 生成可编辑文本便签；
   7. 故意「先松 Ctrl 后松 V」按 `Ctrl+V` 也能稳定触发粘贴；右键菜单「粘贴」与 `Ctrl+V` 行为一致。
   - 复验反馈跟进（2026-12-24，`1d09d88`）：真机发现「复制画布内元素后**第一次** `Win+V` 选图片仍粘旧画布元素，外部复制后及后续 `Win+V` 全部正常」。根因是 `GetClipboardSequenceNumber` 对**延迟渲染**（`SetClipboardData` 传 NULL，Win+V 历史面板 OLE 回写即用此机制）在数据被实际读取渲染前**不递增序号**；注入的 `Ctrl+V` 到达时序号未变 → 误判 `InternalFirst` → 直接粘内部缓冲且不读系统剪贴板，序号始终不涨。修法：令牌扩展为 `(seq, WM_CLIPBOARDUPDATE 计数)`——本线程 `HWND_MESSAGE` 消息专用窗口（`"Static"` 预定义类，零新依赖、零额外线程）+ `AddClipboardFormatListener`，每次取令牌前 `PeekMessageW` 同步排空本窗口通知计数（自写剪贴板通知也在采样时计入，不会跨帧误判）。单测补「`seq` 不变但 `updates` 递增 → 系统优先」与纯投递消息计数测试；2026-12-24 用户复验「画布复制后立刻第一次 `Win+V` 选图片」通过。
-- [ ] **CB-C（CB4 复制单图按 crop/flip 裁出所见内容，2026-12-25 用户拍板实施，独立 `fix(clipboard)` commit）**：
+- [x] **CB-C 代码已交付（CB4 复制单图按 crop/flip 裁出所见内容）**：`936b559` `fix(clipboard)`（2026-12-25，规划 `64667e4`），门禁 fmt / clippy / workspace test（575 passed, 0 failed）全绿。
   - 纯函数 `visible_pixmap_rgba(item, rgba_size, rgba) -> Option<(usize, usize, Cow<[u8]>)>`（`actions.rs`，与 `pixmap_sample_pixel` 同 UV 公式）：按 `crop` 的 UV 子区 `[u_min,u_max]×[v_min,v_max]` 映射到 RGBA 缓存像素整数边界（`round` 后 clamp 到 `[0,w]/[0,h]`，退化空区回退整图防空白剪贴板），再按 `flip_h`/`flip_v` 镜像行/列；**未裁剪（或裁区即整图）且无翻转时返回 `Cow::Borrowed` 零拷贝借用**。
   - `copy_pixmap_to_system_clipboard` 改收 `&Item`，调用上述函数后 `set_image`。**不烘焙 `rotation`/`grayscale`/`opacity`**：剪贴板写位图而非画布快照；应用内 `Ctrl+V` 因 CB1 令牌未变仍优先走内部缓冲（完整保留全部属性），裁好翻转好的位图只在粘到外部应用（或剪贴板历史回写）时体现。
   - 单测：零拷贝 Borrowed 分支、非对称 crop 尺寸与像素内容、crop+flip_h/flip_v/双翻转方向、以及与 `pixmap_sample_pixel` + `local_to_canvas` 屏幕 AABB 采样交叉验证「屏幕左→右像素序 = 导出图列序」。
-  - 人工复验（待真机）：①裁剪+水平翻转后 `Ctrl+C` 粘到外部画图/微信（或画布外粘贴工具），图片只含可见裁剪区且左右方向与画布一致；②未裁剪无翻转单图复制外部粘贴正常；③画布内复制后立即 `Ctrl+V`，粘回的仍是带原 crop/flip/旋转属性的内部缓冲副本。
+- [ ] **CB-C-V 人工复验（待真机）**：①裁剪+水平翻转后 `Ctrl+C` 粘到外部画图/微信（或画布外粘贴工具），图片只含可见裁剪区且左右方向与画布一致（可再叠加垂直翻转/旋转一起核对方向边界）；②未裁剪无翻转单图复制外部粘贴正常；③画布内复制后立即 `Ctrl+V`，粘回的仍是带原 crop/flip/旋转属性的内部缓冲副本（剪贴板令牌未变走内部优先）。通过后本节从 `plan.md` 清空并回填 CHANGELOG 复验日期。
 
 ---
 

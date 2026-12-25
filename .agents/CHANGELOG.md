@@ -2550,3 +2550,11 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **侧栏格式与转换入口（`1a2f952` `feat(props)`）**：`render_pixmap_props`（纯图片选区显示，遵循属性级交集）末尾新增当前存储格式与转换按钮。格式用 `image::guess_format` 读存储字节 magic header（不用 `filename` 后缀，因转换后 `filename` 不更新），按 `texture_id` 去重计数：单格式显示 `格式：PNG`，混合格式显示 `格式：不一致` 并在下一行弱色小字列出 `PNG×3 · JPG×2`。下方 `[PNG] [JPG] [WebP]` 三按钮直接调现有后台转换管线（同格式自动跳过）；单选且已是该格式时对应按钮置灰，多选全启用；转换进行中全部置灰。
 - **右键「重置图片」（`577b610` `feat(pixmap)`）**：选中含 ≥1 张图片时显示（`🔄` 走单色 emoji 字体，与右键现有图标一致），无可重置属性时禁用并附 hover 范围说明（`TooltipResetImageHint`）。恢复全部可无损恢复的属性：`crop → None` 恢复完整原图、`flip_h/v → false`、`rotation → 0`、`opacity → 1.0`、`grayscale → false`；**显示尺寸 `scale` 与存储字节编码格式不动**（避免恢复 1:1 像素大图爆屏，且已重编码字节无法无损还原）。core 新增纯函数 `Item::reset_pixmap_transform`（复用 `transform_after_crop(整图)` 反推未裁剪等效缩放，以**重置前可见区域 quad 中心**在画布上的位置为锚点使中心不跑位）与 `Item::pixmap_needs_reset`；App 侧逐张生成 `CropItems` + 必要的 `SetPixmapProps` 打包成一条 `MultiCommand`，一次 Ctrl+Z 全量回滚；若被重置图正处于 `crop_mode` 自动退出裁剪模式防旧裁剪框误应用。
 - **测试与门禁**：新增重入闭环、格式 magic 识别与去重计数、重置几何中心/等比/幂等/精确范围、组合命令 `Session` push → 一步 undo → 一步 redo 往返共 7 项测试；每步独立非沙箱 `cargo fmt --all --check` / `clippy -D warnings` / `cargo test --workspace`（573 passed, 0 failed）全绿。**P-V 人工复验 5 项已于 2026-12-25 由用户真机全部确认通过**（侧栏格式显示与单选/多选转换及 undo、转换重入防护、右键重置全属性与中心不跑位及一步 undo、裁剪模式中重置正确退出覆盖层）；按惯例本批次章节已从 `plan.md` 清空。
+
+### 单图复制到系统剪贴板按所见 crop/flip 裁剪（CB4 / CB-C，2026-12-25，`936b559`）
+
+> 用户拍板做 CB4、G6-ICC 先不做（G6-ICC 继续留 `plan.md` G6 行作风险记录）。规划 commit `64667e4`，代码 commit `936b559`。未 push。
+
+- **所见像素提取（`actions.rs` 纯函数 `visible_pixmap_rgba`）**：`copy_pixmap_to_system_clipboard` 由原先「未裁剪、未翻转的整图原始 RGBA」改为按当前 `crop` 的 UV 子区 `[u_min,u_max]×[v_min,v_max]`（与 `render.rs` mesh UV 及 `pixmap_sample_pixel` 同公式，`round` 到像素整数边界，越界/退化空区回退整图防 0 尺寸剪贴板）裁出，并按 `flip_h`/`flip_v` 对行/列做镜像后再 `arboard::set_image`。未裁剪（或裁区即整图）且无翻转时返回 `Cow::Borrowed` 零拷贝借用 `rgba_pixel_cache`。
+- **明确不烘焙的属性**：`rotation` / `grayscale` / `opacity` 不写入剪贴板位图（剪贴板是位图非画布快照）。应用内 `Ctrl+V` 因 CB1 剪贴板令牌未变仍优先走内部缓冲 `clipboard_items`，完整保留原图全部 crop/flip/旋转/透明度/灰度属性；CB4 位图只在粘到外部应用或剪贴板历史回写时体现。
+- **测试与门禁**：新增零拷贝 Borrowed（含整图 crop 与退化回退）与 4 种翻转组合精确源像素断言 + 画布 AABB 经 `local_to_canvas().inverse()` + `pixmap_sample_pixel` 逐像素交叉验证共 2 项测试；非沙箱 `cargo fmt --all --check` / `clippy -D warnings` / `cargo test --workspace`（575 passed, 0 failed）全绿。**人工复验 CB-C-V 3 项待用户真机确认**（见 `plan.md` CB-C-V）。
