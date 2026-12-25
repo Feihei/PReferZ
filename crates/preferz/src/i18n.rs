@@ -103,6 +103,9 @@ pub enum T {
     // ── 粘贴为 / 格式转换 ──
     PasteAsDialogTitle,     // 粘贴为
     MenuConvertFormat,      // 转换格式
+    MenuResetImage,         // 重置图片
+    TooltipResetImageHint,  // 重置图片范围说明（hover）
+    FlashImagesReset,       // 已重置 {0} 张图片
     FlashConverting,        // 正在转换图片…
     FlashConvertInProgress, // 上一批图片仍在转换中
     FlashConvertedImages,   // 已转换 {0} 张图片
@@ -607,6 +610,11 @@ fn translate_en(key: T) -> &'static str {
         T::ExportImagesCancel => "Cancel",
         T::PasteAsDialogTitle => "Paste as",
         T::MenuConvertFormat => "Convert format",
+        T::MenuResetImage => "Reset image",
+        T::TooltipResetImageHint => {
+            "Restore full image, clear flip, rotation and grayscale, and set opacity to 100% (display size unchanged)"
+        }
+        T::FlashImagesReset => "Reset {0} image(s)",
         T::FlashConverting => "Converting images...",
         T::FlashConvertInProgress => "Another batch is still converting, please wait...",
         T::FlashConvertedImages => "Converted {0} images",
@@ -1011,6 +1019,11 @@ fn translate_zh(key: T) -> &'static str {
         T::ExportImagesCancel => "取消",
         T::PasteAsDialogTitle => "粘贴为",
         T::MenuConvertFormat => "转换格式",
+        T::MenuResetImage => "重置图片",
+        T::TooltipResetImageHint => {
+            "恢复完整图片，清除翻转、旋转与灰度并恢复 100% 不透明度（显示大小不变）"
+        }
+        T::FlashImagesReset => "已重置 {0} 张图片",
         T::FlashConverting => "正在转换图片…",
         T::FlashConvertInProgress => "上一批图片仍在转换中，请稍候…",
         T::FlashConvertedImages => "已转换 {0} 张图片",

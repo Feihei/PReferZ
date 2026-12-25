@@ -742,6 +742,110 @@ impl PReferZApp {
         self.flash(t(self.lang, T::FlashToggleGrayscale).to_string());
     }
 
+    /// 选中项中是否至少有一张 Pixmap 存在可重置的属性偏离（供右键菜单置灰判断）。
+    pub(crate) fn selected_pixmaps_need_reset(&self) -> bool {
+        self.session.scene.selection.iter().any(|id| {
+            self.session
+                .scene
+                .get_item(id)
+                .is_some_and(|it| it.pixmap_needs_reset())
+        })
+    }
+
+    /// 右键「重置图片」：对所有选中且需要重置的 Pixmap 一次性恢复所有可无损恢复的属性——
+    /// 完整原图（`crop = None`）、清除翻转、旋转归正、不透明度 100%、灰度关闭；
+    /// 显示尺寸缩放与存储字节格式不动（详见 `Item::reset_pixmap_transform`）。
+    ///
+    /// 每张图生成 `CropItems`（原子写 `crop` + 完整 `transform`）与必要的
+    /// `SetPixmapProps`（opacity / grayscale），全部打包成**一条 `MultiCommand`**，
+    /// 一次 Ctrl+Z 全量回滚。若被重置图正处于裁剪模式中，同步退出裁剪模式防止旧
+    /// 裁剪框被误应用。
+    pub(crate) fn reset_selected_pixmaps(&mut self) {
+        struct PendingReset {
+            id: ItemId,
+            old_crop: Option<CropRect>,
+            old_transform: preferz_core::Transform,
+            new_transform: preferz_core::Transform,
+            old_opacity: Option<f32>,
+            old_grayscale: Option<bool>,
+        }
+
+        let mut pending: Vec<PendingReset> = Vec::new();
+        for id in &self.session.scene.selection {
+            let Some(item) = self.session.scene.get_item(id) else {
+                continue;
+            };
+            if !item.pixmap_needs_reset() {
+                continue;
+            }
+            let Some(new_transform) = item.reset_pixmap_transform() else {
+                continue;
+            };
+            let (old_opacity, old_grayscale, old_crop) = match &item.kind {
+                ItemKind::Pixmap {
+                    opacity,
+                    grayscale,
+                    crop,
+                    ..
+                } => (
+                    ((*opacity - 1.0).abs() > 1e-6).then_some(*opacity),
+                    (*grayscale).then_some(true),
+                    *crop,
+                ),
+                _ => continue,
+            };
+            pending.push(PendingReset {
+                id: *id,
+                old_crop,
+                old_transform: item.transform,
+                new_transform,
+                old_opacity,
+                old_grayscale,
+            });
+        }
+        if pending.is_empty() {
+            return;
+        }
+
+        let reset_ids: HashSet<ItemId> = pending.iter().map(|p| p.id).collect();
+        if self
+            .crop_mode
+            .as_ref()
+            .is_some_and(|cm| reset_ids.contains(&cm.item_id))
+        {
+            self.crop_mode = None;
+        }
+
+        let n = pending.len();
+        let mut cmds: Vec<Box<dyn Command>> = Vec::new();
+        for p in pending {
+            cmds.push(Box::new(CropItems::new(
+                p.id,
+                p.old_crop,
+                None,
+                p.old_transform,
+                p.new_transform,
+            )));
+            if p.old_opacity.is_some() || p.old_grayscale.is_some() {
+                let mut c = SetPixmapProps::new(p.id);
+                if let Some(old) = p.old_opacity {
+                    c = c.with_opacity(old, 1.0);
+                }
+                if let Some(old) = p.old_grayscale {
+                    c = c.with_grayscale(old, false);
+                }
+                cmds.push(Box::new(c));
+            }
+        }
+        let cmd: Box<dyn Command> = if cmds.len() == 1 {
+            cmds.pop().expect("len == 1")
+        } else {
+            Box::new(MultiCommand::new(cmds))
+        };
+        self.push_cmd(cmd);
+        self.flash(fill(t(self.lang, T::FlashImagesReset), &[n.to_string()]));
+    }
+
     /// 进入裁剪模式（spec §2.2 裁剪）    /// 选中单个 Pixmap 时，初始crop 矩形为当crop 或整个图片
     pub(crate) fn enter_crop_mode(&mut self) {
         if self.session.scene.selection.len() != 1 {

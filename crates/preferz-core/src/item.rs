@@ -1423,6 +1423,72 @@ impl Item {
         })
     }
 
+    /// 「重置图片」后的目标 transform：恢复完整原图（调用方配套把 `crop` 置 `None`），
+    /// 并将 `rotation` / `flip_h` / `flip_v` 归零。
+    ///
+    /// 几何保证：
+    /// - 以**重置前可见区域（当前 quad 选框）的中心**在画布上的位置为锚点——恢复完整
+    ///   原图、去翻转并正立后，原先可见内容的中心不跑位，原图围绕它向外展开；
+    /// - `scale` 沿用 [`Self::transform_after_crop`] 展开整图的比例（即反推回未裁剪时的
+    ///   等效缩放），**不恢复到 `scale = 1.0`**，避免大图按原图像素 1:1 瞬间撑满画布。
+    ///
+    /// 非 Pixmap 或尺寸退化时返回 `None`。
+    pub fn reset_pixmap_transform(&self) -> Option<Transform> {
+        let (ow, oh) = self.original_pixel_size()?;
+        let full = CropRect::new(0.0, 0.0, ow, oh);
+        let expanded = self.transform_after_crop(full)?;
+
+        // 局部 quad 即 [0, base_size]²（base_size = 原图像素尺寸），当前可见区域中心为 (ow/2, oh/2)。
+        let center_local = euclid::Point2D::<f32, ItemLocalSpace>::new(ow * 0.5, oh * 0.5);
+        let center_canvas = self
+            .local_to_canvas()
+            .transform_point(center_local)
+            .to_vector();
+
+        let target = Transform {
+            pos: CanvasVector::zero(),
+            scale: expanded.scale,
+            rotation: 0.0,
+            flip_h: false,
+            flip_v: false,
+        };
+        let mut probe_target = self.clone();
+        probe_target.transform = target;
+        // pos = 0 时 local_to_canvas 是纯线性部分（不含平移），求值即局部中心的相对偏移。
+        let center_offset = probe_target
+            .local_to_canvas()
+            .transform_point(center_local)
+            .to_vector();
+
+        Some(Transform {
+            pos: center_canvas - center_offset,
+            ..target
+        })
+    }
+
+    /// 是否存在可被右键「重置图片」恢复的属性偏离：
+    /// 裁剪 `crop`、水平/垂直翻转、旋转、不透明度偏离 1.0、灰度。
+    ///
+    /// 不含显示缩放 `scale` 与存储字节编码格式（两者不属于可无损重置的变换属性）。
+    pub fn pixmap_needs_reset(&self) -> bool {
+        match &self.kind {
+            ItemKind::Pixmap {
+                opacity,
+                grayscale,
+                crop,
+                ..
+            } => {
+                crop.is_some()
+                    || *grayscale
+                    || (*opacity - 1.0).abs() > 1e-6
+                    || self.transform.flip_h
+                    || self.transform.flip_v
+                    || self.transform.rotation.abs() > 1e-6
+            }
+            _ => false,
+        }
+    }
+
     /// Pixmap 的原始像素尺寸 `(w, h)`；非 Pixmap 或尺寸退化时返回 `None`。
     pub fn original_pixel_size(&self) -> Option<(f32, f32)> {
         match &self.kind {
@@ -3832,6 +3898,196 @@ mod tests {
         it.transform.scale = CanvasVector::new(100.0 / 200.0, 50.0 / 100.0);
         it.transform.rotation = rotation;
         (it, crop)
+    }
+
+    #[test]
+    fn reset_pixmap_transform_restores_full_upright_around_center() {
+        let mut it = Item::new_pixmap(7, None, (200, 100), 40.0, 60.0, 1.5, 1.5);
+        let crop = CropRect::new(40.0, 20.0, 80.0, 30.0);
+        // 模拟真实裁剪命令：transform 与 crop 同步更新
+        let t1 = it.transform_after_crop(crop).unwrap();
+        it.transform = t1;
+        if let ItemKind::Pixmap {
+            crop: c,
+            opacity,
+            grayscale,
+            ..
+        } = &mut it.kind
+        {
+            *c = Some(crop);
+            *opacity = 0.4;
+            *grayscale = true;
+        }
+        it.transform.rotation = 0.65;
+        it.transform.flip_h = true;
+        it.transform.flip_v = true;
+
+        let expanded = it
+            .transform_after_crop(CropRect::new(0.0, 0.0, 200.0, 100.0))
+            .unwrap();
+        let reset = it.reset_pixmap_transform().unwrap();
+        assert!(reset.rotation.abs() < 1e-6 && !reset.flip_h && !reset.flip_v);
+        assert!(
+            (reset.scale.x - 1.5).abs() < 1e-4,
+            "显示缩放应还原到未裁剪比例 1.5"
+        );
+        assert!((reset.scale.x - expanded.scale.x).abs() < 1e-5);
+        assert!(
+            (reset.scale.y - reset.scale.x).abs() < 1e-5,
+            "原本等比缩放的图片重置后仍保持等比"
+        );
+
+        // 中心锚点不动：重置前后局部中心 (100, 50) 映射到的画布点一致。
+        let center_local = euclid::Point2D::<f32, ItemLocalSpace>::new(100.0, 50.0);
+        let before_c = it.local_to_canvas().transform_point(center_local);
+        let mut after_item = it.clone();
+        after_item.transform = reset;
+        if let ItemKind::Pixmap {
+            crop,
+            opacity,
+            grayscale,
+            ..
+        } = &mut after_item.kind
+        {
+            *crop = None;
+            *opacity = 1.0;
+            *grayscale = false;
+        }
+        let after_c = after_item.local_to_canvas().transform_point(center_local);
+        assert!(
+            (before_c.x - after_c.x).abs() < 1e-2 && (before_c.y - after_c.y).abs() < 1e-2,
+            "重置后中心不应移动：前 {before_c:?} 后 {after_c:?}"
+        );
+        assert!(
+            !after_item.pixmap_needs_reset(),
+            "重置后不应再判定为需要重置（避免产生空 undo）"
+        );
+    }
+
+    #[test]
+    fn pixmap_needs_reset_covers_exactly_recoverable_fields() {
+        let mut it = Item::new_pixmap(1, None, (200, 100), 0.0, 0.0, 1.0, 1.0);
+        assert!(!it.pixmap_needs_reset());
+
+        // 纯显示尺寸缩放不属于重置范围
+        it.transform.scale = CanvasVector::new(3.0, 0.5);
+        assert!(!it.pixmap_needs_reset());
+        it.transform.scale = CanvasVector::new(1.0, 1.0);
+
+        let mutations: Vec<fn(&mut Item)> = vec![
+            |i| {
+                if let ItemKind::Pixmap { crop, .. } = &mut i.kind {
+                    *crop = Some(CropRect::new(0.0, 0.0, 200.0, 100.0)); // 即使裁满整图，Some(crop) 也归 None
+                }
+            },
+            |i| i.transform.flip_h = true,
+            |i| i.transform.flip_v = true,
+            |i| i.transform.rotation = 0.2,
+            |i| {
+                if let ItemKind::Pixmap { opacity, .. } = &mut i.kind {
+                    *opacity = 0.5;
+                }
+            },
+            |i| {
+                if let ItemKind::Pixmap { grayscale, .. } = &mut i.kind {
+                    *grayscale = true;
+                }
+            },
+        ];
+        for (idx, m) in mutations.into_iter().enumerate() {
+            let mut probe = it.clone();
+            m(&mut probe);
+            assert!(
+                probe.pixmap_needs_reset(),
+                "第 {idx} 项偏离应被识别为需要重置"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_pixmap_commands_undo_redo_as_one_unit() {
+        use crate::commands::{CropItems, MultiCommand, SetPixmapProps};
+
+        let mut session = crate::session::Session::new();
+        let mut it = Item::new_pixmap(3, None, (200, 100), 10.0, 20.0, 1.2, 1.2);
+        let crop = CropRect::new(20.0, 10.0, 90.0, 50.0);
+        it.transform = it.transform_after_crop(crop).unwrap();
+        if let ItemKind::Pixmap {
+            crop: c,
+            opacity,
+            grayscale,
+            ..
+        } = &mut it.kind
+        {
+            *c = Some(crop);
+            *opacity = 0.3;
+            *grayscale = true;
+        }
+        it.transform.rotation = 0.5;
+        it.transform.flip_v = true;
+        let id = it.id;
+        let orig_transform = it.transform;
+        let orig_opacity = 0.3_f32;
+        session.scene.add_item(it);
+
+        let new_transform = session
+            .scene
+            .get_item(&id)
+            .unwrap()
+            .reset_pixmap_transform()
+            .unwrap();
+        let cmds: Vec<Box<dyn crate::commands::Command>> = vec![
+            Box::new(CropItems::new(
+                id,
+                Some(crop),
+                None,
+                orig_transform,
+                new_transform,
+            )),
+            Box::new(
+                SetPixmapProps::new(id)
+                    .with_opacity(orig_opacity, 1.0)
+                    .with_grayscale(true, false),
+            ),
+        ];
+        session.push(Box::new(MultiCommand::new(cmds)));
+
+        let get = |s: &crate::session::Session| {
+            let it = s.scene.get_item(&id).unwrap();
+            let (crop, op, gray) = match &it.kind {
+                ItemKind::Pixmap {
+                    crop,
+                    opacity,
+                    grayscale,
+                    ..
+                } => (*crop, *opacity, *grayscale),
+                _ => unreachable!(),
+            };
+            (it.transform, crop, op, gray)
+        };
+
+        let (t_now, c_now, o_now, g_now) = get(&session);
+        assert_eq!(c_now, None);
+        assert_eq!(o_now, 1.0);
+        assert!(!g_now);
+        assert!((t_now.rotation - new_transform.rotation).abs() < 1e-6);
+
+        assert!(session.undo(), "一步 Ctrl+Z 应回滚整批重置");
+        let (t_undo, c_undo, o_undo, g_undo) = get(&session);
+        assert_eq!(c_undo, Some(crop));
+        assert!((o_undo - orig_opacity).abs() < 1e-6);
+        assert!(g_undo);
+        assert!((t_undo.pos.x - orig_transform.pos.x).abs() < 1e-4);
+        assert!((t_undo.pos.y - orig_transform.pos.y).abs() < 1e-4);
+        assert!((t_undo.scale.x - orig_transform.scale.x).abs() < 1e-4);
+        assert!((t_undo.rotation - orig_transform.rotation).abs() < 1e-4);
+        assert_eq!(t_undo.flip_v, orig_transform.flip_v);
+
+        assert!(session.redo(), "redo 应重新应用全部重置");
+        let (_, c_redo, o_redo, g_redo) = get(&session);
+        assert_eq!(c_redo, None);
+        assert_eq!(o_redo, 1.0);
+        assert!(!g_redo);
     }
 
     #[test]

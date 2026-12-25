@@ -469,6 +469,23 @@ impl PReferZApp {
                     }
                 },
             );
+            // 重置图片：恢复所有可无损恢复的属性（完整原图/翻转/旋转/透明度/灰度），
+            // 无可重置项时禁用；多选各自围绕自身中心处理并合成一条 undo。
+            let can_reset = self.selected_pixmaps_need_reset();
+            let hint = t(self.lang, T::TooltipResetImageHint);
+            if ui
+                .add_enabled(
+                    can_reset,
+                    egui::Button::new(format!("\u{1F504} {}", t(self.lang, T::MenuResetImage))),
+                )
+                .on_hover_text(hint)
+                .on_disabled_hover_text(hint)
+                .clicked()
+            {
+                self.reset_selected_pixmaps();
+                self.context_menu_open = false;
+            }
+            ui.separator();
         }
 
         // —— 多选批量操作：归一化尺寸（Pixmap ≥2） / 排列对齐分布（≥2） ——
