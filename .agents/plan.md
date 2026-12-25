@@ -279,7 +279,7 @@
 
 ---
 
-## 图片侧栏格式入口与右键重置（2026-12-25 用户拍板，实施中）
+## 图片侧栏格式入口与右键重置（2026-12-25 用户拍板，代码已交付待人工复验）
 
 > 来源：G-V 复验通过后用户提议「右侧栏出现图片当前格式和转换选项」「右键加图片重置」，
 > 并确认三项拍板：①侧栏用「格式文本 + PNG/JPG/WebP 三按钮」；②右键**单个「重置图片」菜单项**，
@@ -293,18 +293,18 @@
 
 ### 决策与实施批次（每步独立 commit，与 docs 分开）
 
-- [ ] **P-CONV-R（`fix(convert)` 先行）**：修连续触发格式转换覆盖 `bg_ops.convert_rx` 导致前批结果丢失、`pending` 计数泄漏进度条卡死。
+- [x] **P-CONV-R（`fix(convert)` 先行）**：`b7aea2d`（2026-12-25，含后台真实闭环单测）。修连续触发格式转换覆盖 `bg_ops.convert_rx` 导致前批结果丢失、`pending` 计数泄漏进度条卡死。
   - `BackgroundOps::start_convert` 返回 `bool`：`convert_rx.is_some()` 时直接早退返回 `false`（不建通道、不增 `pending`）；新增 `convert_in_progress()` 查询。
   - `start_convert_selected` 检测进行中则 Flash 新 i18n `FlashConvertInProgress`（中英）并拦截；右键「转换格式」三个子项在转换进行中禁用。
   - L1 单测：占位 `convert_rx` 后调用 `start_convert` 返回 `false` 且 `pending` 不变。
-- [ ] **P-FMT（`feat(props)`）**：右侧栏 `render_pixmap_props` 灰度下方新增分隔 + 存储格式区。
+- [x] **P-FMT（`feat(props)`）**：`1a2f952`（2026-12-25，含格式识别与去重计数单测）。右侧栏 `render_pixmap_props` 灰度下方新增存储格式区（空格分隔）+ 转换三按钮。
   - 格式行：按 `texture_id` 去重后用 `image::guess_format` 统计格式名（`PNG`/`JPG`/`WebP`/`GIF`/`BMP` 等，未识别回退扩展名大写或 `?`）。
     全部一致显示 `格式：PNG`（i18n `PixmapFormatLabel`：中文「格式」/ EN "Format"）；不一致显示 `格式：不一致`（复用 `PropsMixedValue`）并在下一行弱色小字列出 `PNG×3 · JPG×2` 明细。
   - 转换按钮行：`[PNG] [JPG] [WebP]`（复用 `ExportToPng/Jpg/WebP` 文案）+ hover「转换格式」（`MenuConvertFormat`）提示；点击调 `start_convert_selected`。
     启用条件：`!convert_in_progress()`，且非「仅单张且该张已是此格式」（单选同格式置灰防误点；多选全启用让部分匹配的图仍可批量统一）。
   - 纯函数单测：格式识别映射与多格式计数汇总（含副本同 `texture_id` 去重）。
-- [ ] **P-RST（`feat`）**：右键菜单「转换格式」下方新增单项「重置图片」（图标 `\u{1F504}` 走单色 emoji 字体，与右键现有 `🖼`/`📐` 一致；i18n `MenuResetImage` 中文「重置图片」/ EN "Reset image"）。
-  - 核心层 `Item::reset_pixmap_transform(&self) -> Option<Transform>`（L1 纯函数）：先 `transform_after_crop(整图)` 展开 crop（可见内容位置不动、scale 反推回未裁剪等效比例），再绕展开后整图中心将 `rotation → 0`、`flip_h/v → false` 求新 `pos`（矩阵用 `local_to_canvas` 推导，不手算三角函数）。返回结果保持显示尺寸比例与中心不动。
+- [x] **P-RST（`feat`）**：`577b610`（2026-12-25，含几何精度与 `Session` undo/redo 一步往返单测；单测驱动把中心锚点从「展开后整图中心」修正为「重置前可见区域 quad 中心」，避免被裁部分长回时原可见内容中心偏移）。右键菜单「转换格式」下方新增单项「重置图片」（图标 `\u{1F504}` 走单色 emoji 字体，与右键现有 `🖼`/`📐` 一致；i18n `MenuResetImage` 中文「重置图片」/ EN "Reset image"）。
+  - 核心层 `Item::reset_pixmap_transform(&self) -> Option<Transform>`（L1 纯函数）：先 `transform_after_crop(整图)` 得展开整图的 scale（反推回未裁剪等效比例），再以**重置前可见区域 quad 中心**在画布上的位置为锚点将 `rotation → 0`、`flip_h/v → false` 求新 `pos`（矩阵用 `local_to_canvas` 推导，不手算三角函数）。返回结果保持显示尺寸比例与当前可见中心不动。
   - 判定「需要重置」显式用字段：`crop.is_some() || flip_h || flip_v || |rotation| > 1e-6 || opacity < 1.0 || grayscale`（避免浮点微差产生空 undo）。
   - 右键入口：选中含 ≥1 个 Pixmap 时显示，`selected_pixmaps_need_reset()` 为 false 时禁用；hover tooltip（i18n `TooltipResetImageHint`）说明重置范围「恢复完整图片，清除翻转、旋转、灰度并恢复 100% 不透明度（保持当前显示大小）」。
   - 执行 `reset_selected_pixmaps()`：逐张生成 `CropItems`（写 `crop=None` + 新 `transform`）与必要的 `SetPixmapProps`（opacity/grayscale），打包**一条 `MultiCommand`** 一次 Ctrl+Z 全回滚；若被重置图正处于 `crop_mode` 则退出裁剪模式；Flash 提示（i18n `FlashImagesReset`）。
