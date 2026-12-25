@@ -142,8 +142,8 @@ impl PReferZApp {
         // 单张图片 → 系统剪贴板（多选 / 非图片不走此路）
         if n == 1 {
             if let Some(item) = items.first() {
-                if let ItemKind::Pixmap { texture_id, .. } = &item.kind {
-                    self.copy_pixmap_to_system_clipboard(*texture_id);
+                if matches!(item.kind, ItemKind::Pixmap { .. }) {
+                    self.copy_pixmap_to_system_clipboard(item);
                 }
             }
         }
@@ -171,24 +171,31 @@ impl PReferZApp {
         }
     }
 
-    /// 把 `rgba_pixel_cache` 中该纹理的像素写入系统剪贴板（单图复制）。
-    /// 像素缓存缺失（理论上不该发生：可见 Pixmap 均已解码）或剪贴板打开失败
-    /// 时静默降级——内部缓冲已存，Ctrl+V 仍可用。
-    fn copy_pixmap_to_system_clipboard(&mut self, texture_id: u64) {
-        let Some(rgba) = self.rgba_pixel_cache.get(&texture_id) else {
+    /// 把单张 Pixmap **画布上可见的像素**（crop UV 子区 + flip 镜像，CB4）写入系统剪贴板。
+    /// 未裁剪且无翻转时零拷贝借用缓存；像素缓存缺失或剪贴板打开失败时静默降级——
+    /// 内部缓冲已存，应用内 Ctrl+V 仍可用且保留全部原始属性。
+    fn copy_pixmap_to_system_clipboard(&mut self, item: &Item) {
+        let ItemKind::Pixmap { texture_id, .. } = &item.kind else {
             return;
         };
-        let Some(&(w, h)) = self.rgba_size_cache.get(&texture_id) else {
+        let Some(rgba) = self.rgba_pixel_cache.get(texture_id) else {
+            return;
+        };
+        let Some(&(w, h)) = self.rgba_size_cache.get(texture_id) else {
+            return;
+        };
+        let Some((width, height, bytes)) = visible_pixmap_rgba(item, (w, h), rgba.as_slice())
+        else {
             return;
         };
         let Ok(mut clipboard) = arboard::Clipboard::new() else {
             return;
         };
-        // set_image 同步把像素拷进 Win32 全局内存后才返回，借用缓存即可，无需 clone 全图。
+        // set_image 同步把像素拷进 Win32 全局内存后才返回；未裁剪无翻转走 Cow::Borrowed 零拷贝。
         let _ = clipboard.set_image(arboard::ImageData {
-            width: w as usize,
-            height: h as usize,
-            bytes: std::borrow::Cow::Borrowed(rgba.as_slice()),
+            width,
+            height,
+            bytes,
         });
     }
 
@@ -1292,9 +1299,87 @@ pub(crate) fn pixmap_sample_pixel(
     ))
 }
 
+/// 提取单张 Pixmap 在画布上**可见的像素区域**（CB4：crop UV 子区 + flip_h/v 镜像），
+/// 供单图复制写系统剪贴板 `set_image` 使用。
+///
+/// - UV 子区公式与 `render.rs` 的 mesh UV、`pixmap_sample_pixel` 完全一致：
+///   `crop` 以原图像素为单位、按 `base_size` 归一后映射到 RGBA 缓存像素坐标（`round` 取整到像素边界）。
+/// - `flip_h`/`flip_v` 由 `local_to_canvas` 交换局部顶点实现，因此屏幕上看到的左右/上下
+///   与未翻转局部坐标相反；导出位图按屏幕方向排布，故对应行/列做镜像。
+/// - **零拷贝快路径**：裁剪区即整图（含无 crop）且无翻转时返回 `Cow::Borrowed`。
+/// - 裁剪越界或退化（映射后为空矩形）时回退整图，避免写出 0 尺寸的空白剪贴板。
+/// - 不烘焙 `rotation`/`grayscale`/`opacity`：剪贴板写位图而非画布快照；应用内 `Ctrl+V`
+///   因 CB1 剪贴板令牌未变仍优先走内部缓冲，完整属性不丢。
+pub(crate) fn visible_pixmap_rgba<'a>(
+    item: &Item,
+    rgba_size: (u32, u32),
+    rgba: &'a [u8],
+) -> Option<(usize, usize, std::borrow::Cow<'a, [u8]>)> {
+    let ItemKind::Pixmap { crop, .. } = &item.kind else {
+        return None;
+    };
+    let (w, h) = rgba_size;
+    let (w_us, h_us) = (w as usize, h as usize);
+    if w == 0 || h == 0 || rgba.len() < w_us * h_us * 4 {
+        return None;
+    }
+    let (flip_h, flip_v) = (item.transform.flip_h, item.transform.flip_v);
+    let (mut x0, mut y0, mut x1, mut y1) = (0u32, 0u32, w, h);
+    if let Some(c) = crop {
+        let bw = item.base_size().x.max(1.0);
+        let bh = item.base_size().y.max(1.0);
+        let u_min = (c.x / bw).clamp(0.0, 1.0);
+        let u_max = ((c.x + c.width) / bw).clamp(0.0, 1.0);
+        let v_min = (c.y / bh).clamp(0.0, 1.0);
+        let v_max = ((c.y + c.height) / bh).clamp(0.0, 1.0);
+        let cx0 = (u_min * w as f32).round() as i64;
+        let cx1 = (u_max * w as f32).round() as i64;
+        let cy0 = (v_min * h as f32).round() as i64;
+        let cy1 = (v_max * h as f32).round() as i64;
+        if cx1 > cx0
+            && cy1 > cy0
+            && cx0 >= 0
+            && cy0 >= 0
+            && cx1 <= i64::from(w)
+            && cy1 <= i64::from(h)
+        {
+            x0 = cx0 as u32;
+            y0 = cy0 as u32;
+            x1 = cx1 as u32;
+            y1 = cy1 as u32;
+        }
+    }
+    let (pw, ph) = (x1 - x0, y1 - y0);
+    if x0 == 0 && y0 == 0 && pw == w && ph == h && !flip_h && !flip_v {
+        return Some((
+            w_us,
+            h_us,
+            std::borrow::Cow::Borrowed(&rgba[..w_us * h_us * 4]),
+        ));
+    }
+    let (pw_us, ph_us) = (pw as usize, ph as usize);
+    let mut out = vec![0u8; pw_us * ph_us * 4];
+    for oy in 0..ph_us {
+        let sy = y0 as usize + if flip_v { ph_us - 1 - oy } else { oy };
+        if !flip_h {
+            let src = (sy * w_us + x0 as usize) * 4;
+            let dst = oy * pw_us * 4;
+            out[dst..dst + pw_us * 4].copy_from_slice(&rgba[src..src + pw_us * 4]);
+        } else {
+            for ox in 0..pw_us {
+                let sx = x0 as usize + (pw_us - 1 - ox);
+                let src = (sy * w_us + sx) * 4;
+                let dst = (oy * pw_us + ox) * 4;
+                out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+            }
+        }
+    }
+    Some((pw_us, ph_us, std::borrow::Cow::Owned(out)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{pixmap_sample_pixel, Item, ItemKind};
+    use super::{pixmap_sample_pixel, visible_pixmap_rgba, Item, ItemKind};
     use preferz_core::item::{CropRect, ItemLocalSpace};
     use preferz_core::spaces::CanvasPoint;
     type ItemLocalPoint = euclid::Point2D<f32, ItemLocalSpace>;
@@ -1407,6 +1492,97 @@ mod tests {
             let p_local = inv.transform_point(canvas_left);
             let sampled = pixmap_sample_pixel(&item, p_local.x, p_local.y, (w, h), &rgba).unwrap();
             assert_eq!(sampled.2, [255, 255, 0, 255]);
+        }
+    }
+
+    /// 生成 R=x、G=y、B=0、A=255 的坐标编码图，像素来源位置一目了然。
+    fn coord_rgba(w: u32, h: u32) -> Vec<u8> {
+        let mut v = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                v[i..i + 4].copy_from_slice(&[x as u8, y as u8, 0, 255]);
+            }
+        }
+        v
+    }
+
+    fn out_px(out: &[u8], width: usize, ox: usize, oy: usize) -> [u8; 4] {
+        let i = (oy * width + ox) * 4;
+        [out[i], out[i + 1], out[i + 2], out[i + 3]]
+    }
+
+    #[test]
+    fn cb4_uncropped_or_full_crop_without_flip_borrows_zero_copy() {
+        let rgba = coord_rgba(16, 16);
+        let mut item = Item::new_pixmap(1, None, (16, 16), 0.0, 0.0, 1.0, 1.0);
+        let (w, h, cow) = visible_pixmap_rgba(&item, (16, 16), &rgba).unwrap();
+        assert_eq!((w, h), (16, 16));
+        assert!(matches!(cow, std::borrow::Cow::Borrowed(_)));
+
+        if let ItemKind::Pixmap { crop, .. } = &mut item.kind {
+            *crop = Some(CropRect::new(0.0, 0.0, 16.0, 16.0));
+        }
+        let (_, _, cow_full) = visible_pixmap_rgba(&item, (16, 16), &rgba).unwrap();
+        assert!(matches!(cow_full, std::borrow::Cow::Borrowed(_)));
+
+        // 越界退化裁剪回退整图而非空位图
+        if let ItemKind::Pixmap { crop, .. } = &mut item.kind {
+            *crop = Some(CropRect::new(30.0, 30.0, 5.0, 5.0));
+        }
+        let (w2, h2, cow_fallback) = visible_pixmap_rgba(&item, (16, 16), &rgba).unwrap();
+        assert_eq!((w2, h2), (16, 16));
+        assert!(matches!(cow_fallback, std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn cb4_crop_and_flip_extracts_exact_source_pixels_and_matches_canvas_view() {
+        let rgba = coord_rgba(16, 16);
+        let mut item = Item::new_pixmap(1, None, (16, 16), 10.0, 20.0, 1.0, 1.0);
+
+        for (flip_h, flip_v) in [(false, false), (true, false), (false, true), (true, true)] {
+            item.transform.flip_h = flip_h;
+            item.transform.flip_v = flip_v;
+            if let ItemKind::Pixmap { crop, .. } = &mut item.kind {
+                *crop = Some(CropRect::new(4.0, 2.0, 6.0, 4.0)); // x∈[4,10), y∈[2,6)
+            }
+            let (ow, oh, bytes) = visible_pixmap_rgba(&item, (16, 16), &rgba).unwrap();
+            assert_eq!((ow, oh), (6, 4));
+            assert!(matches!(bytes, std::borrow::Cow::Owned(_)));
+
+            let (left_x, right_x) = if flip_h { (9, 4) } else { (4, 9) };
+            let (top_y, bot_y) = if flip_v { (5, 2) } else { (2, 5) };
+            assert_eq!(out_px(&bytes, ow, 0, 0), [left_x, top_y, 0, 255]);
+            assert_eq!(out_px(&bytes, ow, 5, 0), [right_x, top_y, 0, 255]);
+            assert_eq!(out_px(&bytes, ow, 0, 3), [left_x, bot_y, 0, 255]);
+            assert_eq!(out_px(&bytes, ow, 5, 3), [right_x, bot_y, 0, 255]);
+
+            // 与画布实际渲染交叉验证：屏幕 AABB 上 (ox,oy) 处的画布点经逆变换采样
+            // （render.rs 同款 UV 映射），必须等于导出位图对应像素（rotation=0 正立）。
+            let corners = item.canvas_corners();
+            let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for c in corners {
+                min_x = min_x.min(c.x);
+                min_y = min_y.min(c.y);
+                max_x = max_x.max(c.x);
+                max_y = max_y.max(c.y);
+            }
+            let inv = item.local_to_canvas().inverse().unwrap();
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let cx = min_x + (ox as f32 + 0.5) / ow as f32 * (max_x - min_x);
+                    let cy = min_y + (oy as f32 + 0.5) / oh as f32 * (max_y - min_y);
+                    let local = inv.transform_point(CanvasPoint::new(cx, cy));
+                    let (_, _, expected) =
+                        pixmap_sample_pixel(&item, local.x, local.y, (16, 16), &rgba).unwrap();
+                    assert_eq!(
+                        out_px(&bytes, ow, ox, oy),
+                        expected,
+                        "屏幕位置 ({ox},{oy}) 与导出像素不一致 (flip_h={flip_h}, flip_v={flip_v})"
+                    );
+                }
+            }
         }
     }
 }
