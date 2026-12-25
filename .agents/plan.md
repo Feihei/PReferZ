@@ -277,79 +277,7 @@
 
 ---
 
-## v0.9.0 冲刺批次：看图体验包（E3 + E4 + E5 + E2-Lite，代码已交付待人工复验）
-
-> 拍板结论（2026-12-25）：采用**路线 A**——本版只做 `E3`（F11 全屏 + Tab 纯净视图）、`E4`（全局画布底色 + 透明棋盘格）、`E5`（吸色自动复制 HEX）、`E2-Lite`（画布级防误触锁），完成后人工复验通过再 bump `0.9.0` 发版。
-> - **E7 对齐参考线**：移出 v0.9.0，发版后独立立项专注做（只做移动边缘/中心吸附 + 参考线 + Alt 临时禁用，不做间距/尺寸匹配）。
-> - **E2-Full 逐项 `item.locked` 锁**：本期**不做**（需 `.prz` `items` 加列 + undo Command + 12+ 修改入口守卫与矩阵级复验）；画布锁已覆盖防误触核心诉求，后续若确需「锁底图但仍移动便签」再单独立项。
-> - 四项全部按拍板推荐形态执行（见各条细节）。每步独立 commit、代码与 docs 分开，提交前非沙箱跑 fmt / clippy -D warnings / workspace test（带 `set -o pipefail`）。
-
-### 已核实的代码事实与约束
-
-- **键位空闲**：`F11` 与 `Tab` 均未出现在 `default_binds()`（`Tab` 已在 `BindKey` 枚举内）；`Ctrl+Shift+L` 未占用（`L` 裸键是 `ToolLine`）。`ToggleToolbar=T`、`TogglePropsPanel=N` 已有 `self.toolbar_visible` / `self.props_visible`。
-- **`zoom_hud_focused` 复位陷阱**：`render_hud`（`mod.rs:3007`）每帧开头把 `self.zoom_hud_focused = false` 复位。若纯净视图直接跳过 `render_hud` 而不复位，一旦进入前该标志为 true 会导致 `handle_shortcuts` 永久 return（快捷键死锁）→ 纯净视图分支必须显式复位（或每帧主流程无条件复位，与 `link_input_focused` 同写法）。
-- **`Esc` 取消语义**：`handle_shortcuts`（`mod.rs:3835`）用 `self.cancel_pressed(ctx)` 关菜单/导出框/取色器；`cancel_pressed` 自带 `Esc` 硬兜底（`mod.rs:4011`）。纯净视图/画布锁的 `Esc` 消费必须放在**文本编辑守卫之后、普通 Cancel 逻辑之前**，避免与文本编辑抢键。
-- **配置持久化**：`UserConfig` 在 `preferz_app/config.rs:50`，所有字段 `#[serde(default)]`；`PReferZApp::persist_config()`（`settings.rs:115`）**逐字段构造** `UserConfig`，新增字段必须同步改 `persist_config` 与 `PReferZApp` 初始化（从 `cfg` 读出）。
-- **背景色 5 处调用点**：仅 `mod.rs:1816`（编辑画布，叠加 `bg_alpha_u8`）使用自定义底色/棋盘格；`present.rs:168`（Present 演示）与 `export_dialog.rs:185/391/526`（导出预览与导出背景）**保持 `self.theme.canvas_bg(ctx)` 原规则不动**。`export_dialog.rs:290` 已有 `draw_checkerboard` 可提炼复用（棋盘格 alpha 同样叠 `bg_alpha_u8`，不破坏窗口半透明线性规则）。
-- **撤销兜底现状**：App 所有场景修改都经 `push_cmd`（`mod.rs:1227`）或 `perform_undo`/`perform_redo`（`mod.rs:1291/1313`）；画布锁**不改 `push_cmd`**（避免后台异步导入/转换完成回包被误吞），而是拦在**输入分发与鼠标手势入口**。
-- **arboard 写文本**：现有读取用 `clipboard.get().file_list()` 构建器风格（`file_io.rs:544`），写文本对应 `clipboard.set().text(s)`（或 `set_text`）。
-
-### 实施批次（按顺序，每批独立 commit）
-
-- [x] **V-I18N（`fix(i18n)`）**：`fee9513`：修 `settings.rs:560` 颜色浮层硬编码中文 `format!("位置: ({}, {})")` ——新增 `T::ColorPickerPos`（EN `"Position"` / ZH `"位置"`），改为 `format!("{}: ({}, {})", t(self.lang, T::ColorPickerPos), sample.px, sample.py)`。其余 `RGB:`/`Alpha:`/`HEX:` 属通用格式标签不动，严格不扩大范围。
-- [x] **V-E3（`feat(view)`）F11 全屏 + Tab 纯净视图**：`dc4a569`
-  - `keymap.rs` 新增 `Action::ToggleFullscreen`（默认 `[F11]`）、`Action::TogglePureView`（默认 `[Tab]`），入 `Action::ALL` 与 `default_binds()`。
-  - App 字段：`pure_view: bool`（默认 false，会话态不进配置/undo）、`pure_view_entered_at: Option<Instant>`。
-  - `ToggleFullscreen` 在 `handle_shortcuts` 文本编辑守卫**之前**处理（与 Quit/Present 同级）：读 `ctx.input(|i| i.viewport().fullscreen)` 当前值（`None` 回退本地跟踪）发 `ViewportCommand::Fullscreen(!cur)`。Present 模式下也允许 F11。
-  - `pure_view` 下 `ui()` 跳过 `render_main_menu` / `render_toolbar` / `render_props_panel` / `render_hud` / `render_debug_panel`；进入时顺手 `context_menu_open = false`、`settings_open = false`，并复位 `zoom_hud_focused = false`；画布 `CentralPanel` 与元素正常渲染、交互与平移缩放完全保留。
-  - `TogglePureView` 键切换纯净视图；纯净视图下 `cancel_pressed(ctx)`（Esc）**优先只退出纯净视图并 return**（不退全屏、不清选区、不改选区状态）。
-  - 纯净视图提示：独立 `render_pure_view_hint(ctx)`（不依赖 `render_hud`），进入后前 3 秒在底部中央显示弱色小字（i18n `PureViewExitHint`：「按 Tab 或 Esc 退出纯净视图」/ "Press Tab or Esc to exit distraction-free view"），超时后隐藏；鼠标移到底部中央窄条区域时再显示。
-  - 单测：两个新 Action 的默认键位命中（F11/Tab 按下沿、不与既有绑定冲突检查 `default_binds` 唯一性测试若已有则自动覆盖）、纯净视图状态切换纯函数/布尔语义。
-- [x] **V-E4（`feat(canvas)`）自定义画布底色 + 透明棋盘格（全局 `config.json`）**：`1210a0b`
-  - `UserConfig` 新增 `#[serde(default)] canvas_bg_custom: Option<[u8; 3]>`（`None` = 跟随主题，默认 `None`）与 `#[serde(default)] canvas_checkerboard: bool`（默认 false）；同步 `Default` impl、`persist_config()` 构造、`PReferZApp` 对应两个字段与初始化。
-  - 纯函数 `effective_canvas_bg(mode: ThemeMode, custom: Option<[u8;3]>, ctx: &Context) -> [u8;3]`（`None` 走 `theme.canvas_bg`，`Some` 用自定义值）；棋盘格绘制提炼为公共 helper（12px 屏幕格，浅灰 `#D0D0D0` / 深灰 `#9A9A9A` 固定两色或按底色亮度微调，alpha 叠 `bg_alpha_u8`）。开启棋盘格时用棋盘格铺满 `rect + central_margin` 替代纯色 `rect_filled`。
-  - 设置面板（`settings.rs` 主题行附近）新增「画布背景」行：预设按钮/下拉「跟随主题 / 中灰 #808080 / 深灰 #2D2D30 / 纯白 #FFFFFF / 自定义」+ 自定义色块按钮（`egui::color_picker::color_edit_button_srgba` 或 `rgb`）+「透明棋盘格」`Checkbox`；任何变更调 `self.persist_config()`。i18n 新增对应中英文案（EN 表禁 CJK）。
-  - 单测：`effective_canvas_bg` 优先级与 `None` 回退、`UserConfig` 旧 JSON 缺字段反序列化默认与 roundtrip。
-- [x] **V-E5（`feat(picker)`）吸色自动复制 HEX + 防误粘色值便签**：`0d18ae3`
-  - `pick_color_at` 采样成功后：`let hex = format!("#{r:02X}{g:02X}{b:02X}");` 用 `arboard::Clipboard::new()` + `clipboard.set().text(hex.clone())` 写入系统剪贴板文本；**写入成功后**采样 `clipboard_change_token()`（返回 `Option<crate::clipboard_token::ClipboardToken>`），`clipboard_change_token()` 返回 `Some(tok)` 时记入新字段 `last_copied_color_hex: Option<(String, crate::clipboard_token::ClipboardToken)>`（取不到令牌则不启用该守卫），并 Flash「已复制色值 #RRGGBB」（i18n `FlashColorCopiedHex` 支持 `{}` 占位 `fill`）。写剪贴板失败只更新浮层不弹错。
-  - 粘贴防自伤（`file_io.rs` `paste_from_clipboard_as` 文本分支前）：纯函数 `is_just_copied_color_text(text: &str, last_hex: Option<&str>) -> bool`（`text.trim()` 与 `last_hex` `eq_ignore_ascii_case`）；当命中且当前 `clipboard_change_token() == last_token`（外部未再改剪贴板）→ **跳过文本便签分支**，继续走位图/内部缓冲回退；最终无可粘贴对象时 Flash 提示「剪贴板中是你刚复制的色值，未粘贴为文本」（i18n `FlashClipboardOnlyColorHex`）而非生成便签。外部之后复制了同样的 hex 字符串（token 已变）→ 正常粘为文本便签。
-  - 单测：hex 格式化（含大小写与大写 HEX）、`is_just_copied_color_text`（大小写/前后空白/非色值文本）、以及 token 未变跳过 + token 已变放行决策纯函数测试。
-- [x] **V-E2L（`feat(lock)`）E2-Lite 画布级防误触锁**：`1b6314e`
-  - App 字段 `canvas_locked: bool`（默认 false；会话态**不写 `.prz`、不写 config、不进 undo**）；新建/打开画布重置为 false。切换函数 `set_canvas_locked(&mut self, on: bool)` / `toggle_canvas_lock(&mut self)`：
-    - **开启前置守卫**：若正处于文本编辑（`editing_text.is_some()`）或裁剪模式（`crop_mode.is_some()`）→ 拒绝开启并 Flash 提示（i18n `FlashLockBlockedEditing`），绝不丢弃未确认输入/裁剪。
-    - 开启时副作用：`deselect_all()`、`self.tool = Tool::Select`、`context_menu_open = false`、`transform_handles.hover_handle = Handle::None`；开启本身不产生 undo、不 `mark_dirty`。
-  - `keymap.rs` 新增 `Action::ToggleCanvasLock`（默认 `[Ctrl+Shift+L]`，入 `Action::ALL`/`default_binds`）；锁定时 Esc 也可解锁（见下）。
-  - **快捷键守卫**（`handle_shortcuts` 在文本编辑守卫后插入）：
-    - `ToggleCanvasLock` 随时生效；全屏/纯净视图切换、Present 切换、Quit/CloseWindow 保持原有位置生效（在守卫前已处理或守卫函数内放行）。
-    - 若 `self.canvas_locked`：调 `handle_canvas_locked_shortcuts(ctx)` 后 `return`。该函数只放行：缩放类（`FitToScreen`/`Zoom100`/`ZoomToSelection`）、面板显隐（`ToggleToolbar`/`TogglePropsPanel`）、纯读取的 `Copy`（`copy_selected` 只写剪贴板/内部缓冲不改画布）；其余键（Undo/Redo/Delete/Paste/Duplicate/Group/对齐/翻转/工具切换/新增图表流程图等）**一律不执行**——对 Delete/Paste/Undo/工具键给一次性轻量 Flash「画布已锁定」（`FlashCanvasLocked`，因只在按键命中时触发不会每帧刷屏）。
-  - **鼠标画布交互守卫**（`CentralPanel` 内）：锁定时——
-    - 左键拖拽（`response.dragged_by(PointerButton::Primary)`）直接 `viewport.pan_by_screen_egui(response.drag_delta())` 平移画布（与中键同语义，内容跟随鼠标）；光标显示 `Grab`/`Grabbing`；跳过 `begin_drag`/`end_drag`/框选/手柄 hover/双击编辑与双击适配块；`deselect_all` 已在开启锁时执行，锁定期不新建选区。
-    - 中键拖拽、滚轮缩放、触控板捏合与双指滚动保持原逻辑不动（天然放行）。
-    - 右键点击打开右键菜单时，`render_context_menu` 开头加 `if self.canvas_locked` 分支：只画「解锁画布」和「适应全图（Shift+1）」两项后 `return`（复用现有关闭菜单/Esc 关菜单流程）。
-    - 拖放导入（`ui()` 顶部 `dropped` 循环）：锁定时 `.prz` 项目文件照常允许打开，图片等其它文件拦截并 Flash `FlashCanvasLocked`（防止外部拖图进来绕过锁）。
-  - **HUD / 主菜单入口**：HUD 左下胶囊末尾加一个 painter 手绘小锁按钮（锁钩圆弧 + 圆角锁体，参照主菜单 `☰` painter 画法，避免字体 cmap 缺字形；锁定时高亮态）随时可点开关；主菜单加「锁定画布 / 解锁画布」条目（带 `shortcut_hint` 显示 `Ctrl+Shift+L`）。锁定时主菜单只渲染精简项（解锁画布、适应全图、导出两项、演示、全屏/纯净视图切换、设置、关于），不提供导入图片/新建/粘贴等修改入口。
-  - 单测：纯函数 `canvas_lock_blocks_action(action: Action) -> bool`（白名单表驱动，覆盖 Undo/Redo/Delete/Paste/Copy/FitToScreen/ToggleCanvasLock 等代表项）、默认快捷键 `Ctrl+Shift+L` 命中、锁定开启前置守卫条件（编辑/裁剪中拒开）可测部分抽纯函数测试。
-- [x] **V-DOCS**：同步 `CHANGELOG.md` 与 `plan.md`（代码 commit 与门禁结果已回填，标已交付待人工复验）。
-- [ ] **V-BATCH-V 人工复验清单（共 11 条，全部通过后清账并 bump `0.9.0`）**：
-  1. **E3 F11**：普通窗口按 `F11` 进系统全屏、再按 `F11` 退出；在文字输入框聚焦时按 `F11` 也能切全屏；
-  2. **E3 Tab 纯净视图**：按 `Tab` 后左上和右上浮动面板、右侧面板、左下 HUD 全部消失，底部出现短暂 3 秒退出提示（消失后鼠标移到底部中央会再出现），画布图片本身仍在且能滚轮缩放；按 `Esc` 只退出纯净视图，不会顺带退出全屏或清空选区（可先全屏 + 选中一张图验证）；再按 `Tab` 也能开关；
-  3. **E3 无死锁**：在 HUD 缩放百分比输入框聚焦后先按 `Esc` 退出输入，再按 `Tab` 进出纯净视图后，普通快捷键（如 `T`/`N`）依然正常响应；
-  4. **E4 底色预设**：设置面板「画布背景」选 `#808080` 中灰后画布底色立即变中灰，关闭重开软件仍保持；切回「跟随主题」恢复原主题底色；
-  5. **E4 透明棋盘格与导出隔离**：勾选「透明棋盘格」后画布显示规则灰白格，透明底 PNG 图片边缘清晰；打开导出对话框（不透明背景）和进入 `F5` 演示模式，确认它们仍用原主题背景色、不串入自定义底色/棋盘格；
-  6. **E5 吸色复制 HEX**：按 `I` 进入取色器点一张 JPG 图片某处，浮层 HEX 与画布色一致，且弹「已复制色值 #XXXXXX」提示；打开外部记事本 `Ctrl+V` 能粘出该 `#RRGGBB`；英文界面下浮层坐标行显示 `Position:` 而非中文；
-  7. **E5 防误粘色值**：紧接着上面刚吸完色（不做外部复制），在画布上按 `Ctrl+V` —— 画布上**不会**冒出写着 `#RRGGBB` 的文本便签；随后去外部记事本再复制一次文本（或复制另一段 `#RRGGBB` 文字）回画布 `Ctrl+V`，文本便签功能恢复正常；
-  8. **E2-Lite 开启与左键平移**：左下 HUD 最右侧点锁图标（或按 `Ctrl+Shift+L` / 主菜单「锁定画布」）加锁，锁图标变琥珀色、弹出锁定提示；此时在图上左键拖动 = 平移整个画布视图，**不会移动图片、不会框选出选区**；滚轮缩放和中键平移正常；
-  9. **E2-Lite 编辑全拦截**：锁定态按 `Delete`、`Ctrl+V`、`Ctrl+Z`、切换工具画矩形都改不了画布内容（弹「画布已锁定」提示）；右键画布只出现「解锁画布 / 适应全图」两项；主菜单也只剩精简只读项（没有导入图片/设置）；
-  10. **E2-Lite 解锁途径**：分别试 ①按 `Esc` 解锁、②点 HUD 锁图标解锁、③按 `Ctrl+Shift+L` 解锁；解锁后图片恢复正常选中/拖动，且整个加锁/解锁过程按 `Ctrl+Z` 没有多出「锁定」撤销步；
-  11. **E2-Lite 编辑态保护**：先在裁剪模式中或双击文字进入编辑态时尝试 `Ctrl+Shift+L` 加锁，应提示「请先完成或取消文字编辑 / 裁剪后再锁定画布」且**不丢未确认内容**；完成编辑后再加锁正常。
-
-> 复验通过后收尾：①清账 commit（把 V-BATCH-V 与已交付小节从 `plan.md` 清空、`CHANGELOG.md` 回填复验日期）→ ②独立 `chore(release): bump version to 0.9.0`（改根 `Cargo.toml` 与 `Cargo.lock` 版本号，非沙箱跑门禁）→ 用户自行 push / 打 tag。
-> 后续可选文档尾巴：内置帮助画布 `assets/help.prz` 尚未补 `F11`/`Tab`/`Ctrl+Shift+L` 等新键位说明（二进制画布文件，未在本批改动）。
----
-
-
-
-## 对标 BeeRef / PureRef / Excalidraw 功能增强建议（E 批次，2026-12-24 立项；E3/E4/E5/E2-Lite 已拍板入上方 v0.9.0 批次）
+## 对标 BeeRef / PureRef / Excalidraw 功能增强建议（E 批次，2026-12-24 立项；E3/E4/E5 与 E2-Lite 已随 v0.9.0 交付）
 
 > **BeeRef 覆盖核对结论**：BeeRef 官网列出的全部核心功能（移动/缩放/旋转/裁剪/翻转、按宽/高/面积批量归一、
 > 横/竖/最优排列、文字便签、置顶 + 无边框悬浮）PReferZ 均已覆盖且超集。**功能本体无欠账，唯一硬伤是 `.bee` 旧档不能直接打开**。
@@ -358,10 +286,7 @@
 | # | 建议项 | 价值与对标 | 现状 / 实现思路与工作量预估 |
 |---|---|---|---|
 | E1 | `.bee` 一次性只读导入器 | 让老 BeeRef 用户无损搬家（补 BeeRef 覆盖的唯一硬缺口） | ADR-0004 维持 `.prz` 唯一读写格式不变，只在打开对话框额外允许选 `.bee` 做**单向只读导入**：用 `SQLITE_OPEN_READ_ONLY` 读 BeeRef 9 列 items + transform 分列 + sqlar 图片，映射为 Pixmap/Text（忽略不支持的属性），导入后 `current_file = None` 要求另存为 `.prz`。L1 解析放 `preferz-fileio` 纯函数，配真实 `.bee` fixture 单测。工作量：中 |
-| E2 | 防误触锁定（锁定画布 / 锁定选中项） | 对标 PureRef 的 Lock；与已有「置顶 + 无边框 + 背景透明悬浮看图板」组合后刚需 | 画布锁（或锁选中 item）：锁定项跳过移动/缩放/旋转/删除/对齐修改，仍可选中查看、画布仍可平移缩放；HUD 加锁图标按钮（图标需核对思源黑体 cmap 有字形，如 🔒 在单色 emoji 字体里要实测）。工作量：小–中 |
-| E3 | `F11` 全屏 + 一键纯净视图 | PureRef 的 borderless/全屏看图、BeeRef 极简无干扰界面 | `F11` 在 `BindKey` 里存在但当前无 Action 绑定 → 新增 `Action::ToggleFullscreen` 发 `ViewportCommand::Fullscreen`；另加「纯净视图」开关一次隐藏主菜单、左右面板、顶部工具栏、左下 HUD 等全部 chrome（Esc / 再按快捷键退出），现有 `T`/`N` 只管单个面板保留不动。工作量：小 |
-| E4 | 自定义画布背景色 + 画布透明棋盘格 | 画师对色值依赖 18% 中性灰；透明 PNG 参考图需要棋盘格看 alpha 边缘（对标 PureRef 自定义底色） | 现状 `theme.canvas_bg(ctx)` 只随 Dark/Light 主题；设置面板加底色预设（18% 中性灰 `#808080`、深灰、白）+ 自定义取色与棋盘格开关，棋盘格 draw 纹理在导出对话框 `draw_checkerboard` 已有现成实现可提炼复用；导出合成图背景色规则保持不变。工作量：小 |
-| E5 | 取色器升级（复制 HEX/RGB + 色卡浮层） | 参考图取色后填进 PS/Blender 色值是核心动作；对标 PureRef 取色复制 | 现状 `pick_color_at` 只更新 `color_sample` 浮层不复制；补「点击采样后自动复制 `#RRGGBB` 到剪贴板（或按钮复制）+ 浮层显示 Hex 字符串与 RGB 数值」。全局屏幕取色（跨窗口吸色）需 Win32 屏幕 DC 截图，列为二期可选，不和画布取色混在一起。工作量：小（依赖 G5 先修裁剪取色偏移） |
+| E2-Full | 逐项 `item.locked` 防误触锁（E2-Lite 画布级锁已交付） | 「锁底图但仍移动便签」细粒度场景 | 需 `Item` 字段 + `.prz` schema 兼容 + undo Command + 12+ 修改入口守卫；画布级防误触已由 v0.9.0 的 `Ctrl+Shift+L` 画布锁覆盖。工作量：中–大（主要成本在复验矩阵） |
 | E6 | 选区主色板提取 | 参考图 → 一键生成配色色板放画布旁，画手/设计常用 | 纯 L1 算法放 `preferz-core`（从 `rgba_pixel_cache` 抽样像素做中位切分或 k-means 取 Top-N 主色，零新依赖），UI 侧生成一排小矩形 Shape 色块（或带 Hex 文本）`AddItems` 一条 undo。工作量：中 |
 | E7 | 对象间拖拽对齐参考线 + 边缘/中心磁吸 | **Excalidraw 对齐手感中最核心、目前最显差距的一块** | 现状 `core/snap.rs` 只算线性对象端点吸附轮廓，`drag.rs` 只有 `line_snaps`，移动图片/形状时无对齐提示。在 core 新增 L1 planner：拖动时以选中项组 AABB 的 left/centerX/right、top/centerY/bottom 对比其它可见项（排除自身与组内/选中项），屏幕阈值如 6px 换算画布容差，求最小吸附位移与匹配参考线线段；`drag.rs` 移动预览接入位移并在 L3 画虚线（Shift 约束轴与正交吸附规则需先定优先级）。工作量：中–大 |
 | E8 | 非破坏亮度/对比度/饱和度调节（可选，后置） | 压淡参考图当底稿、看明暗大关系；对标 PureRef 图像调节方向 | 与现有 `grayscale` 一样只存参数到 `ItemKind::Pixmap`（`#[serde(default)]` 零迁移），参数化纹理缓存（key 含亮度/对比度/饱和度哈希或只生成当前参数纹理）；排在后面不抢 P0/P1 资源。工作量：中 |
