@@ -269,13 +269,13 @@
   - G6 EXIF：`da4c434` + 文档缩进 lint 补修 `19cfb54`。新增 `image_util::orient_and_reencode_for_storage`（`into_decoder` 读 `orientation()` → `apply_orientation` → 非默认方向按原格式重编码剥离 EXIF、JPEG 用 q95；默认方向原字节不动）；接入 GUI 后台导入 `start_import`、GUI MCP `load_image`、CLI `load_image`（剪贴板像素无 EXIF 不动）。测试手工构造 APP1 TIFF EXIF orientation=6 的 4×2 JPEG → 转正 2×4、存盘字节无 EXIF 标签且默认解码正立、orientation=1 字节零改动。**G6-ICC 未做**：需引 `qcms` 新依赖，留待拍板（广色域参考图颜色偏灰/吸色差异为已知风险）。
   - G7 Undo 上限：`d006faa`（`perf(undo)`）。`Command::memory_weight()` 默认 0，`MultiCommand` 求和，`ReplacePixmapBytes` 计 `old.len() + new.len()`；`UndoStack` 默认上限 100 条 + 512MB 字节预算（`with_limits` 可调，`max_bytes=0` 关字节预算），入栈/undo/redo 同步维护字节计数从队首淘汰最老项且始终保留最新 1 条可撤。3 项 L1 单测。
   - G8 边角与文档：`a4edb6e`（`fix(fileio)`）。`tx.commit()` 后 `VACUUM` 失败降级 `log::warn!` 不返回 `Err`（避免误报保存失败与脏标记残留）；`live_textures` 改 `HashSet<String>` 消 O(N²)；`prz.rs` 注释、README 中英文主菜单导出说明（PNG/JPG/WebP/SVG/剪贴板 + 导出图片到目录）、AGENTS.md `PrzFile::open()` 同步。
-- [ ] **G-V 人工复验（G-IMG-1/2、G6、G7 建议真机确认）**：
+- [x] **G-V 人工复验（G-IMG-1/2、G6、G7，2026-12-25 真机复验全部通过）**：
   1. 6000px 级大图放大到 3×~5× 后笔触/材质明显变清晰（150ms 内后台替换），连续快速缩放不卡帧；缩回 100% 后回到 2048 预览；
   2. 切灰度开关响应快、画面与彩色图比例一致无拉伸；
   3. 带非对称 crop（裁左上角）+ 旋转 + 水平翻转的图片进入取色模式，点可见图四角与已知色块中心，色值与原图像素一致；
   4. 手机竖拍 EXIF orientation=6 的 JPG 导入即正立，保存重开仍正立、尺寸宽高一致，「原格式」导出文件也是正立；orientation=1 的图片导入后字节不变；
   5. 连续做 20+ 次不同图批量格式转换后 Ctrl+Z 可逐步撤销，历史超 100 步后最老步被淘汰但近期操作正常撤销/重做。
-- [x] **全量人工复验清账**（2026-12-24 通过）：G1 手测、CB-B 7 项、首次 `Win+V` 延迟渲染跟进、F-F 清单全部通过；可考虑发 v0.8.1
+- [x] **全量人工复验清账**（2026-12-24 通过 G1/CB/F-F，2026-12-25 通过 G-V）：G1 手测、CB-B 7 项、首次 `Win+V` 延迟渲染跟进、F-F 清单、G-V 5 项全部通过；可考虑发 v0.8.1
 
 ---
 

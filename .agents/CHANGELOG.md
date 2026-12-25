@@ -2540,4 +2540,4 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **G6 EXIF（`da4c434` + lint 补修 `19cfb54`）**：本地文件图片导入（GUI 后台导入、GUI MCP、CLI）统一走 `orient_and_reencode_for_storage`：非默认 EXIF 方向转正像素并按原格式重编码剥离 EXIF 标记（JPEG q95），默认方向原字节不动；存盘字节即正立朝向。补手工构造 EXIF APP1 方向 6 的 JPEG 测试。注：`19cfb54` 单独修了 `da4c434` 提交时因管道未开 `pipefail` 漏拦的一处 clippy 文档缩进告警，后续门禁已全部加 `pipefail`。
 - **G7 Undo 上限（`d006faa`）**：`UndoStack` 默认上限 100 条 + 512MB 字节预算；新增 `Command::memory_weight()`（`MultiCommand` 求和、`ReplacePixmapBytes` 计新旧字节），历史超限时淘汰最老记录但始终保留最新一条可撤销。
 - **G8 边角与文档（`a4edb6e`）**：提交后 `VACUUM` 失败降级 `log::warn!` 不再误报保存失败；`live_textures` 改 `HashSet`；同步 `prz.rs` 注释、README 中英文导出菜单文案与 AGENTS.md `PrzFile::open()`。
-- **测试与门禁**：新增 crop/flip 取色、LOD 尺寸与迟滞、灰度预览尺寸与 BT.601、EXIF 方向 6 与剥离验证、Undo 条数/字节预算淘汰共 10+ 项单测；每批均非沙箱跑 `cargo fmt --all --check` / `clippy -D warnings` / `cargo test --workspace` 全绿。G-V 人工复验 5 项待用户真机确认。
+- **测试与门禁**：新增 crop/flip 取色、LOD 尺寸与迟滞、灰度预览尺寸与 BT.601、EXIF 方向 6 与剥离验证、Undo 条数/字节预算淘汰共 10+ 项单测；每批均非沙箱跑 `cargo fmt --all --check` / `clippy -D warnings` / `cargo test --workspace` 全绿。G-V 人工复验 5 项已于 2026-12-25 真机确认全部通过。
