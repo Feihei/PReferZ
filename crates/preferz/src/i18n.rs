@@ -148,6 +148,7 @@ pub enum T {
     FlashColorPickerHint, // 取色器模式：单击图片采样 · Esc 退出
     ColorPickerPos,       // 取色浮层：原图像素坐标标签
     PureViewExitHint,     // 纯净视图底部短暂/悬停退出提示
+    FlashColorCopiedHex,  // 取色后已复制 HEX 色值到剪贴板（{0}=色值）
     FlashNormalizeNeedMultiple,
     FlashExportedTo,           // 已导出到 {path}
     FlashExportImagesTo,       // 导出图片到 {path}
@@ -663,6 +664,7 @@ fn translate_en(key: T) -> &'static str {
         T::FlashColorPickerHint => "Color picker: click image to sample · {0} to exit",
         T::ColorPickerPos => "Position",
         T::PureViewExitHint => "Distraction-free view: press Tab or Esc to exit",
+        T::FlashColorCopiedHex => "Color {0} copied to clipboard",
         T::FlashNormalizeNeedMultiple => "Normalize requires multiple selected images",
         T::FlashExportedTo => "Exported to",          // 后接路径
         T::FlashExportImagesTo => "Export images to", // 后接路径
@@ -1078,6 +1080,7 @@ fn translate_zh(key: T) -> &'static str {
         T::FlashColorPickerHint => "取色器模式：单击图片采样 · {0} 退出",
         T::ColorPickerPos => "位置",
         T::PureViewExitHint => "纯净视图：按 Tab 或 Esc 退出",
+        T::FlashColorCopiedHex => "已复制色值 {0} 到剪贴板",
         T::FlashNormalizeNeedMultiple => "归一化需要选中多个图片",
         T::FlashExportedTo => "已导出到",
         T::FlashExportImagesTo => "导出图片到",

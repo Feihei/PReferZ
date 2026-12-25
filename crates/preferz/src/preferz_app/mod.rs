@@ -535,6 +535,8 @@ pub struct PReferZApp {
     canvas_checkerboard: bool,
     /// 棋盘格平铺纹理（Repeat 寻址 16×16，单 quad 绘制，避免数千矩形形参）。
     canvas_checker_tex: Option<egui::TextureHandle>,
+    /// 取色器最近一次成功写入系统剪贴板的色值 HEX 与写入后的剪贴板令牌（E5 防误粘文本便签）。
+    last_copied_color_hex: Option<(String, crate::clipboard_token::ClipboardToken)>,
     /// UI 语言（默认英文，设置面板可切换中文，持久化到 config.json）。
     lang: Lang,
     /// 键盘快捷键映射（可在设置面板重绑定，持久化到 config.json）。
@@ -1135,6 +1137,7 @@ impl PReferZApp {
             canvas_bg_custom: cfg.canvas_bg_custom,
             canvas_checkerboard: cfg.canvas_checkerboard,
             canvas_checker_tex: None,
+            last_copied_color_hex: None,
             lang: cfg.lang,
             // 恒用出厂默认（Phase K 数字快捷键修复）：D6 移除改绑入口后，持久化的
             // keymap 只可能是旧版本的过期默认表——`from_partial` 只补缺失动作，

@@ -584,6 +584,18 @@ impl PReferZApp {
         if text.is_empty() {
             return false;
         }
+        // E5：取色刚写入剪贴板的 HEX 若令牌未变，不当普通文本便签粘到画布（返回 false 走既有回退链）。
+        let last = self
+            .last_copied_color_hex
+            .as_ref()
+            .map(|(h, tok)| (h.as_str(), *tok));
+        if super::actions::should_ignore_just_copied_color_text(
+            &text,
+            last,
+            crate::clipboard_token::clipboard_change_token(),
+        ) {
+            return false;
+        }
         if let Some((labels, values)) = parse_two_column_data(&text) {
             self.pending_chart = Some(PendingChartData { labels, values });
             ctx.request_repaint();

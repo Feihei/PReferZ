@@ -1096,6 +1096,16 @@ impl PReferZApp {
                 px,
                 py,
             });
+            // E5：采样后自动把 #RRGGBB 写入系统剪贴板，并记录写入后的剪贴板令牌，
+            // 供 paste_system_text 识别「刚复制的色值」防紧接 Ctrl+V 粘成色值文本便签。
+            let hex = format!("#{r:02X}{g:02X}{b:02X}");
+            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                if clipboard.set().text(hex.clone()).is_ok() {
+                    self.last_copied_color_hex = crate::clipboard_token::clipboard_change_token()
+                        .map(|tok| (hex.clone(), tok));
+                    self.flash(fill(t(self.lang, T::FlashColorCopiedHex), &[hex]));
+                }
+            }
         }
     }
 
@@ -1299,6 +1309,23 @@ pub(crate) fn pixmap_sample_pixel(
     ))
 }
 
+/// E5 防自伤判定：系统剪贴板文本是否是取色器「刚刚自动复制」的那条色值 HEX，且自复制后
+/// 剪贴板令牌未再变化（外部没复制过别的东西）。
+/// 要求 `cur_token` 为 `Some` 且等于记录的令牌；外部复制了同字符串（令牌变化）或令牌不可用时不跳过。
+pub(crate) fn should_ignore_just_copied_color_text(
+    text: &str,
+    last: Option<(&str, crate::clipboard_token::ClipboardToken)>,
+    cur_token: Option<crate::clipboard_token::ClipboardToken>,
+) -> bool {
+    let Some((hex, saved_tok)) = last else {
+        return false;
+    };
+    if cur_token != Some(saved_tok) {
+        return false;
+    }
+    text.trim().eq_ignore_ascii_case(hex)
+}
+
 /// 提取单张 Pixmap 在画布上**可见的像素区域**（CB4：crop UV 子区 + flip_h/v 镜像），
 /// 供单图复制写系统剪贴板 `set_image` 使用。
 ///
@@ -1379,7 +1406,10 @@ pub(crate) fn visible_pixmap_rgba<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{pixmap_sample_pixel, visible_pixmap_rgba, Item, ItemKind};
+    use super::{
+        pixmap_sample_pixel, should_ignore_just_copied_color_text, visible_pixmap_rgba, Item,
+        ItemKind,
+    };
     use preferz_core::item::{CropRect, ItemLocalSpace};
     use preferz_core::spaces::CanvasPoint;
     type ItemLocalPoint = euclid::Point2D<f32, ItemLocalSpace>;
@@ -1584,5 +1614,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn e5_just_copied_color_text_guard_respects_token_and_case() {
+        use crate::clipboard_token::ClipboardToken;
+        let tok1 = ClipboardToken {
+            seq: 100,
+            updates: 3,
+        };
+        let tok2 = ClipboardToken {
+            seq: 101,
+            updates: 4,
+        };
+        let last = Some(("#1A2B3C", tok1));
+
+        // 刚复制且令牌未变：忽略大小写与首尾空白都应跳过文本便签
+        assert!(should_ignore_just_copied_color_text(
+            "#1A2B3C",
+            last,
+            Some(tok1)
+        ));
+        assert!(should_ignore_just_copied_color_text(
+            "  #1a2b3c\n",
+            last,
+            Some(tok1)
+        ));
+        // 不同文本不跳过
+        assert!(!should_ignore_just_copied_color_text(
+            "#FFFFFF",
+            last,
+            Some(tok1)
+        ));
+        assert!(!should_ignore_just_copied_color_text(
+            "hello",
+            last,
+            Some(tok1)
+        ));
+        // 令牌已变（外部复制过）→ 即使是同样的 hex 也正常粘为文本
+        assert!(!should_ignore_just_copied_color_text(
+            "#1A2B3C",
+            last,
+            Some(tok2)
+        ));
+        // 令牌不可用（None）→ 不启用跳过守卫防误伤
+        assert!(!should_ignore_just_copied_color_text("#1A2B3C", last, None));
+        assert!(!should_ignore_just_copied_color_text(
+            "#1A2B3C",
+            None,
+            Some(tok1)
+        ));
     }
 }
