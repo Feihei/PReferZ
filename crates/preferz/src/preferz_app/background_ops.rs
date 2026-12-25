@@ -271,15 +271,26 @@ impl BackgroundOps {
         });
     }
 
+    /// 是否有批量格式转换正在后台进行（`convert_rx` 非空即进行中）。
+    pub(crate) fn convert_in_progress(&self) -> bool {
+        self.convert_rx.is_some()
+    }
+
     /// 启动后台批量格式转换（选中 Pixmap 的存储字节 → 目标格式）。
     /// 已是目标格式的图片直接跳过（不重复有损编码）。
+    /// 上一轮转换未完成时拒绝重入并返回 `false`（否则覆盖 `convert_rx` 会丢弃
+    /// 前一批结果，且 `pending` 多加的计数永远减不回来，进度条常驻）。
     pub(crate) fn start_convert(
         &mut self,
         ctx: &egui::Context,
         items: Vec<(u64, std::sync::Arc<Vec<u8>>)>,
         format: ExportFormat,
         msg: String,
-    ) {
+    ) -> bool {
+        if self.convert_in_progress() {
+            log::warn!("忽略重复触发的格式转换：上一轮转换仍在进行");
+            return false;
+        }
         let (tx, rx) = mpsc::channel();
         self.convert_rx = Some(rx);
         self.pending += 1;
@@ -311,6 +322,7 @@ impl BackgroundOps {
             let _ = tx.send(ConvertOutcome { results });
             ctx2.request_repaint();
         });
+        true
     }
 
     /// 取出并处理已完成的导入结果（PReferZApp::poll_background 调用）
@@ -423,5 +435,50 @@ impl BackgroundOps {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_convert_rejects_reentry_without_leaking_pending() {
+        let mut ops = BackgroundOps::default();
+        let png = std::sync::Arc::new(
+            encode_rgba_to_bytes(&[255, 0, 0, 255], 1, 1, ExportFormat::Png).expect("encode png"),
+        );
+
+        // 第一轮正常受理；紧接的第二轮的请求不得覆盖前一轮通道或累加 pending。
+        assert!(ops.start_convert(
+            &egui::Context::default(),
+            vec![(1, png.clone())],
+            ExportFormat::WebP,
+            "converting".to_string(),
+        ));
+        assert!(ops.convert_in_progress());
+        assert_eq!(ops.pending, 1);
+
+        assert!(!ops.start_convert(
+            &egui::Context::default(),
+            vec![(1, png)],
+            ExportFormat::Jpeg,
+            "converting 2".to_string(),
+        ));
+        assert_eq!(ops.pending, 1, "拒绝重入时 pending 计数不得增加");
+
+        // 第一轮结果仍能完整收到并正常收尾归零。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let outcome = loop {
+            if let Some(o) = ops.take_convert() {
+                break o;
+            }
+            assert!(std::time::Instant::now() < deadline, "后台转换超时未返回");
+            std::thread::yield_now();
+        };
+        assert_eq!(outcome.results.len(), 1);
+        assert!(outcome.results[0].1.as_ref().unwrap().is_some());
+        assert_eq!(ops.pending, 0);
+        assert!(!ops.convert_in_progress());
     }
 }

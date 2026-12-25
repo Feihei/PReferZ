@@ -104,6 +104,7 @@ pub enum T {
     PasteAsDialogTitle,     // 粘贴为
     MenuConvertFormat,      // 转换格式
     FlashConverting,        // 正在转换图片…
+    FlashConvertInProgress, // 上一批图片仍在转换中
     FlashConvertedImages,   // 已转换 {0} 张图片
     FlashNothingToConvert,  // 图片已是该格式
     FlashConvertFailed,     // 格式转换失败
@@ -606,6 +607,7 @@ fn translate_en(key: T) -> &'static str {
         T::PasteAsDialogTitle => "Paste as",
         T::MenuConvertFormat => "Convert format",
         T::FlashConverting => "Converting images...",
+        T::FlashConvertInProgress => "Another batch is still converting, please wait...",
         T::FlashConvertedImages => "Converted {0} images",
         T::FlashNothingToConvert => "Images are already in that format",
         T::FlashConvertFailed => "Format conversion failed",
@@ -1008,6 +1010,7 @@ fn translate_zh(key: T) -> &'static str {
         T::PasteAsDialogTitle => "粘贴为",
         T::MenuConvertFormat => "转换格式",
         T::FlashConverting => "正在转换图片…",
+        T::FlashConvertInProgress => "上一批图片仍在转换中，请稍候…",
         T::FlashConvertedImages => "已转换 {0} 张图片",
         T::FlashNothingToConvert => "图片已是该格式",
         T::FlashConvertFailed => "格式转换失败",

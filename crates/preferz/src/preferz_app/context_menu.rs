@@ -450,6 +450,7 @@ impl PReferZApp {
 
         // —— 图片格式转换：选中 ≥1 个 Pixmap（后台重编码，可撤销）——
         if self.selected_pixmap_count() >= 1 {
+            let can_convert = !self.bg_ops.convert_in_progress();
             ui.menu_button(
                 format!("\u{1F5BC} {}", t(self.lang, T::MenuConvertFormat)),
                 |ui| {
@@ -458,7 +459,10 @@ impl PReferZApp {
                         (ExportFormat::Jpeg, T::ExportToJpg),
                         (ExportFormat::WebP, T::ExportToWebP),
                     ] {
-                        if ui.button(t(self.lang, key)).clicked() {
+                        if ui
+                            .add_enabled(can_convert, egui::Button::new(t(self.lang, key)))
+                            .clicked()
+                        {
                             self.start_convert_selected(ctx, format);
                             self.context_menu_open = false;
                         }

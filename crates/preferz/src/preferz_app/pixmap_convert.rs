@@ -94,6 +94,10 @@ impl PReferZApp {
 
     /// 批量转换选中 Pixmap 的存储格式（后台重编码，完成后一条 undo 命令入库）。
     pub(crate) fn start_convert_selected(&mut self, ctx: &egui::Context, format: ExportFormat) {
+        if self.bg_ops.convert_in_progress() {
+            self.flash(t(self.lang, T::FlashConvertInProgress).to_string());
+            return;
+        }
         let items = self.selected_pixmap_bytes();
         if items.is_empty() {
             self.flash(t(self.lang, T::FlashNoSelectedImages).to_string());
