@@ -146,6 +146,7 @@ pub enum T {
     FlashColorPickerMissed,
     FlashColorPickerImageOnly,
     FlashColorPickerHint, // 取色器模式：单击图片采样 · Esc 退出
+    ColorPickerPos,       // 取色浮层：原图像素坐标标签
     FlashNormalizeNeedMultiple,
     FlashExportedTo,           // 已导出到 {path}
     FlashExportImagesTo,       // 导出图片到 {path}
@@ -655,6 +656,7 @@ fn translate_en(key: T) -> &'static str {
         T::FlashColorPickerMissed => "No image hit",
         T::FlashColorPickerImageOnly => "Only images support sampling",
         T::FlashColorPickerHint => "Color picker: click image to sample · {0} to exit",
+        T::ColorPickerPos => "Position",
         T::FlashNormalizeNeedMultiple => "Normalize requires multiple selected images",
         T::FlashExportedTo => "Exported to",          // 后接路径
         T::FlashExportImagesTo => "Export images to", // 后接路径
@@ -1064,6 +1066,7 @@ fn translate_zh(key: T) -> &'static str {
         T::FlashColorPickerMissed => "未命中图片",
         T::FlashColorPickerImageOnly => "仅图片支持采样",
         T::FlashColorPickerHint => "取色器模式：单击图片采样 · {0} 退出",
+        T::ColorPickerPos => "位置",
         T::FlashNormalizeNeedMultiple => "归一化需要选中多个图片",
         T::FlashExportedTo => "已导出到",
         T::FlashExportImagesTo => "导出图片到",

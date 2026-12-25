@@ -557,7 +557,12 @@ impl PReferZApp {
                                 "HEX: #{:02X}{:02X}{:02X}",
                                 sample.r, sample.g, sample.b
                             ));
-                            ui.label(format!("位置: ({}, {})", sample.px, sample.py));
+                            ui.label(format!(
+                                "{}: ({}, {})",
+                                t(self.lang, T::ColorPickerPos),
+                                sample.px,
+                                sample.py
+                            ));
                         });
                     });
                 });
