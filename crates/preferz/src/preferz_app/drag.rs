@@ -71,7 +71,7 @@ impl PReferZApp {
         alt: bool,
     ) {
         // 文本编辑中不启动拖拽
-        if self.editing_text.is_some() {
+        if self.editing_text.is_some() || self.canvas_locked {
             return;
         }
         // 画框编号编辑中不启动拖拽（点击别处由编辑窗 lost_focus 提交/取消）

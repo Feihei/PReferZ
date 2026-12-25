@@ -250,6 +250,7 @@ impl PReferZApp {
                     };
 
                 self.session.scene = scene;
+                self.canvas_locked = false;
                 // 清理孤儿 container_id（容器已不存在则置 None），Phase C/Step 4
                 self.session.scene.cleanup_orphan_containers();
                 // 换文档后旧的只读弹窗不再适用（ADR-0009 / T2）
@@ -380,6 +381,7 @@ impl PReferZApp {
     /// 新建空白画布：清scene / 纹理缓存 / undo / current_file / dirty    /// 调用前应已处理保存提示（由调用方负责）
     pub(crate) fn reset_canvas(&mut self, ctx: &egui::Context) {
         self.session.scene = Scene::new();
+        self.canvas_locked = false;
         self.texture_cache.clear();
         self.grayscale_texture_cache.clear();
         self.clear_lod_textures();

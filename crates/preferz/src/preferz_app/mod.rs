@@ -537,6 +537,9 @@ pub struct PReferZApp {
     canvas_checker_tex: Option<egui::TextureHandle>,
     /// 取色器最近一次成功写入系统剪贴板的色值 HEX 与写入后的剪贴板令牌（E5 防误粘文本便签）。
     last_copied_color_hex: Option<(String, crate::clipboard_token::ClipboardToken)>,
+    /// 画布级防误触锁（会话态；不写 .prz / config，不进 undo）。开启时清空选区、
+    /// 左键拖动画布平移视图，编辑类快捷键与鼠标手势全部拦截。
+    canvas_locked: bool,
     /// UI 语言（默认英文，设置面板可切换中文，持久化到 config.json）。
     lang: Lang,
     /// 键盘快捷键映射（可在设置面板重绑定，持久化到 config.json）。
@@ -1138,6 +1141,7 @@ impl PReferZApp {
             canvas_checkerboard: cfg.canvas_checkerboard,
             canvas_checker_tex: None,
             last_copied_color_hex: None,
+            canvas_locked: false,
             lang: cfg.lang,
             // 恒用出厂默认（Phase K 数字快捷键修复）：D6 移除改绑入口后，持久化的
             // keymap 只可能是旧版本的过期默认表——`from_partial` 只补缺失动作，
@@ -1248,6 +1252,94 @@ impl PReferZApp {
     fn push_cmd(&mut self, cmd: Box<dyn Command>) {
         self.session.push(cmd);
         self.mark_dirty();
+    }
+
+    /// 设置画布锁开关（`true` = 开启锁定）。返回是否成功变更（已在目标态视为成功）。
+    /// 开启时若正在文字编辑或裁剪中则拒绝并 Flash 提示，绝不丢弃未确认输入。
+    pub(crate) fn set_canvas_locked(&mut self, on: bool) -> bool {
+        if self.canvas_locked == on {
+            return true;
+        }
+        if on {
+            if !canvas_lock_can_engage(self.editing_text.is_some(), self.crop_mode.is_some()) {
+                self.flash(t(self.lang, T::FlashLockBlockedEditing).to_string());
+                return false;
+            }
+            self.session.scene.deselect_all();
+            self.tool = Tool::Select;
+            self.drag = DragState::Idle;
+            self.context_menu_open = false;
+            self.settings_open = false;
+            self.color_picker_active = false;
+            self.zoom_input_editing = false;
+            self.transform_handles.hover_handle = Handle::None;
+            self.canvas_locked = true;
+            self.flash(t(self.lang, T::FlashCanvasLockedHint).to_string());
+        } else {
+            self.canvas_locked = false;
+        }
+        true
+    }
+
+    /// 切换画布锁（菜单 / HUD 锁按钮 / `Ctrl+Shift+L`）。
+    pub(crate) fn toggle_canvas_lock(&mut self) {
+        let next = !self.canvas_locked;
+        self.set_canvas_locked(next);
+    }
+
+    /// 画布锁定态下的精简快捷键处理：只放行视图导航 / 面板显隐 / 纯复制；
+    /// 其余编辑类按键给一次性轻量提示。Esc 在无弹窗/菜单可关时直接解锁画布。
+    fn handle_canvas_locked_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.cancel_pressed(ctx) {
+            if self.context_menu_open {
+                self.context_menu_open = false;
+            } else if self.export_dialog.open {
+                self.export_dialog.open = false;
+            } else if self.settings_open {
+                self.settings_open = false;
+            } else if self.about_open {
+                self.about_open = false;
+            } else if self.color_picker_active {
+                self.color_picker_active = false;
+            } else {
+                self.set_canvas_locked(false);
+            }
+            return;
+        }
+
+        // 白名单驱动放行：只允许 canvas_lock_allows_action 通过的 Action 被消费
+        if canvas_lock_allows_action(Action::FitToScreen)
+            && self.keymap.pressed(Action::FitToScreen, ctx)
+        {
+            self.fit_to_screen();
+        }
+        if canvas_lock_allows_action(Action::Zoom100) && self.keymap.pressed(Action::Zoom100, ctx) {
+            self.session.viewport.zoom = 1.0;
+            self.flash(t(self.lang, T::FlashZoom100).to_string());
+        }
+        if canvas_lock_allows_action(Action::ToggleToolbar)
+            && self.keymap.pressed(Action::ToggleToolbar, ctx)
+        {
+            self.toolbar_visible = !self.toolbar_visible;
+        }
+        if canvas_lock_allows_action(Action::TogglePropsPanel)
+            && self.keymap.pressed(Action::TogglePropsPanel, ctx)
+        {
+            self.props_visible = !self.props_visible;
+        }
+        if canvas_lock_allows_action(Action::Copy) && self.keymap.pressed(Action::Copy, ctx) {
+            self.copy_selected();
+        }
+
+        // 轻量反馈：只在按键命中时触发一次 flash，不会每帧刷屏
+        if self.keymap.pressed(Action::DeleteSelected, ctx)
+            || self.keymap.pressed(Action::Paste, ctx)
+            || self.keymap.pressed(Action::Undo, ctx)
+            || self.keymap.pressed(Action::Redo, ctx)
+            || self.tool_switch_shortcut(ctx).is_some()
+        {
+            self.flash(t(self.lang, T::FlashCanvasLocked).to_string());
+        }
     }
 
     /// 切换系统全屏（`F11` / `Action::ToggleFullscreen`）。
@@ -1789,6 +1881,31 @@ const FLOWCHART_GAP: f32 = 100.0;
 
 /// 包围盒（w×h，局部坐标）朝向 `dir` 的**边中点**——同时用作端点绑定锚点
 /// （目标局部系）与连接箭头端点的局部位置。
+/// E2-Lite 画布锁开启前置条件（纯函数）：文字编辑或裁剪进行中拒绝加锁，防误丢未确认输入。
+pub(crate) fn canvas_lock_can_engage(editing_text: bool, in_crop_mode: bool) -> bool {
+    !editing_text && !in_crop_mode
+}
+
+/// E2-Lite 画布锁下允许执行的 Action 白名单（纯函数，文档化 `handle_canvas_locked_shortcuts`
+/// 与前置视图开关的放行范围；所有修改画布/撤销栈/新增内容的 Action 均不在列）。
+pub(crate) fn canvas_lock_allows_action(action: Action) -> bool {
+    matches!(
+        action,
+        Action::ToggleCanvasLock
+            | Action::ToggleFullscreen
+            | Action::TogglePureView
+            | Action::TogglePresent
+            | Action::ToggleToolbar
+            | Action::TogglePropsPanel
+            | Action::FitToScreen
+            | Action::Zoom100
+            | Action::Cancel
+            | Action::Copy
+            | Action::Quit
+            | Action::CloseWindow
+    )
+}
+
 fn edge_anchor_local(dir: FlowDir, w: f32, h: f32) -> (f32, f32) {
     match dir {
         FlowDir::Right => (w, h / 2.0),
@@ -1868,7 +1985,11 @@ impl eframe::App for PReferZApp {
 
         // 处理待导入：启动后台解码（不阻塞 UI
         while let Some(path) = self.pending_import.pop() {
-            self.bg_ops.start_import(ctx, path, self.lang);
+            if self.canvas_locked {
+                self.flash(t(self.lang, T::FlashCanvasLocked).to_string());
+            } else {
+                self.bg_ops.start_import(ctx, path, self.lang);
+            }
         }
 
         // poll 后台任务结果（导入/加载/保存/导出）。
@@ -2246,191 +2367,220 @@ impl eframe::App for PReferZApp {
                 }
             }
 
-            // 双击：Text item / 封闭 Shape → 编辑其文本；Pixmap → 视口适应该图片
-            // （.issues #2，Excalidraw 同款）。「双击空白建文本便签」于 plan #22 移除
-            // ——新建文本改由文字工具（Num8）承担，双击手势整体留给元素编辑。
-            // （elbow 双击段插入顶点已随 plan #24 独立类型化移除——中间几何由路由
-            // 推导，不再有可插入的用户顶点。）
-            // response.double_clicked() 已自动考虑上层 Window 遮挡
-            if response.double_clicked() && self.editing_text.is_none() {
-                if matches!(self.drag, DragState::CreatingPolygon { .. }) {
-                    // 多边形绘制中：双击 = 收尾闭合，优先于文本便签（绘制工具下不该建文本）
-                    self.finish_create_polygon();
-                } else if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
-                    // 双击旋转手柄 → 复位旋转（优先于下层元素的文本编辑/适配视口；
-                    // 第二次按下沿已进入 HandleTransform 拖拽，需顺手清掉手柄状态）。
-                    if self.reset_rotation_at_handle(pos) {
-                        self.drag = DragState::Idle;
-                        self.transform_handles.end_drag();
-                    } else {
-                        // 一次性取全命中信息（id + 是否图片 + 包围盒），避免借用冲突
-                        let hit = interaction::get_item_at(
-                            pos,
-                            &self.session.scene,
-                            &self.session.viewport,
-                        )
-                        .map(|item| {
-                            (
-                                item.id,
-                                matches!(item.kind, ItemKind::Pixmap { .. }),
-                                item.bounding_rect(),
-                            )
-                        });
-                        match hit {
-                            // 双击图片：已处于该图片的适配视图 → 回到上一视图；否则适配视口。
-                            Some((_, true, rect)) => {
-                                let (target_zoom, target_pan) = self.compute_fit(rect);
-                                let already_fit = (self.session.viewport.zoom - target_zoom).abs()
-                                    < 1e-3
-                                    && (self.session.viewport.pan - target_pan).length() < 1e-2;
-                                if already_fit {
-                                    if let Some((z, p)) = self.view_fit_prev.take() {
-                                        self.session.viewport.zoom = z;
-                                        self.session.viewport.pan = p;
-                                        self.flash(t(self.lang, T::FlashFitRestore).to_string());
-                                    }
-                                } else {
-                                    self.view_fit_prev = Some((
-                                        self.session.viewport.zoom,
-                                        self.session.viewport.pan,
-                                    ));
-                                    self.session.viewport.fit_to_content(rect);
-                                    self.flash(t(self.lang, T::FlashFitToCanvas).to_string());
-                                }
-                            }
-                            // 命中可承载文本的 item → 编辑/新建其绑定文本
-                            Some((id, false, _)) if self.start_text_edit(id) => {}
-                            // 其余（线/箭头/空白）→ 无事发生：plan #22 起双击不再建
-                            // 自由文本（改由文字工具 Num8），双击留给元素编辑
-                            _ => {}
-                        }
-                        self.drag = DragState::Idle;
-                    }
+            if self.canvas_locked {
+                // 画布锁：左键（点在图或空白一致）拖拽只平移画布，绝不选择/框选/移动/绘制。
+                self.transform_handles.hover_handle = Handle::None;
+                self.pending_link_open = None;
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    self.session
+                        .viewport
+                        .pan_by_screen_egui(response.drag_delta());
+                    ctx.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
+                    ctx.request_repaint();
+                } else if pointer_on_canvas {
+                    ctx.output_mut(|o| o.cursor_icon = egui::CursorIcon::Grab);
                 }
-            }
-
-            let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
-            let primary_down = ctx.input(|i| i.pointer.primary_down());
-            let primary_released = ctx.input(|i| i.pointer.primary_released());
-            // pointer_on_canvas 已在上方滚轮缩放处计算（滚轮守卫与点击守卫共用）：
-            // response.hovered() 经 egui hit_test 自动排除被上层 layer 覆盖的区域，
-            // 用于守卫 primary_pressed 等全局 PointerState 信号，避免穿透到画布。
-
-            // 更新 hover + 光标
-            // 链接 badge 命中（plan #6）：render_scene 本帧刚重建的矩形表，
-            // 命中时光标为手型，且点击不启动 item 拖拽（Excalidraw 同款语义）。
-            let over_link_badge = pointer_pos
-                .is_some_and(|p| self.link_badge_rects.iter().any(|(_, r)| r.contains(p)));
-            if pointer_on_canvas {
-                if let Some(pos) = pointer_pos {
-                    let selected = self.selected_items_snapshot();
-                    // 多选时只支持统一移动，不检测单独手柄（手柄不可见却有 hover 会造成混乱）
-                    // 裁剪模式下变换手柄隐藏（见 render_scene），同样不更新 hover，改由
-                    // crop_hover_cursor 负责裁剪角点的缩放光标。
-                    if selected.len() == 1 && self.crop_mode.is_none() {
-                        self.transform_handles.update_hover(
-                            pos,
-                            &self.session.scene,
-                            &selected,
-                            &self.session.viewport,
-                        );
-                    } else {
-                        self.transform_handles.hover_handle = Handle::None;
+                if response.clicked_by(egui::PointerButton::Secondary) {
+                    if let Some(pos) = response.hover_pos() {
+                        self.open_context_menu_at(pos);
                     }
-                    let crop_cursor = self.crop_hover_cursor(pos);
-                    let cursor = if over_link_badge {
-                        egui::CursorIcon::PointingHand
-                    } else if let Some(c) = crop_cursor {
-                        c
-                    } else {
-                        match self.transform_handles.hover_handle {
-                            Handle::ResizeTopLeft
-                            | Handle::ResizeTopRight
-                            | Handle::ResizeBottomLeft
-                            | Handle::ResizeBottomRight => match selected.first() {
-                                Some(item) => resize_handle_cursor(
-                                    item,
-                                    self.transform_handles.hover_handle,
-                                    &self.session.viewport,
-                                ),
-                                None => egui::CursorIcon::Default,
-                            },
-                            Handle::Rotate => egui::CursorIcon::Grab,
-                            Handle::Endpoint(_) | Handle::SegmentMid(_) => egui::CursorIcon::Grab,
-                            Handle::ElbowSegment(_) => egui::CursorIcon::Grab,
-                            Handle::FlipH => egui::CursorIcon::ResizeHorizontal,
-                            Handle::FlipV => egui::CursorIcon::ResizeVertical,
-                            Handle::None => {
-                                // 在 item 上时显示移动光标
-                                if interaction::get_item_at(
-                                    pos,
-                                    &self.session.scene,
-                                    &self.session.viewport,
-                                )
-                                .is_some()
-                                {
-                                    egui::CursorIcon::Move
-                                } else {
-                                    egui::CursorIcon::Default
-                                }
-                            }
-                        }
-                    };
-                    ctx.output_mut(|o| o.cursor_icon = cursor);
                 }
             } else {
-                self.transform_handles.hover_handle = Handle::None;
-            }
-
-            // 拖拽中：更新预览（含裁剪模式拖拽，crop_mode.dragging 不在 DragState 内）
-            // 仅当画布起源的拖拽进行中才更新；从 Window 起源的 drag 不会进入此分支
-            // （因为 begin_drag 有 pointer_on_canvas 守卫，Window 点击不会启动画布 drag）。
-            let crop_dragging = self
-                .crop_mode
-                .as_ref()
-                .is_some_and(|c| c.dragging.is_some());
-            let drag_in_progress = !matches!(self.drag, DragState::Idle) || crop_dragging;
-            if primary_down && drag_in_progress {
-                if let Some(pos) = pointer_pos {
-                    let free_scale = ctx.input(|i| i.modifiers.ctrl);
-                    let axis_lock = ctx.input(|i| i.modifiers.shift);
-                    self.update_drag_preview(pos, free_scale, axis_lock);
-                    ctx.request_repaint();
+                // 双击：Text item / 封闭 Shape → 编辑其文本；Pixmap → 视口适应该图片
+                // （.issues #2，Excalidraw 同款）。「双击空白建文本便签」于 plan #22 移除
+                // ——新建文本改由文字工具（Num8）承担，双击手势整体留给元素编辑。
+                // （elbow 双击段插入顶点已随 plan #24 独立类型化移除——中间几何由路由
+                // 推导，不再有可插入的用户顶点。）
+                // response.double_clicked() 已自动考虑上层 Window 遮挡
+                if response.double_clicked() && self.editing_text.is_none() {
+                    if matches!(self.drag, DragState::CreatingPolygon { .. }) {
+                        // 多边形绘制中：双击 = 收尾闭合，优先于文本便签（绘制工具下不该建文本）
+                        self.finish_create_polygon();
+                    } else if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
+                        // 双击旋转手柄 → 复位旋转（优先于下层元素的文本编辑/适配视口；
+                        // 第二次按下沿已进入 HandleTransform 拖拽，需顺手清掉手柄状态）。
+                        if self.reset_rotation_at_handle(pos) {
+                            self.drag = DragState::Idle;
+                            self.transform_handles.end_drag();
+                        } else {
+                            // 一次性取全命中信息（id + 是否图片 + 包围盒），避免借用冲突
+                            let hit = interaction::get_item_at(
+                                pos,
+                                &self.session.scene,
+                                &self.session.viewport,
+                            )
+                            .map(|item| {
+                                (
+                                    item.id,
+                                    matches!(item.kind, ItemKind::Pixmap { .. }),
+                                    item.bounding_rect(),
+                                )
+                            });
+                            match hit {
+                                // 双击图片：已处于该图片的适配视图 → 回到上一视图；否则适配视口。
+                                Some((_, true, rect)) => {
+                                    let (target_zoom, target_pan) = self.compute_fit(rect);
+                                    let already_fit = (self.session.viewport.zoom - target_zoom)
+                                        .abs()
+                                        < 1e-3
+                                        && (self.session.viewport.pan - target_pan).length() < 1e-2;
+                                    if already_fit {
+                                        if let Some((z, p)) = self.view_fit_prev.take() {
+                                            self.session.viewport.zoom = z;
+                                            self.session.viewport.pan = p;
+                                            self.flash(
+                                                t(self.lang, T::FlashFitRestore).to_string(),
+                                            );
+                                        }
+                                    } else {
+                                        self.view_fit_prev = Some((
+                                            self.session.viewport.zoom,
+                                            self.session.viewport.pan,
+                                        ));
+                                        self.session.viewport.fit_to_content(rect);
+                                        self.flash(t(self.lang, T::FlashFitToCanvas).to_string());
+                                    }
+                                }
+                                // 命中可承载文本的 item → 编辑/新建其绑定文本
+                                Some((id, false, _)) if self.start_text_edit(id) => {}
+                                // 其余（线/箭头/空白）→ 无事发生：plan #22 起双击不再建
+                                // 自由文本（改由文字工具 Num8），双击留给元素编辑
+                                _ => {}
+                            }
+                            self.drag = DragState::Idle;
+                        }
+                    }
                 }
-            }
 
-            // 按下：开始拖拽（手柄优先，否则移动）。
-            // pointer_on_canvas 守卫确保只有 pointer 在画布上且未被遮挡时才开始拖拽，
-            // 避免点击设置/Debug 窗口时穿透触发画布 drag。
-            // 菜单打开时也不启动拖拽（render_context_menu 负责检测点击外部并关闭菜单）。
-            // 按在链接 badge 上时不启动拖拽（plan #6）：badge 的 interact 会在
-            // 释放沿登记 pending_link_open，这里只须把拖拽让开。
-            if primary_pressed && !over_link_badge && !self.context_menu_open && pointer_on_canvas {
-                if let Some(pos) = pointer_pos {
-                    let additive = ctx.input(|i| i.modifiers.shift);
-                    let free_scale = ctx.input(|i| i.modifiers.ctrl);
-                    let alt = ctx.input(|i| i.modifiers.alt);
-                    self.begin_drag(pos, additive, free_scale, alt);
+                let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
+                let primary_down = ctx.input(|i| i.pointer.primary_down());
+                let primary_released = ctx.input(|i| i.pointer.primary_released());
+                // pointer_on_canvas 已在上方滚轮缩放处计算（滚轮守卫与点击守卫共用）：
+                // response.hovered() 经 egui hit_test 自动排除被上层 layer 覆盖的区域，
+                // 用于守卫 primary_pressed 等全局 PointerState 信号，避免穿透到画布。
+
+                // 更新 hover + 光标
+                // 链接 badge 命中（plan #6）：render_scene 本帧刚重建的矩形表，
+                // 命中时光标为手型，且点击不启动 item 拖拽（Excalidraw 同款语义）。
+                let over_link_badge = pointer_pos
+                    .is_some_and(|p| self.link_badge_rects.iter().any(|(_, r)| r.contains(p)));
+                if pointer_on_canvas {
+                    if let Some(pos) = pointer_pos {
+                        let selected = self.selected_items_snapshot();
+                        // 多选时只支持统一移动，不检测单独手柄（手柄不可见却有 hover 会造成混乱）
+                        // 裁剪模式下变换手柄隐藏（见 render_scene），同样不更新 hover，改由
+                        // crop_hover_cursor 负责裁剪角点的缩放光标。
+                        if selected.len() == 1 && self.crop_mode.is_none() {
+                            self.transform_handles.update_hover(
+                                pos,
+                                &self.session.scene,
+                                &selected,
+                                &self.session.viewport,
+                            );
+                        } else {
+                            self.transform_handles.hover_handle = Handle::None;
+                        }
+                        let crop_cursor = self.crop_hover_cursor(pos);
+                        let cursor = if over_link_badge {
+                            egui::CursorIcon::PointingHand
+                        } else if let Some(c) = crop_cursor {
+                            c
+                        } else {
+                            match self.transform_handles.hover_handle {
+                                Handle::ResizeTopLeft
+                                | Handle::ResizeTopRight
+                                | Handle::ResizeBottomLeft
+                                | Handle::ResizeBottomRight => match selected.first() {
+                                    Some(item) => resize_handle_cursor(
+                                        item,
+                                        self.transform_handles.hover_handle,
+                                        &self.session.viewport,
+                                    ),
+                                    None => egui::CursorIcon::Default,
+                                },
+                                Handle::Rotate => egui::CursorIcon::Grab,
+                                Handle::Endpoint(_) | Handle::SegmentMid(_) => {
+                                    egui::CursorIcon::Grab
+                                }
+                                Handle::ElbowSegment(_) => egui::CursorIcon::Grab,
+                                Handle::FlipH => egui::CursorIcon::ResizeHorizontal,
+                                Handle::FlipV => egui::CursorIcon::ResizeVertical,
+                                Handle::None => {
+                                    // 在 item 上时显示移动光标
+                                    if interaction::get_item_at(
+                                        pos,
+                                        &self.session.scene,
+                                        &self.session.viewport,
+                                    )
+                                    .is_some()
+                                    {
+                                        egui::CursorIcon::Move
+                                    } else {
+                                        egui::CursorIcon::Default
+                                    }
+                                }
+                            }
+                        };
+                        ctx.output_mut(|o| o.cursor_icon = cursor);
+                    }
+                } else {
+                    self.transform_handles.hover_handle = Handle::None;
                 }
-            }
 
-            // 释放：固化到 undo 栈
-            if primary_released {
-                self.end_drag();
-            }
-
-            // 链接 badge 点击（plan #6）：render 阶段登记，这里统一打开。
-            // 放在 end_drag 之后：点击 badge 时 press 被守卫跳过，drag 恒 Idle。
-            if primary_released {
-                if let Some(id) = self.pending_link_open.take() {
-                    self.open_item_link(id);
+                // 拖拽中：更新预览（含裁剪模式拖拽，crop_mode.dragging 不在 DragState 内）
+                // 仅当画布起源的拖拽进行中才更新；从 Window 起源的 drag 不会进入此分支
+                // （因为 begin_drag 有 pointer_on_canvas 守卫，Window 点击不会启动画布 drag）。
+                let crop_dragging = self
+                    .crop_mode
+                    .as_ref()
+                    .is_some_and(|c| c.dragging.is_some());
+                let drag_in_progress = !matches!(self.drag, DragState::Idle) || crop_dragging;
+                if primary_down && drag_in_progress {
+                    if let Some(pos) = pointer_pos {
+                        let free_scale = ctx.input(|i| i.modifiers.ctrl);
+                        let axis_lock = ctx.input(|i| i.modifiers.shift);
+                        self.update_drag_preview(pos, free_scale, axis_lock);
+                        ctx.request_repaint();
+                    }
                 }
-            }
 
-            // 右键菜单
-            if response.clicked_by(egui::PointerButton::Secondary) {
-                if let Some(pos) = response.hover_pos() {
-                    self.open_context_menu_at(pos);
+                // 按下：开始拖拽（手柄优先，否则移动）。
+                // pointer_on_canvas 守卫确保只有 pointer 在画布上且未被遮挡时才开始拖拽，
+                // 避免点击设置/Debug 窗口时穿透触发画布 drag。
+                // 菜单打开时也不启动拖拽（render_context_menu 负责检测点击外部并关闭菜单）。
+                // 按在链接 badge 上时不启动拖拽（plan #6）：badge 的 interact 会在
+                // 释放沿登记 pending_link_open，这里只须把拖拽让开。
+                if primary_pressed
+                    && !over_link_badge
+                    && !self.context_menu_open
+                    && pointer_on_canvas
+                {
+                    if let Some(pos) = pointer_pos {
+                        let additive = ctx.input(|i| i.modifiers.shift);
+                        let free_scale = ctx.input(|i| i.modifiers.ctrl);
+                        let alt = ctx.input(|i| i.modifiers.alt);
+                        self.begin_drag(pos, additive, free_scale, alt);
+                    }
+                }
+
+                // 释放：固化到 undo 栈
+                if primary_released {
+                    self.end_drag();
+                }
+
+                // 链接 badge 点击（plan #6）：render 阶段登记，这里统一打开。
+                // 放在 end_drag 之后：点击 badge 时 press 被守卫跳过，drag 恒 Idle。
+                if primary_released {
+                    if let Some(id) = self.pending_link_open.take() {
+                        self.open_item_link(id);
+                    }
+                }
+
+                // 右键菜单
+                if response.clicked_by(egui::PointerButton::Secondary) {
+                    if let Some(pos) = response.hover_pos() {
+                        self.open_context_menu_at(pos);
+                    }
                 }
             }
         });
@@ -3378,6 +3528,45 @@ impl PReferZApp {
                             if sel_resp.clicked() {
                                 self.zoom_to_selection();
                             }
+
+                            // 画布锁开关（painter 手绘锁钩 + 锁体，锁定时琥珀色高亮，避免字体 cmap 缺字形）
+                            let lock_hint = self
+                                .shortcut_hint(T::TooltipLockCanvas, &[Action::ToggleCanvasLock]);
+                            let lock_resp = ui
+                                .scope(|ui| {
+                                    chrome::use_tint_hover(ui);
+                                    ui.add(egui::Button::new("").min_size(egui::vec2(20.0, 18.0)))
+                                })
+                                .inner
+                                .on_hover_text(lock_hint);
+                            if ui.is_rect_visible(lock_resp.rect) {
+                                let c = lock_resp.rect.center();
+                                let color = if self.canvas_locked {
+                                    egui::Color32::from_rgb(235, 175, 55)
+                                } else {
+                                    ui.style().interact(&lock_resp).text_color()
+                                };
+                                let stroke = egui::Stroke::new(1.4_f32, color);
+                                let p = ui.painter();
+                                let body = egui::Rect::from_min_max(
+                                    c + egui::vec2(-4.0, 0.0),
+                                    c + egui::vec2(4.0, 6.0),
+                                );
+                                p.rect_filled(body, 1.5, color);
+                                let (lx, rx) = (c.x - 2.5, c.x + 2.5);
+                                let (top, bot) = (c.y - 5.0, c.y + 0.5);
+                                p.line_segment([egui::pos2(lx, bot), egui::pos2(lx, top)], stroke);
+                                p.line_segment([egui::pos2(lx, top), egui::pos2(rx, top)], stroke);
+                                if self.canvas_locked {
+                                    p.line_segment(
+                                        [egui::pos2(rx, top), egui::pos2(rx, bot)],
+                                        stroke,
+                                    );
+                                }
+                            }
+                            if lock_resp.clicked() {
+                                self.toggle_canvas_lock();
+                            }
                         });
                     });
             });
@@ -3907,6 +4096,16 @@ impl PReferZApp {
             } else {
                 self.enter_present(ctx);
             }
+            return;
+        }
+
+        // 画布级防误触锁：开关快捷键随时可用；锁定时进入精简快捷键白名单后直接 return
+        if self.keymap.pressed(Action::ToggleCanvasLock, ctx) {
+            self.toggle_canvas_lock();
+            return;
+        }
+        if self.canvas_locked {
+            self.handle_canvas_locked_shortcuts(ctx);
             return;
         }
 
@@ -7095,5 +7294,51 @@ mod image_perf_tests {
         let mut out2 = ctx.end_pass();
         out2.textures_delta.clear();
         assert!(!app.fullscreen_local);
+    }
+
+    #[test]
+    fn canvas_lock_whitelist_and_state_machine_never_touches_undo() {
+        assert!(canvas_lock_can_engage(false, false));
+        assert!(!canvas_lock_can_engage(true, false));
+        assert!(!canvas_lock_can_engage(false, true));
+
+        // 白名单不含任何修改画布/历史栈的 Action
+        assert!(canvas_lock_allows_action(Action::ToggleCanvasLock));
+        assert!(canvas_lock_allows_action(Action::FitToScreen));
+        for bad in [
+            Action::Undo,
+            Action::Redo,
+            Action::DeleteSelected,
+            Action::Paste,
+            Action::PasteAs,
+            Action::DuplicateInPlace,
+            Action::Group,
+            Action::ToolRect,
+            Action::ToolText,
+            Action::ColorPicker,
+            Action::Crop,
+        ] {
+            assert!(
+                !canvas_lock_allows_action(bad),
+                "锁定白名单不应放行修改类动作 {bad:?}"
+            );
+        }
+
+        let mut app = Box::new(PReferZApp::new());
+        let depth0 = app.session.undo_stack.undo_len();
+        assert!(app.set_canvas_locked(true));
+        assert!(app.canvas_locked);
+        assert_eq!(
+            app.session.undo_stack.undo_len(),
+            depth0,
+            "加锁不应产生 undo 记录"
+        );
+        // 幂等加锁
+        assert!(app.set_canvas_locked(true));
+        // 解锁不产生 undo 也不标 dirty
+        let dirty0 = app.dirty;
+        assert!(app.set_canvas_locked(false));
+        assert!(!app.canvas_locked);
+        assert_eq!(app.dirty, dirty0);
     }
 }

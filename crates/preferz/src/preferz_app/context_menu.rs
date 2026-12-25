@@ -80,6 +80,43 @@ impl PReferZApp {
         ctx: &egui::Context,
         has_selection: bool,
     ) {
+        // 画布锁开关置顶：锁定时也能第一时间从这里解锁
+        let lock_key = if self.canvas_locked {
+            T::MenuUnlockCanvas
+        } else {
+            T::MenuLockCanvas
+        };
+        if ui
+            .button(self.shortcut_hint(lock_key, &[Action::ToggleCanvasLock]))
+            .clicked()
+        {
+            self.toggle_canvas_lock();
+            return;
+        }
+        if self.canvas_locked {
+            // 锁定态精简主菜单：只给纯视图与非修改项（不提供导入/新建/设置/粘贴等入口）
+            ui.separator();
+            if ui
+                .button(self.shortcut_hint(T::FitToCanvas, &[Action::FitToScreen]))
+                .clicked()
+            {
+                self.fit_to_screen();
+            }
+            ui.separator();
+            if ui
+                .button(format!("\u{2139} {}", t(self.lang, T::About)))
+                .clicked()
+            {
+                self.about_open = true;
+            }
+            if ui
+                .button(format!("\u{274C} {}", t(self.lang, T::Exit)))
+                .clicked()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
         if ui
             .button(format!("\u{1F195} {}", t(self.lang, T::NewCanvas)))
             .clicked()
@@ -189,6 +226,20 @@ impl PReferZApp {
                 let frame = egui::Frame::popup(ui.style());
                 frame.show(ui, |ui| {
                     ui.set_max_width(190.0);
+                    if self.canvas_locked {
+                        if ui.button(t(self.lang, T::MenuUnlockCanvas)).clicked() {
+                            self.set_canvas_locked(false);
+                            self.context_menu_open = false;
+                        }
+                        if ui
+                            .button(self.shortcut_hint(T::FitToCanvas, &[Action::FitToScreen]))
+                            .clicked()
+                        {
+                            self.fit_to_screen();
+                            self.context_menu_open = false;
+                        }
+                        return;
+                    }
                     if is_element_menu && has_selection {
                         self.render_element_menu_items(ui, ctx);
                     } else {

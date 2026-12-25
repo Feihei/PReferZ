@@ -508,6 +508,8 @@ pub enum Action {
     ToggleFullscreen,
     /// 切换纯净视图（隐藏全部浮动 chrome，默认 `Tab`，Esc/Tab 退出）。
     TogglePureView,
+    /// 画布级防误触锁开关（默认 `Ctrl+Shift+L`；会话态不进 undo/配置）。
+    ToggleCanvasLock,
     /// 编辑选中项的超链接（plan #6，Excalidraw 同款 `Ctrl+K`）：打开右侧
     /// 属性栏并聚焦链接输入框。需恰选中 1 项。
     EditLink,
@@ -570,6 +572,7 @@ impl Action {
         Action::TogglePropsPanel,
         Action::ToggleFullscreen,
         Action::TogglePureView,
+        Action::ToggleCanvasLock,
         Action::EditLink,
     ];
 
@@ -680,6 +683,7 @@ impl Action {
             TogglePropsPanel => vec![KeyBind::new(N)],
             ToggleFullscreen => vec![KeyBind::new(F11)],
             TogglePureView => vec![KeyBind::new(Tab)],
+            ToggleCanvasLock => vec![KeyBind::new(L).ctrl().shift()],
             // 编辑链接（plan #6）：Excalidraw 同款 Ctrl+K
             EditLink => vec![KeyBind::new(K).ctrl()],
         }
