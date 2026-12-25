@@ -76,6 +76,13 @@ pub(crate) struct UserConfig {
     /// 默认开。关闭后 `preferz-cli --mcp` 将降级为 headless 单文档模式。
     #[serde(default = "default_mcp_listen")]
     pub(crate) mcp_listen: bool,
+    /// 编辑画布自定义纯色底色（RGB）。`None`（默认）= 跟随明暗主题。
+    /// 只作用于编辑画布视图；Present 与导出背景不受影响。
+    #[serde(default)]
+    pub(crate) canvas_bg_custom: Option<[u8; 3]>,
+    /// 编辑画布透明棋盘格开关（默认关）。开启后画布底纹画棋盘格以看清透明 PNG 边缘。
+    #[serde(default)]
+    pub(crate) canvas_checkerboard: bool,
 }
 
 impl Default for UserConfig {
@@ -89,6 +96,8 @@ impl Default for UserConfig {
             frame_ratio: None,
             default_style: DefaultStylePreset::default(),
             mcp_listen: default_mcp_listen(),
+            canvas_bg_custom: None,
+            canvas_checkerboard: false,
         }
     }
 }
@@ -190,4 +199,28 @@ pub(crate) fn add_recent_file(files: &mut Vec<PathBuf>, path: PathBuf) {
         files.truncate(10);
     }
     save_recent_files(files);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canvas_bg_config_serde_defaults_and_roundtrip() {
+        // 老配置无新字段 → 默认跟随主题 + 棋盘格关
+        let old_json = r#"{"lang":"Zh"}"#;
+        let cfg: UserConfig = serde_json::from_str(old_json).unwrap();
+        assert_eq!(cfg.canvas_bg_custom, None);
+        assert!(!cfg.canvas_checkerboard);
+
+        let cfg2 = UserConfig {
+            canvas_bg_custom: Some([128, 128, 128]),
+            canvas_checkerboard: true,
+            ..UserConfig::default()
+        };
+        let text = serde_json::to_string(&cfg2).unwrap();
+        let back: UserConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.canvas_bg_custom, Some([128, 128, 128]));
+        assert!(back.canvas_checkerboard);
+    }
 }

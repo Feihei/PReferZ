@@ -56,6 +56,12 @@ impl ThemeMode {
         }
     }
 
+    /// 编辑画布视图实际使用的纯色底色：用户自定义 `custom` 优先，None 回退主题底色。
+    /// 仅作用于编辑画布；Present 演示与导出背景仍走 `ThemeMode::canvas_bg` 原规则。
+    pub fn effective_canvas_bg(self, custom: Option<[u8; 3]>, ctx: &Context) -> [u8; 3] {
+        custom.unwrap_or_else(|| self.canvas_bg(ctx))
+    }
+
     /// 主文字色（标题 / 强调），随主题反色保证对比度。
     pub fn text_primary(self, ctx: &Context) -> Color32 {
         if self.is_dark(ctx) {
@@ -120,4 +126,24 @@ pub fn build_visuals(mode: ThemeMode, bg_alpha: f32, ctx: &Context) -> Visuals {
     visuals.widgets.active.corner_radius = widget_radius;
     visuals.widgets.open.corner_radius = widget_radius;
     visuals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_canvas_bg_custom_overrides_theme_and_none_follows() {
+        let ctx = egui::Context::default();
+        let dark = ThemeMode::Dark.effective_canvas_bg(None, &ctx);
+        assert_eq!(dark, [45, 45, 48]);
+        assert_eq!(
+            ThemeMode::Dark.effective_canvas_bg(Some([128, 128, 128]), &ctx),
+            [128, 128, 128]
+        );
+        assert_eq!(
+            ThemeMode::Light.effective_canvas_bg(Some([200, 100, 50]), &ctx),
+            [200, 100, 50]
+        );
+    }
 }

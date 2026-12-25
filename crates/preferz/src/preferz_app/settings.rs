@@ -122,6 +122,8 @@ impl PReferZApp {
             frame_ratio: self.frame_ratio,
             default_style: self.default_style,
             mcp_listen: self.mcp.is_some(),
+            canvas_bg_custom: self.canvas_bg_custom,
+            canvas_checkerboard: self.canvas_checkerboard,
         });
     }
 
@@ -252,6 +254,55 @@ impl PReferZApp {
                     0.5,
                 ) {
                     self.bg_alpha = bg_pct / 100.0;
+                }
+
+                // 画布背景色（全局 config.json，只影响编辑画布）与透明棋盘格
+                ui.label(t(self.lang, T::SettingsCanvasBg));
+                ui.horizontal_wrapped(|ui| {
+                    let follow_sel = self.canvas_bg_custom.is_none();
+                    if ui
+                        .selectable_label(follow_sel, t(self.lang, T::CanvasBgFollowTheme))
+                        .clicked()
+                        && !follow_sel
+                    {
+                        self.canvas_bg_custom = None;
+                        self.persist_config();
+                    }
+                    for rgb in [[128u8, 128, 128], [45u8, 45, 48], [255u8, 255, 255]] {
+                        let label = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+                        let sel = self.canvas_bg_custom == Some(rgb);
+                        if ui.selectable_label(sel, label).clicked() && !sel {
+                            self.canvas_bg_custom = Some(rgb);
+                            self.persist_config();
+                        }
+                    }
+                    let initial = match self.canvas_bg_custom {
+                        Some(c) => egui::Color32::from_rgb(c[0], c[1], c[2]),
+                        None => {
+                            let [r, g, b] = self.theme.canvas_bg(ctx);
+                            egui::Color32::from_rgb(r, g, b)
+                        }
+                    };
+                    let mut custom = initial;
+                    let resp = egui::color_picker::color_edit_button_srgba(
+                        ui,
+                        &mut custom,
+                        egui::color_picker::Alpha::Opaque,
+                    );
+                    resp.on_hover_text(t(self.lang, T::CanvasBgCustom));
+                    if custom != initial {
+                        self.canvas_bg_custom = Some([custom.r(), custom.g(), custom.b()]);
+                        self.persist_config();
+                    }
+                });
+                if ui
+                    .checkbox(
+                        &mut self.canvas_checkerboard,
+                        t(self.lang, T::SettingsCanvasCheckerboard),
+                    )
+                    .changed()
+                {
+                    self.persist_config();
                 }
                 ui.separator();
 

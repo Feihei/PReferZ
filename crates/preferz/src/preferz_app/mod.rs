@@ -529,6 +529,12 @@ pub struct PReferZApp {
     pure_view_entered_at: Option<std::time::Instant>,
     /// 系统全屏本地回退跟踪（`i.viewport().fullscreen` 为 None 的平台用）。
     fullscreen_local: bool,
+    /// 编辑画布自定义纯色底色（None = 跟随主题，config.json 全局持久化）。
+    canvas_bg_custom: Option<[u8; 3]>,
+    /// 编辑画布透明棋盘格开关（config.json 全局持久化）。
+    canvas_checkerboard: bool,
+    /// 棋盘格平铺纹理（Repeat 寻址 16×16，单 quad 绘制，避免数千矩形形参）。
+    canvas_checker_tex: Option<egui::TextureHandle>,
     /// UI 语言（默认英文，设置面板可切换中文，持久化到 config.json）。
     lang: Lang,
     /// 键盘快捷键映射（可在设置面板重绑定，持久化到 config.json）。
@@ -1126,6 +1132,9 @@ impl PReferZApp {
             pure_view: false,
             pure_view_entered_at: None,
             fullscreen_local: false,
+            canvas_bg_custom: cfg.canvas_bg_custom,
+            canvas_checkerboard: cfg.canvas_checkerboard,
+            canvas_checker_tex: None,
             lang: cfg.lang,
             // 恒用出厂默认（Phase K 数字快捷键修复）：D6 移除改绑入口后，持久化的
             // keymap 只可能是旧版本的过期默认表——`from_partial` 只补缺失动作，
@@ -1260,6 +1269,57 @@ impl PReferZApp {
             self.zoom_hud_focused = false;
         } else {
             self.pure_view_entered_at = None;
+        }
+    }
+
+    /// 编辑画布透明棋盘格底纹：16×16 Repeat 纹理 + 单 quad UV 平铺（1 次 draw call），
+    /// 格宽 12 屏幕像素，tint alpha 叠加 `bg_alpha_u8` 与纯色底规则一致。
+    fn paint_canvas_checkerboard(
+        &mut self,
+        ui: &egui::Ui,
+        draw_rect: egui::Rect,
+        bg_alpha_u8: u8,
+        ctx: &egui::Context,
+    ) {
+        const CELL: f32 = 12.0;
+        if self.canvas_checker_tex.is_none() {
+            let mut px = Vec::with_capacity(16 * 16 * 4);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let v = if ((x / 8) + (y / 8)) % 2 == 0 {
+                        255
+                    } else {
+                        190
+                    };
+                    px.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            let opts = egui::TextureOptions {
+                wrap_mode: egui::TextureWrapMode::Repeat,
+                magnification: egui::TextureFilter::Nearest,
+                minification: egui::TextureFilter::Nearest,
+                ..Default::default()
+            };
+            self.canvas_checker_tex = Some(ctx.load_texture(
+                "canvas_checker_bg",
+                egui::ColorImage::from_rgba_unmultiplied([16, 16], &px),
+                opts,
+            ));
+        }
+        if let Some(tex) = &self.canvas_checker_tex {
+            let uv = egui::Rect::from_min_max(
+                egui::pos2(0.0, 0.0),
+                egui::pos2(
+                    draw_rect.width() / (CELL * 2.0),
+                    draw_rect.height() / (CELL * 2.0),
+                ),
+            );
+            ui.painter().image(
+                tex.id(),
+                draw_rect,
+                uv,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, bg_alpha_u8),
+            );
         }
     }
 
@@ -1874,14 +1934,19 @@ impl eframe::App for PReferZApp {
                 egui::Sense::click_and_drag(),
             );
 
-            // 画布背景：随主题翻转（D2），并应用 bg_alpha（单张半透明底，铺满整个面板）
+            // 画布背景：自定义底色或随主题翻转（D2），并应用 bg_alpha（单张半透明底）。
+            // 透明棋盘格只作用于编辑画布，Present 与导出背景规则保持不变。
             let bg_alpha_u8 = (self.bg_alpha * 255.0).round() as u8;
-            let [cb_r, cb_g, cb_b] = self.theme.canvas_bg(ctx);
-            ui.painter().rect_filled(
-                rect + central_margin,
-                egui::CornerRadius::same(0),
-                egui::Color32::from_rgba_unmultiplied(cb_r, cb_g, cb_b, bg_alpha_u8),
-            );
+            if self.canvas_checkerboard {
+                self.paint_canvas_checkerboard(ui, rect + central_margin, bg_alpha_u8, ctx);
+            } else {
+                let [cb_r, cb_g, cb_b] = self.theme.effective_canvas_bg(self.canvas_bg_custom, ctx);
+                ui.painter().rect_filled(
+                    rect + central_margin,
+                    egui::CornerRadius::same(0),
+                    egui::Color32::from_rgba_unmultiplied(cb_r, cb_g, cb_b, bg_alpha_u8),
+                );
+            }
 
             // 渲染场景（含视口剔除 + Z + 复用 self.transform_handles
             self.render_scene(ui);
