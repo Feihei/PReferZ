@@ -339,6 +339,7 @@ pub enum T {
     PropsSectionFreedraw,
     PropsSectionText,
     PropsSectionPixmap,
+    PixmapFormatLabel, // 图片存储格式标签
     PropsSectionFrame,
     /// 分节标题：跨类型多选的公共属性（属性级交集，Excalidraw 同款语义）。
     PropsSectionCommon,
@@ -818,6 +819,7 @@ fn translate_en(key: T) -> &'static str {
         T::PropsSectionFreedraw => "Ink",
         T::PropsSectionText => "Text",
         T::PropsSectionPixmap => "Image",
+        T::PixmapFormatLabel => "Format",
         T::PropsSectionFrame => "Frame",
         T::PropsSectionCommon => "Common",
         T::PropsFrameNumber => "Number",
@@ -1221,6 +1223,7 @@ fn translate_zh(key: T) -> &'static str {
         T::PropsSectionFreedraw => "墨迹",
         T::PropsSectionText => "文字",
         T::PropsSectionPixmap => "图片",
+        T::PixmapFormatLabel => "格式",
         T::PropsSectionFrame => "画框",
         T::PropsSectionCommon => "通用",
         T::PropsFrameNumber => "编号",

@@ -1709,6 +1709,56 @@ impl PReferZApp {
                 );
             }
         }
+
+        // 存储格式与转换入口：格式读真实存储字节（`image::guess_format`），不用
+        // `filename` 后缀——转换格式后 `filename` 仍是旧后缀。多选全一致显示格式名，
+        // 不一致显示「不一致」并附各格式数量明细；转换是动作，用按钮而非下拉框。
+        let format_counts = self.pixmap_format_counts(ids);
+        if !format_counts.is_empty() {
+            ui.add_space(4.0);
+            let fmt_text = if format_counts.len() == 1 {
+                format!("{}: {}", t(lang, T::PixmapFormatLabel), format_counts[0].0)
+            } else {
+                format!(
+                    "{}: {}",
+                    t(lang, T::PixmapFormatLabel),
+                    t(lang, T::PropsMixedValue)
+                )
+            };
+            ui.label(fmt_text);
+            if format_counts.len() > 1 {
+                let detail = format_counts
+                    .iter()
+                    .map(|(name, n)| format!("{name}×{n}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                ui.label(egui::RichText::new(detail).weak().small());
+            }
+
+            ui.label(t(lang, T::MenuConvertFormat));
+            let converting = self.bg_ops.convert_in_progress();
+            // 仅单选且已是该格式时置灰对应按钮；多选保持可点以统一其中不同格式的图。
+            let single_fmt = if ids.len() == 1 && format_counts.len() == 1 {
+                Some(format_counts[0].0.as_str())
+            } else {
+                None
+            };
+            ui.horizontal(|ui| {
+                for (format, label) in [
+                    (ExportFormat::Png, "PNG"),
+                    (ExportFormat::Jpeg, "JPG"),
+                    (ExportFormat::WebP, "WebP"),
+                ] {
+                    let enabled = !converting && single_fmt != Some(label);
+                    let resp = ui
+                        .add_enabled(enabled, egui::Button::new(label))
+                        .on_hover_text(format!("{}: {}", t(lang, T::MenuConvertFormat), label));
+                    if resp.clicked() {
+                        self.start_convert_selected(ui.ctx(), format);
+                    }
+                }
+            });
+        }
     }
 
     /// 画框节：编号（Phase H）+ 比例下拉（plan #3，「跟随全局比例」为其中一项）。
