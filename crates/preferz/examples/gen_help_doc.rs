@@ -181,10 +181,9 @@ const ZH: LangCopy = LangCopy {
         CardCopy {
             title: "视图",
             lines: &[
-                "滚轮 缩放 · 中键拖拽 平移",
-                "触控板 双指平移 · 捏合缩放",
-                "Shift+1 / 左下取景框按钮 适应画布内容",
-                "Shift+2 缩放到选中 · Shift+3 缩放 100%",
+                "滚轮 缩放 · 中键拖拽 / 双指 平移",
+                "Shift+1 适应 · Shift+2 选中 · Shift+3 100%",
+                "F11 系统全屏 · Tab 纯净视图（Esc 退出）",
                 "F5 演示模式 · 方向键翻页",
                 "Home / End 演示跳到首尾页",
             ],
@@ -196,7 +195,7 @@ const ZH: LangCopy = LangCopy {
                 "O/4 椭圆 · A/5 直角箭头 · L/6 直线",
                 "Shift+P 多边形 · P/7 徒手画",
                 "8 文字 · F 画框",
-                "C 裁剪 · I 取色器",
+                "C 裁剪 · I 吸色（自动复制 HEX）",
             ],
         },
         CardCopy {
@@ -240,7 +239,7 @@ const ZH: LangCopy = LangCopy {
                 "右键菜单 直角箭头烘焙为多段线",
                 "点击元素右上 ↗ 角标打开其链接",
                 "T 工具栏显隐 · N 属性栏显隐",
-                "文件与应用操作在左上角菜单",
+                "Ctrl+Shift+L 锁画布（左键平移，Esc 解锁）",
             ],
         },
         CardCopy {
@@ -251,7 +250,7 @@ const ZH: LangCopy = LangCopy {
                 "Mermaid · 演示 · 设置 · 关于 · 退出",
                 "关于 → 检查更新（手动查 GitHub 最新版）",
                 "Ctrl+Shift+P 在指针处打开右键菜单",
-                "右键只剩元素操作；画布右键只有粘贴",
+                "画布右键：粘贴 / 粘贴为（Ctrl+Alt+C）",
             ],
         },
         CardCopy {
@@ -295,10 +294,9 @@ const EN: LangCopy = LangCopy {
         CardCopy {
             title: "View",
             lines: &[
-                "Wheel zoom · Middle-drag pan",
-                "Trackpad two-finger pan · pinch zoom",
-                "Shift+1 / bottom-left fit button zooms to fit",
-                "Shift+2 zoom to selection · Shift+3 100%",
+                "Wheel zoom · Middle-drag / two-finger pan",
+                "Shift+1 fit · Shift+2 sel · Shift+3 100%",
+                "F11 fullscreen · Tab pure view (Esc exits)",
                 "F5 present mode · Arrows turn pages",
                 "Home / End jump to first/last page",
             ],
@@ -310,7 +308,7 @@ const EN: LangCopy = LangCopy {
                 "O/4 ellipse · A/5 arrow · L/6 line",
                 "Shift+P polygon · P/7 freedraw",
                 "8 text · F frame",
-                "C crop · I eyedropper",
+                "C crop · I eyedropper (copies HEX)",
             ],
         },
         CardCopy {
@@ -354,7 +352,7 @@ const EN: LangCopy = LangCopy {
                 "Right-click bakes elbow arrows to polylines",
                 "Click the ↗ badge to open an item's link",
                 "T toggle toolbar · N toggle props",
-                "Top-left menu: files & app actions",
+                "Ctrl+Shift+L lock (left-drag pan, Esc)",
             ],
         },
         CardCopy {
@@ -365,7 +363,7 @@ const EN: LangCopy = LangCopy {
                 "Mermaid · Present · Settings · About",
                 "About: manual GitHub latest-release check",
                 "Ctrl+Shift+P opens context menu at pointer",
-                "Right-click: elements only; canvas = Paste",
+                "Canvas right-click: Paste / Paste As",
             ],
         },
         CardCopy {
