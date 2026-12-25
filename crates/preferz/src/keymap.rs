@@ -504,6 +504,10 @@ pub enum Action {
     ToggleToolbar,
     /// 切换右侧属性栏显隐（Blender 同款 `N`）。
     TogglePropsPanel,
+    /// 切换系统全屏窗口（默认 `F11`）。
+    ToggleFullscreen,
+    /// 切换纯净视图（隐藏全部浮动 chrome，默认 `Tab`，Esc/Tab 退出）。
+    TogglePureView,
     /// 编辑选中项的超链接（plan #6，Excalidraw 同款 `Ctrl+K`）：打开右侧
     /// 属性栏并聚焦链接输入框。需恰选中 1 项。
     EditLink,
@@ -564,6 +568,8 @@ impl Action {
         Action::MoveBackward,
         Action::ToggleToolbar,
         Action::TogglePropsPanel,
+        Action::ToggleFullscreen,
+        Action::TogglePureView,
         Action::EditLink,
     ];
 
@@ -672,6 +678,8 @@ impl Action {
             // 面板显隐（Blender 同款）：T = 工具栏，N = 属性栏。裸键，无修饰。
             ToggleToolbar => vec![KeyBind::new(T)],
             TogglePropsPanel => vec![KeyBind::new(N)],
+            ToggleFullscreen => vec![KeyBind::new(F11)],
+            TogglePureView => vec![KeyBind::new(Tab)],
             // 编辑链接（plan #6）：Excalidraw 同款 Ctrl+K
             EditLink => vec![KeyBind::new(K).ctrl()],
         }
@@ -1510,6 +1518,46 @@ mod tests {
             !km.pressed(Action::ToolSelect, &ctx),
             "ToolSelect 绑裸 Num1，Shift 按下时不应误触发（修饰键须严格全等）"
         );
+        ctx.input_mut(|i| i.events.clear());
+    }
+
+    #[test]
+    fn default_binds_fullscreen_f11_and_pure_view_tab() {
+        let km = Keymap::new();
+        let ctx = egui::Context::default();
+        let press = |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        ctx.input_mut(|i| {
+            i.events
+                .push(press(egui::Key::F11, egui::Modifiers::default()))
+        });
+        assert!(km.pressed(Action::ToggleFullscreen, &ctx));
+        assert!(!km.pressed(Action::TogglePureView, &ctx));
+        ctx.input_mut(|i| i.events.clear());
+
+        ctx.input_mut(|i| {
+            i.events
+                .push(press(egui::Key::Tab, egui::Modifiers::default()))
+        });
+        assert!(km.pressed(Action::TogglePureView, &ctx));
+        assert!(!km.pressed(Action::ToggleFullscreen, &ctx));
+        // 带修饰的 Ctrl+Tab 不应误触裸 Tab 纯净视图（严格修饰匹配）
+        ctx.input_mut(|i| i.events.clear());
+        ctx.input_mut(|i| {
+            i.events.push(press(
+                egui::Key::Tab,
+                egui::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            ));
+        });
+        assert!(!km.pressed(Action::TogglePureView, &ctx));
         ctx.input_mut(|i| i.events.clear());
     }
 }

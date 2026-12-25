@@ -147,6 +147,7 @@ pub enum T {
     FlashColorPickerImageOnly,
     FlashColorPickerHint, // 取色器模式：单击图片采样 · Esc 退出
     ColorPickerPos,       // 取色浮层：原图像素坐标标签
+    PureViewExitHint,     // 纯净视图底部短暂/悬停退出提示
     FlashNormalizeNeedMultiple,
     FlashExportedTo,           // 已导出到 {path}
     FlashExportImagesTo,       // 导出图片到 {path}
@@ -657,6 +658,7 @@ fn translate_en(key: T) -> &'static str {
         T::FlashColorPickerImageOnly => "Only images support sampling",
         T::FlashColorPickerHint => "Color picker: click image to sample · {0} to exit",
         T::ColorPickerPos => "Position",
+        T::PureViewExitHint => "Distraction-free view: press Tab or Esc to exit",
         T::FlashNormalizeNeedMultiple => "Normalize requires multiple selected images",
         T::FlashExportedTo => "Exported to",          // 后接路径
         T::FlashExportImagesTo => "Export images to", // 后接路径
@@ -1067,6 +1069,7 @@ fn translate_zh(key: T) -> &'static str {
         T::FlashColorPickerImageOnly => "仅图片支持采样",
         T::FlashColorPickerHint => "取色器模式：单击图片采样 · {0} 退出",
         T::ColorPickerPos => "位置",
+        T::PureViewExitHint => "纯净视图：按 Tab 或 Esc 退出",
         T::FlashNormalizeNeedMultiple => "归一化需要选中多个图片",
         T::FlashExportedTo => "已导出到",
         T::FlashExportImagesTo => "导出图片到",
@@ -1423,6 +1426,8 @@ pub fn action_label(lang: Lang, action: Action) -> &'static str {
             MoveBackward => "Move backward one layer",
             ToggleToolbar => "Toggle toolbar",
             TogglePropsPanel => "Toggle properties panel",
+            ToggleFullscreen => "Toggle fullscreen",
+            TogglePureView => "Toggle distraction-free view",
             EditLink => "Add/edit element link",
         },
         Lang::Zh => match action {
@@ -1478,6 +1483,8 @@ pub fn action_label(lang: Lang, action: Action) -> &'static str {
             MoveBackward => "下移一层",
             ToggleToolbar => "切换工具栏显隐",
             TogglePropsPanel => "切换属性栏显隐",
+            ToggleFullscreen => "切换全屏",
+            TogglePureView => "切换纯净视图（隐藏全部浮动界面）",
             EditLink => "添加/编辑元素链接",
         },
     }

@@ -523,6 +523,12 @@ pub struct PReferZApp {
     frameless: bool,
     /// 画布背景不透明度（0.1~1.0）。配透明窗口实现悬浮看图效果。
     bg_alpha: f32,
+    /// 纯净视图（隐藏主菜单/工具栏/属性栏/HUD；会话态，不持久化、不进 undo）。
+    pure_view: bool,
+    /// 纯净视图进入时刻（用于底部 3 秒短暂退出提示）。
+    pure_view_entered_at: Option<std::time::Instant>,
+    /// 系统全屏本地回退跟踪（`i.viewport().fullscreen` 为 None 的平台用）。
+    fullscreen_local: bool,
     /// UI 语言（默认英文，设置面板可切换中文，持久化到 config.json）。
     lang: Lang,
     /// 键盘快捷键映射（可在设置面板重绑定，持久化到 config.json）。
@@ -1117,6 +1123,9 @@ impl PReferZApp {
             always_on_top: false,
             frameless: false,
             bg_alpha: 1.0,
+            pure_view: false,
+            pure_view_entered_at: None,
+            fullscreen_local: false,
             lang: cfg.lang,
             // 恒用出厂默认（Phase K 数字快捷键修复）：D6 移除改绑入口后，持久化的
             // keymap 只可能是旧版本的过期默认表——`from_partial` 只补缺失动作，
@@ -1227,6 +1236,60 @@ impl PReferZApp {
     fn push_cmd(&mut self, cmd: Box<dyn Command>) {
         self.session.push(cmd);
         self.mark_dirty();
+    }
+
+    /// 切换系统全屏（`F11` / `Action::ToggleFullscreen`）。
+    pub(crate) fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        let cur = ctx
+            .input(|i| i.viewport().fullscreen)
+            .unwrap_or(self.fullscreen_local);
+        let next = !cur;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(next));
+        self.fullscreen_local = next;
+    }
+
+    /// 开关纯净视图（`Tab` / `Action::TogglePureView`）：隐藏所有浮动 chrome。
+    /// 进入时关闭右键菜单/设置窗口并复位 HUD 缩放框焦点标记，避免跳过 `render_hud`
+    /// 后焦点标记卡在 true 导致快捷键派发死锁。
+    pub(crate) fn set_pure_view(&mut self, on: bool) {
+        self.pure_view = on;
+        if on {
+            self.pure_view_entered_at = Some(std::time::Instant::now());
+            self.context_menu_open = false;
+            self.settings_open = false;
+            self.zoom_hud_focused = false;
+        } else {
+            self.pure_view_entered_at = None;
+        }
+    }
+
+    /// 纯净视图底部短暂（前 3 秒）或鼠标悬停底部中央时的退出提示（独立绘制，
+    /// 不依赖被隐藏的 `render_hud`）。
+    fn render_pure_view_hint(&self, ctx: &egui::Context) {
+        let vp = ctx.input(|i| i.viewport_rect());
+        let center_x = vp.center().x;
+        let bottom = vp.bottom();
+        let pointer_near = ctx
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| p.y >= bottom - 44.0 && (p.x - center_x).abs() < 260.0);
+        let recent = self
+            .pure_view_entered_at
+            .is_some_and(|t| t.elapsed().as_secs_f32() < 3.0);
+        if !recent && !pointer_near {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        egui::Area::new(egui::Id::unique("pure_view_hint"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -12.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(t(self.lang, T::PureViewExitHint)).small());
+                    });
+            });
     }
 
     /// 读取某张图片的当前存储字节（`Arc` 共享，不拷贝）。
@@ -1785,7 +1848,7 @@ impl eframe::App for PReferZApp {
         // 悬浮 HUD 承载（`render_hud`），在 CentralPanel 之后调用。
 
         // Debug 面板（仅 debug 构建显示，release 自动隐藏）
-        if cfg!(debug_assertions) {
+        if cfg!(debug_assertions) && !self.pure_view {
             self.render_debug_panel(ctx);
         }
 
@@ -2324,19 +2387,26 @@ impl eframe::App for PReferZApp {
             ctx.request_repaint();
         }
 
-        // 悬浮工具栏（左上，Excalidraw 风格固定位置浮层 + 圆角倒角）：
-        // Area + Order::Foreground 悬浮在画布之上，不占位、不推挤画布。
-        // 主菜单 ☰ 独立固定在更左上（工具栏隐藏时仍可用）。
-        self.render_main_menu(ctx);
-        self.render_toolbar(ctx);
+        // 悬浮工具栏 / 属性栏 / HUD：纯净视图下全部隐藏，画布交互保持可用。
+        if !self.pure_view {
+            // 悬浮工具栏（左上，Excalidraw 风格固定位置浮层 + 圆角倒角）：
+            // Area + Order::Foreground 悬浮在画布之上，不占位、不推挤画布。
+            // 主菜单 ☰ 独立固定在更左上（工具栏隐藏时仍可用）。
+            self.render_main_menu(ctx);
+            self.render_toolbar(ctx);
 
-        // 悬浮属性栏（右侧，无选中时自动隐藏或显示默认样式栏）。
-        self.render_props_panel(ctx);
+            // 悬浮属性栏（右侧，无选中时自动隐藏或显示默认样式栏）。
+            self.render_props_panel(ctx);
 
-        // 悬浮 HUD（缩放百分数 + 语言切换 + flash toast）：
-        // 必须在 CentralPanel 之后绘制，才能盖在画布之上，并让画布的
-        // `response.hovered()` 自动排除 HUD 占用的区域（避免穿透触发画布拖拽）。
-        self.render_hud(ctx);
+            // 悬浮 HUD（缩放百分数 + 语言切换 + flash toast）：
+            // 必须在 CentralPanel 之后绘制，才能盖在画布之上，并让画布的
+            // `response.hovered()` 自动排除 HUD 占用的区域（避免穿透触发画布拖拽）。
+            self.render_hud(ctx);
+        } else {
+            // 跳过 render_hud 时也要保证焦点标记不残留（防 handle_shortcuts 死锁）。
+            self.zoom_hud_focused = false;
+            self.render_pure_view_hint(ctx);
+        }
 
         // 文本编辑 overlay（spec L243 P2-5）
         self.render_text_editor(ctx);
@@ -3721,6 +3791,11 @@ impl PReferZApp {
             return;
         }
 
+        // F11 全屏切换：放在文本编辑守卫之前，输入文字/设置框聚焦时也能切全屏。
+        if self.keymap.pressed(Action::ToggleFullscreen, ctx) {
+            self.toggle_fullscreen(ctx);
+        }
+
         // 不支持剪贴板变更序号的平台（非 Windows）：外部复制可能发生在窗口失焦期间，
         // 失焦时清空内部缓冲作为降级失效手段（Windows 走序号比对，失焦不清缓冲）。
         if !crate::clipboard_token::token_platform_supported()
@@ -3743,6 +3818,17 @@ impl PReferZApp {
             || self.link_input_focused
             || Self::text_edit_focused(ctx)
         {
+            return;
+        }
+
+        // 纯净视图开关（Tab）：进入/退出均独占本次快捷键派发。
+        if self.keymap.pressed(Action::TogglePureView, ctx) {
+            self.set_pure_view(!self.pure_view);
+            return;
+        }
+        // 纯净视图下 Esc 优先只退出纯净视图（不连锁退全屏、不清选区、不关别的状态）。
+        if self.pure_view && self.cancel_pressed(ctx) {
+            self.set_pure_view(false);
             return;
         }
 
@@ -6893,5 +6979,53 @@ mod image_perf_tests {
         let (nw, nh, out) = downsample_rgba(&rgba, 2, 1, 1);
         assert_eq!((nw, nh), (1, 1));
         assert_eq!(out, vec![127, 127, 127, 255]);
+    }
+
+    #[test]
+    fn pure_view_resets_overlays_and_zoom_focus_and_fullscreen_fallback() {
+        let mut app = Box::new(PReferZApp::new());
+        app.context_menu_open = true;
+        app.settings_open = true;
+        app.zoom_hud_focused = true;
+
+        app.set_pure_view(true);
+        assert!(app.pure_view);
+        assert!(!app.context_menu_open);
+        assert!(!app.settings_open);
+        assert!(
+            !app.zoom_hud_focused,
+            "进入纯净视图必须清 zoom_hud_focused 防快捷键死锁"
+        );
+        assert!(app.pure_view_entered_at.is_some());
+        // 模拟纯净视图下某帧意外置真，跳过 render_hud 分支显式复位语义：
+        app.zoom_hud_focused = true;
+        if app.pure_view {
+            app.zoom_hud_focused = false;
+        }
+        assert!(!app.zoom_hud_focused);
+
+        app.set_pure_view(false);
+        assert!(!app.pure_view);
+        assert!(app.pure_view_entered_at.is_none());
+
+        // 模拟 viewport().fullscreen 为 None 时回退本地状态翻转
+        app.fullscreen_local = false;
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+        app.toggle_fullscreen(&ctx);
+        let mut out = ctx.end_pass();
+        assert!(app.fullscreen_local);
+        let has_fs_cmd = out.viewport_output.values().any(|vo| {
+            vo.commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Fullscreen(true)))
+        });
+        out.textures_delta.clear();
+        assert!(has_fs_cmd, "应下发全屏 ViewportCommand");
+        ctx.begin_pass(egui::RawInput::default());
+        app.toggle_fullscreen(&ctx);
+        let mut out2 = ctx.end_pass();
+        out2.textures_delta.clear();
+        assert!(!app.fullscreen_local);
     }
 }
