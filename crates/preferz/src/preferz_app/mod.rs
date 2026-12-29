@@ -5135,6 +5135,90 @@ mod tests {
         );
     }
 
+    /// 用户报告的场景：为图形添加链接，输入链接后按 Enter 确认，应只提交
+    /// SetLink，不应同时进入图形的绑定文字编辑（egui 0.38 的 singleline
+    /// TextEdit 在 Enter 上主动 surrender_focus，同帧 handle_shortcuts 会
+    /// 抢走同一次 Enter）。
+    #[test]
+    fn ui_level_link_enter_does_not_start_text_edit() {
+        use preferz_core::item::Item;
+        use preferz_core::shape::{ShapeType, StrokeStyle};
+
+        let mut app = PReferZApp::new();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::app_font_definitions());
+        let mut t = 0.0f64;
+
+        let shape = Item::new_shape(
+            ShapeType::Rectangle,
+            (200.0, 100.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let shape_id = shape.id;
+        app.session.scene.add_item(shape);
+        app.session.scene.add_item(Item::new_text_in(
+            "旧文字".to_string(),
+            0.0,
+            0.0,
+            18.0,
+            [255; 4],
+            shape_id,
+        ));
+        app.session.scene.select(shape_id);
+
+        run_ui_frame(&mut app, &ctx, vec![], t);
+        t += 0.016;
+
+        // Ctrl+K 等价入口：聚焦链接输入框
+        app.focus_link_input(&ctx);
+        run_ui_frame(&mut app, &ctx, vec![], t);
+        t += 0.016;
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(egui::Id::unique("link_input")),
+            "链接输入框应获得焦点"
+        );
+        assert!(app.link_input_focused, "链接输入框应持焦");
+
+        // 输入 URL
+        run_ui_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("https://example.com".to_string())],
+            t,
+        );
+        t += 0.016;
+
+        // Enter 确认：应提交链接且不进入文字编辑
+        run_ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, true)], t);
+        t += 0.016;
+        assert_eq!(
+            app.session
+                .scene
+                .get_item(&shape_id)
+                .unwrap()
+                .link
+                .as_deref(),
+            Some("https://example.com"),
+            "Enter 应提交链接"
+        );
+        assert!(
+            app.editing_text.is_none(),
+            "提交链接的 Enter 不应同时进入绑定文字编辑"
+        );
+        assert!(app.link_input_focused, "提交帧守卫应屏蔽同帧快捷键派发");
+
+        // 释放 Enter 后守卫复位，后续 Enter 仍能正常编辑图形文字
+        run_ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, false)], t);
+        t += 0.016;
+        assert!(!app.link_input_focused, "下一帧守卫应复位");
+        run_ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, true)], t);
+        assert!(app.editing_text.is_some(), "后续 Enter 应仍可编辑绑定文字");
+    }
+
     // ───────── 多边形工具（Phase I） ─────────
 
     /// 构造一个已进入多边形绘制中状态的应用：直接摆好 DragState，不走 UI 事件。

@@ -511,6 +511,15 @@ impl PReferZApp {
             .inner;
         self.link_input_focused = resp.has_focus();
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        // egui 0.38 的 singleline TextEdit 在 Enter 上会主动 surrender_focus，
+        // 故提交帧 resp.has_focus() 已为 false；同帧稍后的 handle_shortcuts
+        // 便会把同一次 Enter 派发给 Action::EditText，导致提交链接的同时进入
+        // 图形绑定文字编辑。这里在提交帧保持守卫（同 render_hud 的
+        // zoom_hud_focused），下一帧开头会复位，不会锁死后续快捷键。
+        // 仅在链接输入框确实持焦/刚失焦时置位，避免屏蔽其它 widget 的 Enter。
+        if enter && (resp.lost_focus() || resp.has_focus()) {
+            self.link_input_focused = true;
+        }
         let mut settled = false;
         if (resp.changed() && enter) || (resp.lost_focus() && buf != current) {
             let new = sanitize_link(&buf);
