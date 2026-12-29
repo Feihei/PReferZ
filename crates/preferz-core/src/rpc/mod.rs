@@ -9,9 +9,10 @@
 //!
 //! - [`protocol`] / [`dispatch`]：JSONL 协议（`{"cmd": ...}` 请求/响应）
 //! - [`mcp`] / [`tools`]：MCP stdio JSON-RPC 2.0 双栈（2026-07-28 无状态
-//!   spec + ≤2025-11-25 旧栈握手兜底），32 个工具一一转投 JSONL dispatch
-//!   （11 个手写 + `crate::ops` 注册表 21 个；`screenshot` 例外：GUI 侧异步
-//!   截图，见 `RpcDoc::capture_screenshot`）
+//!   spec + ≤2025-11-25 旧栈握手兜底），33 个工具一一转投 JSONL dispatch
+//!   （11 个手写 + `crate::ops` 注册表 22 个；`screenshot` 例外：GUI 侧异步
+//!   截图，见 `RpcDoc::capture_screenshot`；`export` 经 `RpcDoc::export_image`
+//!   由 GUI 宿主离屏渲染）
 
 mod dispatch;
 mod doc;
@@ -21,7 +22,9 @@ mod tools;
 mod update;
 
 pub use dispatch::dispatch;
-pub use doc::{RpcDoc, RpcError, RpcImage, ScreenshotReply};
+pub use doc::{
+    ExportKind, ExportReply, ExportRequest, RpcDoc, RpcError, RpcImage, ScreenshotReply,
+};
 pub use mcp::{
     attach_server_info, handle_message, precheck, Precheck, META_SERVER_INFO_KEY, PROTOCOL_VERSION,
 };

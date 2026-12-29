@@ -244,7 +244,7 @@ pub(crate) fn rasterize_primitives(
     out_h: usize,
     background: Option<[u8; 3]>,
 ) -> Result<Vec<u8>, String> {
-    const MAX_PIXELS: usize = 16_000_000;
+    const MAX_PIXELS: usize = preferz_core::scene::MAX_EXPORT_PIXELS;
     if out_w.saturating_mul(out_h) > MAX_PIXELS {
         return Err(format!(
             "导出尺寸过大: {}x{} (上限 {} 像素)",

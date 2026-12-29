@@ -16,7 +16,7 @@
 //! 被占时，写操作返回结构化 `{"ok": false, "code": "document_busy", ...}`。
 //!
 //! MCP 模式：stdio JSON-RPC，双栈协议——新栈 2026-07-28 无状态 spec 与旧栈
-//! （≤2025-11-25 `initialize` 握手）按请求特征分流；32 个工具与 JSONL 命令
+//! （≤2025-11-25 `initialize` 握手）按请求特征分流；33 个工具与 JSONL 命令
 //! 一一对应，共享同一 undo 通道。协议核心在 preferz-core 的 `rpc` 模块，
 //! 代理与 headless 两种模式共享同一套语义。stdout 只走协议帧，日志走 stderr。
 //!
@@ -72,7 +72,7 @@ COMMANDS:
     add_shape, add_text, add_item, add_mermaid, add_chart, add_image,
     add_line, add_polygon, add_elbow, add_freedraw,
     update, move, rotate, scale, flip, crop, normalize, arrange,
-    group, z_order, frame_preset, frame_renumber
+    group, z_order, frame_preset, frame_renumber, export
 
 NOTES:
     - list: {\"ids\": [..]} filters, \"full\": true returns full item JSON
@@ -96,6 +96,12 @@ NOTES:
       closed needs >= 3; add_polygon >= 3; add_elbow exactly 2; add_freedraw
       >= 2 with optional per-point \"pressures\" in (0,1]); points are
       normalized to the item's bounding box. See mcp-protocol.md §7.3.
+    - export: {\"format\": \"png\"|\"svg\", \"path\": \"out.png\"} renders the
+      selected items (or the whole canvas when nothing is selected) to a
+      file; optional \"ids\", \"transparent\", and \"scale\" (PNG only,
+      default 2, 0 < scale <= 8). Needs the GUI renderer, so headless mode
+      returns a structured error; run it through the MCP proxy while a GUI
+      window is open. See mcp-protocol.md §7.4.
     - select with an empty ids array deselects everything; select_all is a
       convenience wrapper.
     - The first process that opens a document holds its exclusive write

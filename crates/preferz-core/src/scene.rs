@@ -32,6 +32,40 @@ pub struct RenumberPlan {
     pub affected: Vec<(ItemId, u32)>,
 }
 
+/// 导出选区/整画布的包围盒外边距（画布 px，防边缘裁切）。
+pub const EXPORT_REGION_PADDING: f32 = 8.0;
+
+/// PNG 导出输出像素上限（内存/时间保护；GUI 离屏光栅化与 MCP `export` 共用）。
+pub const MAX_EXPORT_PIXELS: usize = 16_000_000;
+
+/// 导出选区/整画布的包围盒：`items` 的 [`Item::bounding_rect`] 并集向外扩
+/// [`EXPORT_REGION_PADDING`]，宽高夹到至少 1px；空切片返回 `None`。
+///
+/// GUI 导出对话框（Ctrl+Shift+E）与 MCP `export` 共用同一套取景规则，避免两处漂移。
+pub fn export_region(items: &[Item]) -> Option<CanvasRect> {
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for item in items {
+        let bbox = item.bounding_rect();
+        min_x = min_x.min(bbox.min().x);
+        min_y = min_y.min(bbox.min().y);
+        max_x = max_x.max(bbox.max().x);
+        max_y = max_y.max(bbox.max().y);
+    }
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
+    Some(CanvasRect::new(
+        CanvasPoint::new(min_x - EXPORT_REGION_PADDING, min_y - EXPORT_REGION_PADDING),
+        euclid::Size2D::new(
+            (max_x - min_x + 2.0 * EXPORT_REGION_PADDING).max(1.0),
+            (max_y - min_y + 2.0 * EXPORT_REGION_PADDING).max(1.0),
+        ),
+    ))
+}
+
 impl Scene {
     pub fn new() -> Self {
         Self {
@@ -527,6 +561,28 @@ impl Scene {
             })
             .map(|it| it.id)
             .collect()
+    }
+
+    /// 导出目标展开：容器 ↔ 绑定文字**双向联动**（与 GUI 导出选区一致）。
+    ///
+    /// 选中/指定的容器带上其绑定文字；指定绑定文字带上其容器（标签随元素导出）。
+    /// 结果仅保留场景中存在的 item，去重并排序（确定性；渲染时另按 z 序绘制）。
+    pub fn expand_export_ids(&self, ids: &[ItemId]) -> Vec<ItemId> {
+        let mut out: Vec<ItemId> = ids.to_vec();
+        for id in ids {
+            out.extend(self.texts_bound_to(*id));
+            if let Some(ItemKind::Text {
+                container_id: Some(cid),
+                ..
+            }) = self.get_item(id).map(|it| &it.kind)
+            {
+                out.push(*cid);
+            }
+        }
+        out.retain(|id| self.get_item(id).is_some());
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// 克隆一批 item 用于复制（Ctrl+拖动 / Ctrl+D），返回**尚未加入场景**的副本。

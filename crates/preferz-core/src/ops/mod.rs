@@ -7,14 +7,17 @@
 //! - 所有 op 以 [`OpsHost`] 为宿主、只经 `host.session().push(Command)` 改文档，
 //!   与 GUI 共享同一 undo 通道；每次调用至多一条命令（多命令装入 `MultiCommand`）。
 //!   `rpc` 为所有 `RpcDoc` 提供 [`OpsHost`] 的 blanket impl，CLI / GUI / 测试文档
-//!   自动成为宿主；目前仅 `load_image` 需要宿主能力（`add_image`）。
+//!   自动成为宿主；需要宿主环境的能力：`load_image`（`add_image`）与
+//!   `export_image`（X1 `export`，GUI 离屏渲染、headless 默认报错）。
 //!
-//! 注册表只收「无交互状态、参数平铺、对应一条 undo」的文档操作；协议控制
+//! 注册表收「无交互状态、参数平铺、至多对应一条 undo」的文档操作；协议控制
 //! （`undo`/`redo`/`ping`/`screenshot`）、会话/文件类（`open`/`save`/`list`/`select`，
-//! S4）暂不在表内。创建类 `add_*` 自 S3/C1 起在表内（见 [`create`]）。契约见
+//! S4）暂不在表内。创建类 `add_*` 自 S3/C1 起在表内（见 [`create`]），X1 的
+//! `export` 是表内唯一不改文档、不入 undo 的导出 op（见 [`export`]）。契约见
 //! `.agents/specs/mcp-protocol.md` §7。
 
 mod create;
+mod export;
 mod frame;
 mod layout;
 mod organize;
@@ -28,10 +31,10 @@ use std::sync::LazyLock;
 use serde_json::{json, Value};
 
 use crate::item::ItemId;
-use crate::rpc::RpcImage;
+use crate::rpc::{ExportReply, ExportRequest, RpcImage};
 use crate::session::Session;
 
-/// 操作执行宿主：文档会话 + 少量需要宿主环境的能力（解码图片等）。
+/// 操作执行宿主：文档会话 + 少量需要宿主环境的能力（解码图片、导出图像等）。
 ///
 /// `rpc` 为所有 [`crate::rpc::RpcDoc`] 提供 blanket impl，因此 CLI / GUI / 测试
 /// 文档自动满足本 trait；后续需要新宿主能力时给 trait 加带默认实现的方法，
@@ -42,6 +45,12 @@ pub trait OpsHost {
 
     /// 读取并解码一张图片资产（`add_image` 用；失败返回人类可读错误）。
     fn load_image(&mut self, path: &Path) -> Result<RpcImage, String>;
+
+    /// 导出选区/整画布为 PNG/SVG 文件（`export` 用；X1）。默认不支持（通用兜底）；
+    /// `RpcDoc` blanket impl 转投 `RpcDoc::export_image`（headless 默认返回结构化错误）。
+    fn export_image(&mut self, _req: &ExportRequest) -> Result<ExportReply, String> {
+        Err("export is not supported by this host".to_string())
+    }
 }
 
 /// 一个已注册的文档操作（名字 + 参数 schema + 执行函数）。
@@ -67,6 +76,7 @@ static OPS: LazyLock<Vec<OpSpec>> = LazyLock::new(|| {
     ops.extend(frame::specs());
     ops.extend(organize::specs());
     ops.extend(create::specs());
+    ops.extend(export::specs());
     ops.sort_by_key(|op| op.name);
     ops
 });

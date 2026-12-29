@@ -40,8 +40,8 @@ use std::time::{Duration, Instant};
 
 use egui::{ColorImage, Context};
 use preferz_core::rpc::{
-    attach_server_info, handle_message, precheck, Precheck, RpcDoc, RpcError, RpcImage,
-    ScreenshotReply,
+    attach_server_info, handle_message, precheck, ExportReply, ExportRequest, Precheck, RpcDoc,
+    RpcError, RpcImage, ScreenshotReply,
 };
 use preferz_fileio::{PrzFile, ViewportMeta};
 use serde_json::{json, Value};
@@ -735,6 +735,14 @@ impl RpcDoc for GuiDoc<'_> {
             "screenshot is only available via the MCP 'screenshot' tool \
              (tools/call framing)",
         ))
+    }
+
+    /// X1 `export`：GUI 宿主离屏渲染并写文件（PNG/SVG），复用导出对话框管线。
+    fn export_image(&mut self, req: &ExportRequest) -> Result<ExportReply, RpcError> {
+        let ctx = self.ctx.clone();
+        self.app
+            .export_image_to_file(&ctx, req)
+            .map_err(RpcError::new)
     }
 }
 
@@ -2015,6 +2023,99 @@ mod tests {
         assert_eq!(app.current_file, Some(doc_c.clone()));
 
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// X1：`export` 经 MCP `tools/call` → `handle_message` → `GuiDoc::export_image`
+    /// 写出 PNG/SVG 文件（GUI 宿主真实渲染路径）；参数错误回 `isError` 且不杀会话。
+    #[test]
+    fn gui_doc_export_tool_writes_png_and_svg() {
+        use preferz_core::shape::{ShapeType, StrokeStyle};
+        let (dir, _endpoint) = temp_endpoint_dir("gui-export");
+        let mut app = PReferZApp::new();
+        app.theme = crate::theme::ThemeMode::Light;
+        let mut item = Item::new_shape(
+            ShapeType::Rectangle,
+            (100.0, 60.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            Some([220, 30, 30, 255]),
+        );
+        if let ItemKind::Shape {
+            fill_follow_stroke, ..
+        } = &mut item.kind
+        {
+            *fill_follow_stroke = false;
+        }
+        app.session.scene.add_item(item);
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(1.0);
+
+        let png_path = dir.join("gui.png");
+        let svg_path = dir.join("gui.svg");
+        let call = |app: &mut PReferZApp, ctx: &Context, args: Value| -> Value {
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "export", "arguments": args}
+            })
+            .to_string();
+            let mut doc = GuiDoc {
+                app,
+                ctx: ctx.clone(),
+            };
+            let resp = handle_message(&mut doc, &line).expect("response");
+            let inner = resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text content");
+            serde_json::from_str(inner).expect("inner JSONL response")
+        };
+
+        let inner = call(
+            &mut app,
+            &ctx,
+            json!({"format": "png", "path": png_path.to_string_lossy(), "scale": 1}),
+        );
+        assert_eq!(inner["ok"], true, "{inner}");
+        assert_eq!(inner["format"], "png");
+        assert_eq!(inner["width"], 116);
+        assert_eq!(inner["height"], 76);
+        let bytes = std::fs::read(&png_path).expect("png written");
+        assert_eq!(inner["bytes"].as_u64().unwrap() as usize, bytes.len());
+        assert_eq!(
+            image::load_from_memory(&bytes).unwrap().dimensions(),
+            (116, 76)
+        );
+
+        let inner = call(
+            &mut app,
+            &ctx,
+            json!({"format": "svg", "path": svg_path.to_string_lossy(), "transparent": true}),
+        );
+        assert_eq!(inner["ok"], true, "{inner}");
+        assert_eq!(inner["format"], "svg");
+        assert_eq!(inner["width"], 116);
+        let svg = std::fs::read_to_string(&svg_path).expect("svg written");
+        assert!(svg.contains("<svg "));
+
+        // 参数错误 → isError（工具级失败，会话存活）
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "export", "arguments": {"format": "png", "path": ""}}
+        })
+        .to_string();
+        let mut doc = GuiDoc {
+            app: &mut app,
+            ctx: ctx.clone(),
+        };
+        let resp = handle_message(&mut doc, &line).unwrap();
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+
+        drop(doc);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

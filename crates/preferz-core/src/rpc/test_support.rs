@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::doc::{RpcDoc, RpcError, RpcImage, ScreenshotReply};
+use super::doc::{ExportReply, ExportRequest, RpcDoc, RpcError, RpcImage, ScreenshotReply};
 use crate::rpc::protocol::ERR_DOCUMENT_BUSY;
 use crate::session::Session;
 
@@ -16,6 +16,10 @@ pub(crate) struct TestDoc {
     pub canned_image: Option<RpcImage>,
     /// screenshot 测试用：预置的截图结果；None 时 capture_screenshot 报错。
     pub canned_screenshot: Option<ScreenshotReply>,
+    /// export 测试用：预置的导出结果；None 时 export_image 报错。
+    pub canned_export: Option<ExportReply>,
+    /// export 测试用：最近一次传给宿主的导出请求（校验 op 解析结果）。
+    pub last_export: Option<ExportRequest>,
     /// save 测试用：true 时模拟写锁被占，返回结构化 busy 错误。
     pub busy_save: bool,
 }
@@ -27,6 +31,8 @@ impl TestDoc {
             path: None,
             canned_image: None,
             canned_screenshot: None,
+            canned_export: None,
+            last_export: None,
             busy_save: false,
         }
     }
@@ -81,5 +87,11 @@ impl RpcDoc for TestDoc {
             }
         }
         Ok(shot)
+    }
+
+    fn export_image(&mut self, req: &ExportRequest) -> Result<ExportReply, RpcError> {
+        self.last_export = Some(req.clone());
+        self.canned_export
+            .ok_or_else(|| RpcError::new("export is not available in core tests"))
     }
 }

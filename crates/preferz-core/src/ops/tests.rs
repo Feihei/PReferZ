@@ -3,8 +3,9 @@ use crate::commands::AddItem;
 use crate::item::{CropRect, Item, ItemKind};
 use crate::rpc::dispatch;
 use crate::rpc::test_support::TestDoc;
-use crate::rpc::RpcImage;
+use crate::rpc::{ExportKind, ExportReply, RpcImage};
 use crate::shape::{ArrowHeadStyle, CurveType, ShapeType};
+use std::path::PathBuf;
 
 fn call(doc: &mut TestDoc, req: Value) -> Value {
     dispatch(doc, &req)
@@ -72,7 +73,7 @@ fn registry_is_sorted_unique_and_every_op_is_dispatchable() {
     let mut unique = names.clone();
     unique.dedup();
     assert_eq!(unique.len(), names.len(), "操作名必须唯一");
-    assert_eq!(all().len(), 21);
+    assert_eq!(all().len(), 22);
     for op in all() {
         assert_eq!(op.input_schema["type"], "object", "{}", op.name);
         assert!(!op.description.is_empty(), "{} 缺少 description", op.name);
@@ -1580,4 +1581,218 @@ fn add_freedraw_defaults_pressures_and_color_and_validates() {
         assert!(err.contains(needle), "expected '{needle}' in '{err}'");
     }
     assert_eq!(undo_len(&doc), before);
+}
+
+// ─────────────────────────── export（X1） ───────────────────────────
+
+fn canned_export(doc: &mut TestDoc, width: u32, height: u32, bytes: usize) {
+    doc.canned_export = Some(ExportReply {
+        width,
+        height,
+        bytes,
+    });
+}
+
+#[test]
+fn export_resolves_selection_whole_canvas_and_bound_text() {
+    let mut doc = TestDoc::new();
+
+    // 空画布 + 空选区 → nothing to export，宿主不被调用
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "export", "format": "png", "path": "out.png"}),
+    );
+    assert_eq!(resp["ok"], false, "{resp}");
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("nothing to export (the canvas is empty)"));
+    assert!(doc.last_export.is_none());
+
+    let a = add_shape_at(&mut doc, 10.0, 20.0, 100.0, 60.0);
+    let bound = add_bound_text(&mut doc, a, 30.0, 40.0);
+    let b = add_shape_at(&mut doc, 200.0, 0.0, 40.0, 40.0);
+    canned_export(&mut doc, 232, 152, 999);
+
+    // 空选区 → 整画布（全部 item，含绑定文字）；区域 = 并集 + 8px 边距
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "export", "format": "png", "path": "all.png"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["path"], "all.png");
+    assert_eq!(resp["format"], "png");
+    assert_eq!(resp["width"], 232);
+    assert_eq!(resp["height"], 152);
+    assert_eq!(resp["bytes"], 999);
+    let req = doc.last_export.clone().expect("host called");
+    assert_eq!(req.kind, ExportKind::Png);
+    assert_eq!(req.path, PathBuf::from("all.png"));
+    assert_eq!(req.scale, 2.0);
+    assert!(!req.transparent);
+    assert!(req.ids.contains(&a) && req.ids.contains(&bound) && req.ids.contains(&b));
+    assert_eq!(req.ids.len(), 3);
+    // 全部 bbox (10,0)-(240,80)，外扩 8 → (2,-8) 宽 246 高 96
+    assert!(approx(req.region.min_x(), 2.0) && approx(req.region.min_y(), -8.0));
+    assert!(approx(req.region.width(), 246.0) && approx(req.region.height(), 96.0));
+
+    // 选中容器 a → 绑定文字随行（不含 b），区域跟随选区
+    call(&mut doc, json!({"cmd": "select", "ids": [a.to_string()]}));
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "export", "format": "svg", "path": "sel.svg", "transparent": true}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["path"], "sel.svg");
+    assert_eq!(resp["format"], "svg");
+    let req = doc.last_export.clone().unwrap();
+    assert_eq!(req.kind, ExportKind::Svg);
+    assert_eq!(req.scale, 1.0);
+    assert!(req.transparent);
+    assert!(req.ids.contains(&a) && req.ids.contains(&bound) && !req.ids.contains(&b));
+    assert!(approx(req.region.width(), 116.0) && approx(req.region.height(), 76.0));
+
+    // 选中绑定文字 → 容器随行
+    call(
+        &mut doc,
+        json!({"cmd": "select", "ids": [bound.to_string()]}),
+    );
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "export", "format": "png", "path": "b.png", "scale": 3.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let req = doc.last_export.clone().unwrap();
+    assert_eq!(req.scale, 3.0);
+    assert!(req.ids.contains(&a) && req.ids.contains(&bound));
+
+    // 显式 ids：去重 + 展开；与选区无关
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "export",
+            "format": "PNG",
+            "path": "x.png",
+            "ids": [b.to_string(), b.to_string()]
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["format"], "png");
+    let req = doc.last_export.clone().unwrap();
+    assert_eq!(req.ids, vec![b]);
+}
+
+#[test]
+fn export_validates_before_calling_host_and_enforces_pixel_cap() {
+    let mut doc = TestDoc::new();
+    let a = add_shape_at(&mut doc, 0.0, 0.0, 100.0, 60.0);
+    canned_export(&mut doc, 10, 10, 1);
+
+    let cases = [
+        (json!({"cmd": "export"}), "missing 'format'"),
+        (
+            json!({"cmd": "export", "format": "jpg", "path": "a.png"}),
+            "invalid 'format' value 'jpg'",
+        ),
+        (
+            json!({"cmd": "export", "format": "png"}),
+            "missing or non-string field 'path'",
+        ),
+        (
+            json!({"cmd": "export", "format": "png", "path": "   "}),
+            "'path' must not be empty",
+        ),
+        (
+            json!({"cmd": "export", "format": "png", "path": "a.png", "scale": 0}),
+            "'scale' must be a number in (0, 8]",
+        ),
+        (
+            json!({"cmd": "export", "format": "png", "path": "a.png", "scale": 9}),
+            "'scale' must be a number in (0, 8]",
+        ),
+        (
+            json!({"cmd": "export", "format": "png", "path": "a.png", "scale": "x"}),
+            "field 'scale' must be a number",
+        ),
+        (
+            json!({"cmd": "export", "format": "svg", "path": "a.svg", "scale": 2}),
+            "'scale' only applies to 'format': 'png'",
+        ),
+        (
+            json!({"cmd": "export", "format": "png", "path": "a.png", "transparent": "yes"}),
+            "field 'transparent' must be a boolean",
+        ),
+        (
+            json!({"cmd": "export", "format": "png", "path": "a.png", "ids": []}),
+            "'ids' must not be empty",
+        ),
+        (
+            json!({
+                "cmd": "export",
+                "format": "png",
+                "path": "a.png",
+                "ids": [ItemId::new_v4().to_string()]
+            }),
+            "no item with id",
+        ),
+    ];
+    for (req, needle) in cases {
+        doc.last_export = None;
+        let resp = call(&mut doc, req);
+        assert_eq!(resp["ok"], false, "{resp}");
+        let err = resp["error"].as_str().unwrap_or_default();
+        assert!(err.contains(needle), "expected '{needle}' in '{err}'");
+        assert!(
+            doc.last_export.is_none(),
+            "validation failure must not call host: {err}"
+        );
+    }
+
+    // 像素上限：4016x4016 @ 2x = 8032x8032 ≈ 64.5M > 16M，写前拒绝
+    let big = add_shape_at(&mut doc, 0.0, 0.0, 4000.0, 4000.0);
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "export",
+            "format": "png",
+            "path": "big.png",
+            "ids": [big.to_string()],
+            "scale": 2
+        }),
+    );
+    assert_eq!(resp["ok"], false, "{resp}");
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("exceeds the 16000000 pixel limit"));
+    assert!(doc.last_export.is_none());
+    // SVG 不受像素上限限制，正常交给宿主
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "export",
+            "format": "svg",
+            "path": "big.svg",
+            "ids": [big.to_string()]
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert!(doc.last_export.is_some());
+
+    // 宿主错误原样透传（无宿主渲染器时的报错由 RpcDoc 默认实现给出）
+    doc.canned_export = None;
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "export",
+            "format": "png",
+            "path": "a.png",
+            "ids": [a.to_string()]
+        }),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("export is not available in core tests"));
 }

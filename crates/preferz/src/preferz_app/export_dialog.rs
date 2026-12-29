@@ -5,6 +5,7 @@
 //! 复制到剪贴板（光栅化后 UI 线程写 arboard）。无选中时快捷键只弹提示不弹窗。
 
 use super::*;
+use preferz_core::rpc::{ExportKind, ExportReply, ExportRequest};
 use preferz_core::spaces::{ScreenPoint, ScreenRect};
 use std::path::PathBuf;
 
@@ -12,8 +13,6 @@ use std::path::PathBuf;
 const EXPORT_SCALES: [f32; 4] = [1.0, 1.5, 2.0, 3.0];
 /// 默认导出倍率。
 const DEFAULT_EXPORT_SCALE: f32 = 2.0;
-/// 选区包围盒外边距（画布像素），防边缘裁切。
-const SELECTION_PADDING: f32 = 8.0;
 /// 预览区最大尺寸（屏幕像素）。
 const PREVIEW_MAX_W: f32 = 480.0;
 const PREVIEW_MAX_H: f32 = 320.0;
@@ -89,20 +88,7 @@ pub(crate) struct ExportImagesDialogState {
 /// - 反向：选中的绑定文本 → 带上其容器（Excalidraw 语义：标签随元素导出）。
 pub(crate) fn expanded_export_ids(scene: &Scene) -> Vec<ItemId> {
     let base: Vec<ItemId> = scene.selection.iter().copied().collect();
-    let mut ids = base.clone();
-    for id in &base {
-        ids.extend(scene.texts_bound_to(*id));
-        if let Some(ItemKind::Text {
-            container_id: Some(cid),
-            ..
-        }) = scene.get_item(id).map(|it| &it.kind)
-        {
-            ids.push(*cid);
-        }
-    }
-    ids.sort();
-    ids.dedup();
-    ids
+    scene.expand_export_ids(&base)
 }
 
 impl PReferZApp {
@@ -122,30 +108,9 @@ impl PReferZApp {
             .collect()
     }
 
-    /// 选区画布包围盒（含边距；纯文本 item 的包围盒可能退化，钳最小 1px）。
+    /// 选区画布包围盒（含边距；与 MCP `export` 共用 `preferz_core::scene::export_region`）。
     fn selection_region_for(items: &[Item]) -> Option<CanvasRect> {
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
-        for item in items {
-            let bbox = item.bounding_rect();
-            min_x = min_x.min(bbox.min().x);
-            min_y = min_y.min(bbox.min().y);
-            max_x = max_x.max(bbox.max().x);
-            max_y = max_y.max(bbox.max().y);
-        }
-        if min_x > max_x || min_y > max_y {
-            return None;
-        }
-        let region = CanvasRect::new(
-            CanvasPoint::new(min_x - SELECTION_PADDING, min_y - SELECTION_PADDING),
-            euclid::Size2D::new(
-                (max_x - min_x + 2.0 * SELECTION_PADDING).max(1.0),
-                (max_y - min_y + 2.0 * SELECTION_PADDING).max(1.0),
-            ),
-        );
-        Some(region)
+        preferz_core::scene::export_region(items)
     }
 
     /// 渲染导出选区对话框（每帧调用）。
@@ -384,20 +349,11 @@ impl PReferZApp {
         let Some(region) = Self::selection_region_for(&items) else {
             return;
         };
-        let transparent = self.export_dialog.transparent;
-        let export_bg = if transparent {
-            None
-        } else {
-            Some(self.theme.canvas_bg(ctx))
-        };
         let ids = self.export_dialog.item_ids.clone();
         let scale = self.export_dialog.scale;
-        let mut scene = self.collect_offscreen_scene(ctx, &ids, region, scale);
-        Self::attach_font_atlas(&mut scene);
-        let out_w = scene.rect.width().ceil() as usize;
-        let out_h = scene.rect.height().ceil() as usize;
-        let prims = scene.ctx.tessellate(scene.flat_shapes(), 1.0);
-        let textures = scene.textures;
+        let transparent = self.export_dialog.transparent;
+        let (prims, textures, out_w, out_h, export_bg) =
+            self.prepare_selection_raster(ctx, &ids, region, scale, transparent);
         let lang = self.lang;
 
         match target {
@@ -436,6 +392,101 @@ impl PReferZApp {
                 });
             }
         }
+    }
+
+    /// 选区光栅化输入：离屏收集 + 字体图集 + tessellate。返回
+    /// `(primitives, textures, out_w, out_h, background)`；`transparent = false`
+    /// 时背景取当前主题画布底色。GUI 对话框导出与 MCP `export` 共用。
+    fn prepare_selection_raster(
+        &mut self,
+        ctx: &egui::Context,
+        ids: &[ItemId],
+        region: CanvasRect,
+        scale: f32,
+        transparent: bool,
+    ) -> (
+        Vec<egui::epaint::ClippedPrimitive>,
+        super::offscreen::TexturePixels,
+        usize,
+        usize,
+        Option<[u8; 3]>,
+    ) {
+        let background = if transparent {
+            None
+        } else {
+            Some(self.theme.canvas_bg(ctx))
+        };
+        let mut scene = self.collect_offscreen_scene(ctx, ids, region, scale);
+        Self::attach_font_atlas(&mut scene);
+        let out_w = scene.rect.width().ceil() as usize;
+        let out_h = scene.rect.height().ceil() as usize;
+        let prims = scene.ctx.tessellate(scene.flat_shapes(), 1.0);
+        (prims, scene.textures, out_w, out_h, background)
+    }
+
+    /// 生成选区 SVG 文本（矢量导出；zoom 恒 1，Pixmap 内嵌原始字节）。
+    /// GUI 对话框导出与 MCP `export` 共用。
+    fn build_selection_svg(
+        &mut self,
+        ctx: &egui::Context,
+        ids: &[ItemId],
+        region: CanvasRect,
+        transparent: bool,
+    ) -> String {
+        let scene = self.collect_offscreen_scene(ctx, ids, region, 1.0);
+        let mut image_bytes: HashMap<u64, Vec<u8>> = HashMap::new();
+        for item in &scene.items {
+            if let ItemKind::Pixmap { texture_id, .. } = &item.kind {
+                if let Some(bytes) = self.image_bytes(*texture_id) {
+                    image_bytes.insert(*texture_id, bytes.as_ref().clone());
+                }
+            }
+        }
+        let background = if transparent {
+            None
+        } else {
+            Some(self.theme.canvas_bg(ctx))
+        };
+        svg_export::build_selection_svg(&scene, &scene.items, region, background, &image_bytes)
+    }
+
+    /// X1 `export` op 的 GUI 宿主实现：按请求离屏渲染并写文件（PNG / SVG）。
+    ///
+    /// 与 Ctrl+Shift+E 对话框共用离屏管线与当前主题底色；不改文档、不入 undo。
+    /// PNG 同步光栅化（UI 线程，像素上限由 core op 预检同 `MAX_EXPORT_PIXELS`）。
+    pub(crate) fn export_image_to_file(
+        &mut self,
+        ctx: &egui::Context,
+        req: &ExportRequest,
+    ) -> Result<ExportReply, String> {
+        let (bytes, width, height) = match req.kind {
+            ExportKind::Png => {
+                let (prims, textures, out_w, out_h, background) = self.prepare_selection_raster(
+                    ctx,
+                    &req.ids,
+                    req.region,
+                    req.scale,
+                    req.transparent,
+                );
+                let rgba = rasterize_primitives(&prims, &textures, out_w, out_h, background)?;
+                let bytes =
+                    encode_rgba_to_bytes(&rgba, out_w as u32, out_h as u32, ExportFormat::Png)?;
+                (bytes, out_w as u32, out_h as u32)
+            }
+            ExportKind::Svg => {
+                let svg = self.build_selection_svg(ctx, &req.ids, req.region, req.transparent);
+                let width = req.region.width().ceil().max(1.0) as u32;
+                let height = req.region.height().ceil().max(1.0) as u32;
+                (svg.into_bytes(), width, height)
+            }
+        };
+        std::fs::write(&req.path, &bytes)
+            .map_err(|e| format!("write {} failed: {e}", req.path.display()))?;
+        Ok(ExportReply {
+            width,
+            height,
+            bytes: bytes.len(),
+        })
     }
 
     /// 渲染「导出选中图片到目录…」小窗：先选格式（PNG / JPG / WebP / 原格式）
@@ -510,23 +561,7 @@ impl PReferZApp {
             return;
         };
         let ids = self.export_dialog.item_ids.clone();
-        let scene = self.collect_offscreen_scene(ctx, &ids, region, 1.0);
-        // Pixmap 内嵌用原始字节（无需重编码）
-        let mut image_bytes: HashMap<u64, Vec<u8>> = HashMap::new();
-        for item in &scene.items {
-            if let ItemKind::Pixmap { texture_id, .. } = &item.kind {
-                if let Some(bytes) = self.image_bytes(*texture_id) {
-                    image_bytes.insert(*texture_id, bytes.as_ref().clone());
-                }
-            }
-        }
-        let background = if self.export_dialog.transparent {
-            None
-        } else {
-            Some(self.theme.canvas_bg(ctx))
-        };
-        let svg =
-            svg_export::build_selection_svg(&scene, &scene.items, region, background, &image_bytes);
+        let svg = self.build_selection_svg(ctx, &ids, region, self.export_dialog.transparent);
         match std::fs::write(&path, svg) {
             Ok(()) => self.flash(fill(
                 t(self.lang, T::FlashExportedTo),
@@ -591,5 +626,158 @@ mod tests {
         scene.selection.insert(free_id);
         let ids = expanded_export_ids(&scene);
         assert_eq!(ids, vec![free_id]);
+    }
+    fn temp_export_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "preferz_export_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// X1：`export_image_to_file` 写出 PNG / SVG，取景与导出对话框同源（8px 边距 +
+    /// 倍率）；透明底与主题底色、写失败路径均校验。
+    #[test]
+    fn export_image_to_file_writes_png_and_svg() {
+        let mut app = PReferZApp::new();
+        app.theme = crate::theme::ThemeMode::Light;
+        let mut shape = shape_at(0.0, 0.0);
+        let id = shape.id;
+        if let ItemKind::Shape {
+            fill,
+            fill_follow_stroke,
+            ..
+        } = &mut shape.kind
+        {
+            *fill = Some([220, 30, 30, 255]);
+            *fill_follow_stroke = false;
+        }
+        app.session.scene.add_item(shape);
+        let region = preferz_core::scene::export_region(&app.session.scene.items).expect("region");
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let dir = temp_export_dir("api");
+
+        // PNG（2x，透明底）：116x76 → 232x152
+        let png_path = dir.join("out.png");
+        let reply = app
+            .export_image_to_file(
+                &ctx,
+                &ExportRequest {
+                    kind: ExportKind::Png,
+                    path: png_path.clone(),
+                    ids: vec![id],
+                    region,
+                    scale: 2.0,
+                    transparent: true,
+                },
+            )
+            .expect("png export");
+        assert_eq!((reply.width, reply.height), (232, 152));
+        let bytes = std::fs::read(&png_path).unwrap();
+        assert_eq!(reply.bytes, bytes.len());
+        let img = image::load_from_memory(&bytes)
+            .expect("decode png")
+            .to_rgba8();
+        assert_eq!(img.dimensions(), (232, 152));
+        assert_eq!(img.get_pixel(0, 0)[3], 0, "透明底四角应 alpha=0");
+        let center = img.get_pixel(116, 76);
+        assert!(
+            center[0] > 150 && center[1] < 100 && center[2] < 100 && center[3] == 255,
+            "形状中心应为填充红，实际 {center:?}"
+        );
+
+        // PNG（1x，主题底色）：116x76，边角不透明且为画布底色
+        let bg_path = dir.join("bg.png");
+        let reply = app
+            .export_image_to_file(
+                &ctx,
+                &ExportRequest {
+                    kind: ExportKind::Png,
+                    path: bg_path.clone(),
+                    ids: vec![id],
+                    region,
+                    scale: 1.0,
+                    transparent: false,
+                },
+            )
+            .expect("opaque png export");
+        assert_eq!((reply.width, reply.height), (116, 76));
+        let img = image::load_from_memory(&std::fs::read(&bg_path).unwrap())
+            .expect("decode png")
+            .to_rgba8();
+        let [r, g, b] = app.theme.canvas_bg(&ctx);
+        let corner = img.get_pixel(0, 0);
+        assert_eq!([corner[0], corner[1], corner[2], corner[3]], [r, g, b, 255]);
+
+        // SVG（透明底）：viewBox 1:1 画布 px，无背景矩形
+        let svg_path = dir.join("out.svg");
+        let reply = app
+            .export_image_to_file(
+                &ctx,
+                &ExportRequest {
+                    kind: ExportKind::Svg,
+                    path: svg_path.clone(),
+                    ids: vec![id],
+                    region,
+                    scale: 1.0,
+                    transparent: true,
+                },
+            )
+            .expect("svg export");
+        assert_eq!((reply.width, reply.height), (116, 76));
+        let svg = std::fs::read_to_string(&svg_path).unwrap();
+        assert!(svg.contains(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"116\" height=\"76\" viewBox=\"0 0 116 76\">"
+        ));
+        assert!(
+            !svg.contains("<rect width=\"116\" height=\"76\" fill=\""),
+            "透明 SVG 不应有底色矩形"
+        );
+
+        // SVG（主题底色）：背景矩形取当前主题画布底色
+        let svg_bg_path = dir.join("bg.svg");
+        app.export_image_to_file(
+            &ctx,
+            &ExportRequest {
+                kind: ExportKind::Svg,
+                path: svg_bg_path.clone(),
+                ids: vec![id],
+                region,
+                scale: 1.0,
+                transparent: false,
+            },
+        )
+        .expect("svg bg export");
+        let svg = std::fs::read_to_string(&svg_bg_path).unwrap();
+        assert!(svg.contains(&format!(
+            "<rect width=\"116\" height=\"76\" fill=\"#{r:02x}{g:02x}{b:02x}\"/>"
+        )));
+
+        // 写失败（父目录不存在）→ Err，不产生文件
+        let missing = dir.join("no_such_dir").join("x.png");
+        let err = app
+            .export_image_to_file(
+                &ctx,
+                &ExportRequest {
+                    kind: ExportKind::Png,
+                    path: missing.clone(),
+                    ids: vec![id],
+                    region,
+                    scale: 1.0,
+                    transparent: true,
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("write "), "{err}");
+        assert!(!missing.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

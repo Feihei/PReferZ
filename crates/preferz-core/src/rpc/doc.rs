@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::item::ItemId;
 use crate::session::Session;
+use crate::spaces::CanvasRect;
 
 /// RPC 层的结构化错误：稳定错误码 + 人类可读消息（ADR-0009 / T5）。
 ///
@@ -78,6 +80,44 @@ pub struct ScreenshotReply {
     pub height: u32,
 }
 
+/// 导出格式（X1 `export`，`png` 光栅 / `svg` 矢量）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportKind {
+    Png,
+    Svg,
+}
+
+impl ExportKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Svg => "svg",
+        }
+    }
+}
+
+/// 一次图像导出请求：core 校验并解析目标后交给宿主渲染。
+///
+/// `ids` 已展开绑定文字双向联动，`region` 为导出画布包围盒（含 8px 边距），
+/// `scale` 为 PNG 输出倍率（SVG 恒 1）；`transparent=false` 表示铺当前主题画布底色。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportRequest {
+    pub kind: ExportKind,
+    pub path: PathBuf,
+    pub ids: Vec<ItemId>,
+    pub region: CanvasRect,
+    pub scale: f32,
+    pub transparent: bool,
+}
+
+/// 一次图像导出的结果：输出尺寸（PNG = 像素，SVG = viewBox）与文件字节数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportReply {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+}
+
 /// dispatch 只认这层接口，不关心宿主是 CLI 进程还是 GUI 窗口。
 ///
 /// 实现方负责"当前文件是谁"这层薄状态与持久化（复用 preferz-fileio），
@@ -109,10 +149,21 @@ pub trait RpcDoc {
     /// 截取当前视口为 PNG。渲染依赖宿主（GUI = egui 窗口截图；headless 无
     /// 渲染器恒报错）。`max_width`（可选）：输出宽度上限，超出按比例降采样。
     fn capture_screenshot(&mut self, max_width: Option<u32>) -> Result<ScreenshotReply, RpcError>;
+
+    /// 导出选区/整画布为 PNG 或 SVG 文件（X1 `export`）。离屏渲染依赖宿主
+    /// （GUI = 离屏 egui 上下文 + 软件光栅化/矢量生成；headless 无渲染器，默认
+    /// 实现返回结构化错误）。
+    fn export_image(&mut self, _req: &ExportRequest) -> Result<ExportReply, RpcError> {
+        Err(RpcError::new(
+            "export requires a running GUI instance (headless mode has no renderer); \
+             open the PReferZ GUI first and call again through the proxy bridge",
+        ))
+    }
 }
 
 /// 所有 [`RpcDoc`] 自动成为 [`crate::ops::OpsHost`]：注册表操作经 `doc.session()`
-/// 改文档、经 `doc.load_image()` 要宿主解码图片（`RpcError` 取 message 文本）。
+/// 改文档、经 `doc.load_image()` 要宿主解码图片、经 `doc.export_image()` 要宿主
+/// 导出图像（`RpcError` 取 message 文本）。
 impl<T: RpcDoc + ?Sized> crate::ops::OpsHost for T {
     fn session(&mut self) -> &mut Session {
         RpcDoc::session(self)
@@ -120,5 +171,9 @@ impl<T: RpcDoc + ?Sized> crate::ops::OpsHost for T {
 
     fn load_image(&mut self, path: &Path) -> Result<RpcImage, String> {
         RpcDoc::load_image(self, path).map_err(|e| e.message)
+    }
+
+    fn export_image(&mut self, req: &ExportRequest) -> Result<ExportReply, String> {
+        RpcDoc::export_image(self, req).map_err(|e| e.message)
     }
 }

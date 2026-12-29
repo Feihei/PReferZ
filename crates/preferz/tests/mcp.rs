@@ -132,11 +132,11 @@ fn legacy_stack_full_session() {
         "preferz"
     );
 
-    // 3) tools/list：32 个工具 + 缓存元数据
+    // 3) tools/list：33 个工具 + 缓存元数据
     p.send(&rpc(3, "tools/list", json!({})));
     let resp = p.read();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 32);
+    assert_eq!(tools.len(), 33);
     assert!(tools.iter().any(|t| t["name"] == "add_mermaid"));
     assert!(tools.iter().any(|t| t["name"] == "add_chart"));
     assert!(tools.iter().any(|t| t["name"] == "add_image"));
@@ -156,6 +156,7 @@ fn legacy_stack_full_session() {
         "add_polygon",
         "add_elbow",
         "add_freedraw",
+        "export",
     ] {
         assert!(
             tools.iter().any(|t| t["name"] == op),
@@ -1243,6 +1244,80 @@ fn creation_ops_end_to_end() {
     ));
     let resp = p.read();
     assert_eq!(resp["result"]["isError"], true, "{resp}");
+
+    p.close_stdin();
+    let status = p.child.wait().expect("wait after EOF");
+    assert!(status.success());
+}
+
+/// X1 `export`：headless 无渲染器时，空画布先报 `nothing to export`；有 item 时
+/// 通过 core 校验后由 headless 宿主返回结构化 isError（指引 GUI）；参数校验仍先于
+/// 宿主执行；失败不杀会话。
+#[test]
+fn export_headless_reports_structured_error() {
+    let mut p = McpProc::spawn(&["--mcp"]);
+    p.send(&rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["protocolVersion"], "2025-06-18");
+    p.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let fail = |p: &mut McpProc, id: i64, args: Value| -> Value {
+        p.send(&rpc(
+            id,
+            "tools/call",
+            json!({"name": "export", "arguments": args}),
+        ));
+        let resp = p.read();
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    // 1) 空画布 → 校验错误（宿主未被调用）
+    let inner = fail(&mut p, 2, json!({"format": "png", "path": "out.png"}));
+    assert_eq!(inner["ok"], false, "{inner}");
+    assert!(inner["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("nothing to export (the canvas is empty)"));
+
+    // 2) 建一个形状后导出 → core 校验通过，headless 宿主返回 GUI 指引
+    p.send(&rpc(
+        3,
+        "tools/call",
+        json!({"name": "add_shape", "arguments": {"shape": "rect", "w": 10, "h": 10}}),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    let inner = fail(&mut p, 4, json!({"format": "svg", "path": "out.svg"}));
+    assert_eq!(inner["ok"], false, "{inner}");
+    let err = inner["error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("export requires a running GUI instance"),
+        "{err}"
+    );
+
+    // 3) 非法参数在宿主前拒绝
+    let inner = fail(&mut p, 5, json!({"format": "jpg", "path": "out.png"}));
+    assert!(inner["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("invalid 'format'"));
+
+    // 会话存活
+    p.send(&rpc(
+        6,
+        "tools/call",
+        json!({"name": "stats", "arguments": {}}),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    let stats: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(stats["items"], 1, "{stats}");
 
     p.close_stdin();
     let status = p.child.wait().expect("wait after EOF");
