@@ -4,14 +4,17 @@
 //! - `rpc::dispatch` 在 `run` 开头查表执行（命中 op 不落到手写 match）；
 //! - MCP `tools/list` 从同一张表生成工具定义（`description` / `inputSchema` /
 //!   annotations 与执行同源，schema 与实现不再双写）；
-//! - 所有 op 以 `&mut Session` 为宿主、只经 `session.push(Command)` 改文档，
+//! - 所有 op 以 [`OpsHost`] 为宿主、只经 `host.session().push(Command)` 改文档，
 //!   与 GUI 共享同一 undo 通道；每次调用至多一条命令（多命令装入 `MultiCommand`）。
+//!   `rpc` 为所有 `RpcDoc` 提供 [`OpsHost`] 的 blanket impl，CLI / GUI / 测试文档
+//!   自动成为宿主；目前仅 `load_image` 需要宿主能力（`add_image`）。
 //!
 //! 注册表只收「无交互状态、参数平铺、对应一条 undo」的文档操作；协议控制
-//! （`undo`/`redo`/`ping`/`screenshot`）、创建类（`add_*`，S3/C1 再迁）与会话/文件类
-//! （`open`/`save`/`list`/`select`，S4）暂不在表内。契约见
+//! （`undo`/`redo`/`ping`/`screenshot`）、会话/文件类（`open`/`save`/`list`/`select`，
+//! S4）暂不在表内。创建类 `add_*` 自 S3/C1 起在表内（见 [`create`]）。契约见
 //! `.agents/specs/mcp-protocol.md` §7。
 
+mod create;
 mod frame;
 mod layout;
 mod organize;
@@ -19,12 +22,27 @@ mod pixmap;
 mod transform;
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use serde_json::{json, Value};
 
 use crate::item::ItemId;
+use crate::rpc::RpcImage;
 use crate::session::Session;
+
+/// 操作执行宿主：文档会话 + 少量需要宿主环境的能力（解码图片等）。
+///
+/// `rpc` 为所有 [`crate::rpc::RpcDoc`] 提供 blanket impl，因此 CLI / GUI / 测试
+/// 文档自动满足本 trait；后续需要新宿主能力时给 trait 加带默认实现的方法，
+/// 现有宿主无需立即跟进。
+pub trait OpsHost {
+    /// 领域会话（Scene + ViewportState + UndoStack）。所有变更走 `push(Command)`。
+    fn session(&mut self) -> &mut Session;
+
+    /// 读取并解码一张图片资产（`add_image` 用；失败返回人类可读错误）。
+    fn load_image(&mut self, path: &Path) -> Result<RpcImage, String>;
+}
 
 /// 一个已注册的文档操作（名字 + 参数 schema + 执行函数）。
 pub struct OpSpec {
@@ -38,7 +56,7 @@ pub struct OpSpec {
     /// 破坏性操作（当前注册表内均为 `false`；`delete` 未迁移）。
     pub destructive: bool,
     /// 执行函数：校验参数后经 `session.push` 提交，永不 panic。
-    pub execute: fn(&mut Session, &Value) -> Result<Value, String>,
+    pub execute: fn(&mut dyn OpsHost, &Value) -> Result<Value, String>,
 }
 
 static OPS: LazyLock<Vec<OpSpec>> = LazyLock::new(|| {
@@ -48,6 +66,7 @@ static OPS: LazyLock<Vec<OpSpec>> = LazyLock::new(|| {
     ops.extend(pixmap::specs());
     ops.extend(frame::specs());
     ops.extend(organize::specs());
+    ops.extend(create::specs());
     ops.sort_by_key(|op| op.name);
     ops
 });

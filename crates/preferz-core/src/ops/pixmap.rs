@@ -2,11 +2,10 @@
 
 use serde_json::{json, Value};
 
-use super::{ids_property, opt_number, req_enum, targets, OpSpec};
+use super::{ids_property, opt_number, req_enum, targets, OpSpec, OpsHost};
 use crate::commands::{Command, CropItems, MultiCommand, NormalizeItems, NormalizeMode};
 use crate::item::{Item, ItemId, ItemKind};
 use crate::props::{parse_crop, plan_crop_change};
-use crate::session::Session;
 
 pub(super) fn specs() -> Vec<OpSpec> {
     vec![crop_op(), normalize_op()]
@@ -82,7 +81,8 @@ skipped; positions are unchanged. One undo step. Returns {normalized, target}.",
 
 // ─────────────────────────── 实现 ───────────────────────────
 
-fn crop_run(session: &mut Session, req: &Value) -> Result<Value, String> {
+fn crop_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    let session = host.session();
     let ids = targets(session, req)?;
     let crop_val = req
         .get("crop")
@@ -125,7 +125,8 @@ enum NormalizeArg {
     Area,
 }
 
-fn normalize_run(session: &mut Session, req: &Value) -> Result<Value, String> {
+fn normalize_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    let session = host.session();
     let ids = targets(session, req)?;
     let mode = req_enum(
         req,

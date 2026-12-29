@@ -4,12 +4,10 @@
 //! core 命令语义；headless 调用方没有"拖拽预览直改"阶段，故 `MoveItems`
 //! 等默认 preview 的命令必须显式 `with_preview_applied(false)`。
 
-use crate::commands::{AddItem, AddItems, DeleteItems};
-use crate::item::{ChartType, Item, ItemId, ItemKind};
-use crate::rpc::doc::{RpcDoc, RpcError, RpcImage};
-use crate::rpc::protocol::{self, ok, opt_bool, opt_f32, opt_str, parse_color, req_f32, req_str};
-use crate::shape::{FontFamily, Sloppiness, StrokeStyle};
-use crate::transform::Transform;
+use crate::commands::DeleteItems;
+use crate::item::{Item, ItemId, ItemKind};
+use crate::rpc::doc::{RpcDoc, RpcError};
+use crate::rpc::protocol::{self, ok, opt_bool, opt_str, req_str};
 use serde_json::{json, Value};
 
 /// 分发一条已解析为 JSON 值的请求。永不 panic：任何错误都收敛成失败响应。
@@ -26,7 +24,7 @@ pub fn dispatch(doc: &mut impl RpcDoc, req: &Value) -> Value {
 fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, RpcError> {
     // 注册表命中的文档操作（S2）：OpSpec 同时供 MCP schema 与执行，避免双写漂移。
     if let Some(op) = crate::ops::find(cmd) {
-        return (op.execute)(doc.session(), req).map_err(RpcError::from);
+        return (op.execute)(doc, req).map_err(RpcError::from);
     }
     match cmd {
         "ping" => Ok(json!({ "pong": true, "version": env!("CARGO_PKG_VERSION") })),
@@ -75,19 +73,6 @@ fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, RpcError>
             doc.session().scene.deselect_all();
             Ok(json!({ "selected": 0 }))
         }
-
-        "add_shape" => add_shape(doc, req)
-            .map(|id| json!({ "id": id.to_string() }))
-            .map_err(RpcError::from),
-        "add_text" => add_text(doc, req)
-            .map(|id| json!({ "id": id.to_string() }))
-            .map_err(RpcError::from),
-        "add_item" => add_item_raw(doc, req)
-            .map(|id| json!({ "id": id.to_string() }))
-            .map_err(RpcError::from),
-        "add_mermaid" => add_mermaid(doc, req).map_err(RpcError::from),
-        "add_chart" => add_chart(doc, req).map_err(RpcError::from),
-        "add_image" => add_image(doc, req),
 
         "delete" => {
             let ids = target_ids(doc, req).map_err(RpcError::from)?;
@@ -291,256 +276,6 @@ fn summarize_item(session: &crate::session::Session, item: &Item) -> Value {
     v
 }
 
-fn add_shape(doc: &mut impl RpcDoc, req: &Value) -> Result<ItemId, String> {
-    let shape = match req_str(req, "shape")?.to_ascii_lowercase().as_str() {
-        "rectangle" | "rect" => crate::shape::ShapeType::Rectangle,
-        "ellipse" | "circle" => crate::shape::ShapeType::Ellipse,
-        "diamond" => crate::shape::ShapeType::Diamond,
-        other => {
-            return Err(format!(
-                "unknown shape '{other}' (supported: rectangle/rect, ellipse/circle, diamond)"
-            ))
-        }
-    };
-    let x = opt_f32(req, "x", 0.0)?;
-    let y = opt_f32(req, "y", 0.0)?;
-    let w = req_f32(req, "w").or_else(|_| req_f32(req, "width"))?;
-    let h = req_f32(req, "h").or_else(|_| req_f32(req, "height"))?;
-    if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
-        return Err("w/h must be positive finite numbers".to_string());
-    }
-
-    let mut stroke = StrokeStyle::default();
-    if let Some(v) = req.get("stroke") {
-        stroke.color = parse_color(v)?;
-    }
-    let stroke_width = opt_f32(req, "stroke_width", stroke.width)?;
-    if stroke_width > 0.0 && stroke_width.is_finite() {
-        stroke.width = stroke_width;
-    } else {
-        return Err("stroke_width must be a positive finite number".to_string());
-    }
-    let fill = match req.get("fill") {
-        Some(Value::Null) | None => None,
-        Some(v) => Some(parse_color(v)?),
-    };
-
-    let mut item = Item::new_shape(shape, (w, h), x, y, stroke, fill);
-    // 显式给了填充色就解除"跟随描边色"，否则改描边会偷偷改填充。
-    if fill.is_some() {
-        if let ItemKind::Shape {
-            fill_follow_stroke, ..
-        } = &mut item.kind
-        {
-            *fill_follow_stroke = false;
-        }
-    }
-    let id = item.id;
-    doc.session().push(Box::new(AddItem::new(item)));
-    Ok(id)
-}
-
-fn add_text(doc: &mut impl RpcDoc, req: &Value) -> Result<ItemId, String> {
-    let text = req_str(req, "text")?.to_string();
-    let x = opt_f32(req, "x", 0.0)?;
-    let y = opt_f32(req, "y", 0.0)?;
-    let font_size = opt_f32(req, "font_size", 20.0)?;
-    if font_size <= 0.0 {
-        return Err("font_size must be positive".to_string());
-    }
-    let color = match req.get("color") {
-        Some(v) => parse_color(v)?,
-        None => [30, 30, 30, 255],
-    };
-    let item = Item::new_text(text, x, y, font_size, color);
-    let id = item.id;
-    doc.session().push(Box::new(AddItem::new(item)));
-    Ok(id)
-}
-
-/// 通用转义舱：直接传 `kind`（ItemKind 的 JSON 形态，与 `.prz` 内 kind blob 同源）
-/// 创建任意类型元素，可选 `x`/`y` 指定位置。
-fn add_item_raw(doc: &mut impl RpcDoc, req: &Value) -> Result<ItemId, String> {
-    let kind_value = req
-        .get("kind")
-        .ok_or("missing 'kind' object (ItemKind JSON, same shape as in .prz files)")?
-        .clone();
-    let kind: ItemKind =
-        serde_json::from_value(kind_value).map_err(|e| format!("invalid ItemKind: {e}"))?;
-    let x = opt_f32(req, "x", 0.0)?;
-    let y = opt_f32(req, "y", 0.0)?;
-    let item = Item {
-        id: ItemId::new_v4(),
-        kind,
-        transform: Transform::new(x, y, 1.0, 1.0),
-        z: 0,
-        group_id: None,
-        link: None,
-    };
-    let id = item.id;
-    doc.session().push(Box::new(AddItem::new(item)));
-    Ok(id)
-}
-
-/// mermaid 流程图 → 分层布局元素批（节点+绑定文字+Elbow 连接器），
-/// 整批一条 `AddItems` undo。锚点：`x`/`y`（缺省 0,0）为生成内容包围盒左上角。
-/// 可选 `stroke`/`stroke_width`：连接线、节点描边与标签文字共用（标签色 =
-/// 描边色）。缺省 `StrokeStyle::default()`（基色墨）——GUI 侧会注入当前默认色，
-/// headless 侧按基色落盘，渲染时再按主题套滤镜（文件不绑定主题）。
-fn add_mermaid(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, String> {
-    let src = req_str(req, "mermaid")?;
-    let fc = crate::mermaid::parse_mermaid_flowchart(src)?;
-    let layout = crate::mermaid::layout_flowchart(&fc);
-    // 布局包围盒左上角 → 把锚点平移进去
-    let (mut bx0, mut by0) = (f32::MAX, f32::MAX);
-    for ln in &layout {
-        bx0 = bx0.min(ln.x);
-        by0 = by0.min(ln.y);
-    }
-    let x = opt_f32(req, "x", 0.0)?;
-    let y = opt_f32(req, "y", 0.0)?;
-    let mut stroke = StrokeStyle::default();
-    if let Some(v) = req.get("stroke") {
-        if !v.is_null() {
-            stroke.color = parse_color(v)?;
-        }
-    }
-    if let Some(w) = req.get("stroke_width") {
-        if !w.is_null() {
-            let width = w
-                .as_f64()
-                .map(|n| n as f32)
-                .ok_or("'stroke_width' must be a number")?;
-            if width <= 0.0 || !width.is_finite() {
-                return Err("stroke_width must be a positive finite number".to_string());
-            }
-            stroke.width = width;
-        }
-    }
-    let style = crate::mermaid::FlowchartStyle {
-        stroke,
-        sloppiness: Sloppiness::Artist,
-        font_family: FontFamily::Handwriting,
-        label_font_size: 18.0,
-    };
-    let built = crate::mermaid::build_flowchart_items(&fc, &layout, (x - bx0, y - by0), &style);
-    let nodes = fc.nodes.len();
-    let edges = fc.edges.len();
-    let ids: Vec<String> = built.items.iter().map(|it| it.id.to_string()).collect();
-    doc.session().push(Box::new(AddItems::new(built.items)));
-    Ok(json!({ "nodes": nodes, "edges": edges, "ids": ids }))
-}
-
-/// 两列数据 → 单系列图表（柱状/折线）。数据源二选一：
-/// `data`（TSV/CSV 文本，与 GUI 剪贴板路径同一解析器）或 `labels`+`values` 数组。
-fn add_chart(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, String> {
-    let (labels, values) = match req.get("data") {
-        Some(Value::Null) | None => {
-            let labels = req
-                .get("labels")
-                .and_then(Value::as_array)
-                .ok_or("missing 'data' string or 'labels' array")?
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_string)
-                        .ok_or_else(|| "every entry of 'labels' must be a string".to_string())
-                })
-                .collect::<Result<Vec<String>, String>>()?;
-            let values = req
-                .get("values")
-                .and_then(Value::as_array)
-                .ok_or("missing 'data' string or 'labels'/'values' arrays")?
-                .iter()
-                .map(|v| {
-                    v.as_f64()
-                        .map(|n| n as f32)
-                        .ok_or_else(|| "every entry of 'values' must be a number".to_string())
-                })
-                .collect::<Result<Vec<f32>, String>>()?;
-            (labels, values)
-        }
-        Some(text) => crate::parse_two_column_data(text.as_str().ok_or("'data' must be a string")?)
-            .ok_or_else(|| "could not parse 'data' as two-column TSV/CSV".to_string())?,
-    };
-    if labels.is_empty() {
-        return Err("chart needs at least one data point".to_string());
-    }
-    if labels.len() != values.len() {
-        return Err(format!(
-            "labels ({}) and values ({}) lengths differ",
-            labels.len(),
-            values.len()
-        ));
-    }
-    if values.iter().any(|v| !v.is_finite()) {
-        return Err("values must be finite numbers".to_string());
-    }
-    let chart_type = match opt_str(req, "chart_type").unwrap_or("bar") {
-        "bar" => ChartType::Bar,
-        "line" => ChartType::Line,
-        other => {
-            return Err(format!(
-                "unknown chart_type '{other}' (supported: bar, line)"
-            ))
-        }
-    };
-    let x = opt_f32(req, "x", 0.0)?;
-    let y = opt_f32(req, "y", 0.0)?;
-    let points = labels.len();
-    let item = Item::new_chart(chart_type, labels, values, x, y);
-    let id = item.id;
-    doc.session().push(Box::new(AddItem::new(item)));
-    Ok(json!({ "id": id.to_string(), "points": points }))
-}
-
-/// add_image：从文件路径导入图片为 `Pixmap` 项。参数：
-/// - `path`（必填）：图片文件绝对路径（png/jpg/gif/webp/bmp）；
-/// - `x` / `y`：画布落点（左上角，默认 0）；
-/// - `w` / `h`：显示尺寸（画布 px）。默认原始尺寸；只给其一按宽高比推另一维。
-///
-/// 解码由宿主 [`RpcDoc::load_image`] 同步完成；item 创建走 AddItem undo 通道。
-fn add_image(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, RpcError> {
-    let path = req_str(req, "path")?;
-    let img: RpcImage = doc.load_image(std::path::Path::new(path))?;
-    let (ow, oh) = (img.width as f32, img.height as f32);
-    if !(ow > 0.0 && oh > 0.0) {
-        return Err(RpcError::new("decoded image has invalid dimensions"));
-    }
-    // w/h 缺省语义：都缺 = 原始尺寸；只给其一 = 按宽高比推另一维。
-    let w_req = opt_number(req, "w")?;
-    let h_req = opt_number(req, "h")?;
-    let (w, h) = match (w_req, h_req) {
-        (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => (w, w * oh / ow),
-        (None, Some(h)) => (h * ow / oh, h),
-        (None, None) => (ow, oh),
-    };
-    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
-        return Err(RpcError::new("w/h must be finite positive numbers"));
-    }
-    let x = opt_f32(req, "x", 0.0)?;
-    let y = opt_f32(req, "y", 0.0)?;
-    let item = Item::new_pixmap(
-        img.texture_id,
-        img.filename,
-        (img.width, img.height),
-        x,
-        y,
-        w / ow,
-        h / oh,
-    );
-    let id = item.id;
-    doc.session().push(Box::new(AddItem::new(item)));
-    Ok(json!({
-        "id": id.to_string(),
-        "width": img.width,
-        "height": img.height,
-        "w": w,
-        "h": h,
-    }))
-}
-
 /// 可选 number 字段（区分「缺省」与 0）。
 fn opt_number(req: &Value, key: &str) -> Result<Option<f32>, String> {
     match req.get(key) {
@@ -556,6 +291,7 @@ fn opt_number(req: &Value, key: &str) -> Result<Option<f32>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpc::doc::RpcImage;
     use crate::rpc::test_support::TestDoc;
     use serde_json::json;
 

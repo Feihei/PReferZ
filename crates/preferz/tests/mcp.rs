@@ -132,11 +132,11 @@ fn legacy_stack_full_session() {
         "preferz"
     );
 
-    // 3) tools/list：28 个工具 + 缓存元数据
+    // 3) tools/list：32 个工具 + 缓存元数据
     p.send(&rpc(3, "tools/list", json!({})));
     let resp = p.read();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 28);
+    assert_eq!(tools.len(), 32);
     assert!(tools.iter().any(|t| t["name"] == "add_mermaid"));
     assert!(tools.iter().any(|t| t["name"] == "add_chart"));
     assert!(tools.iter().any(|t| t["name"] == "add_image"));
@@ -152,6 +152,10 @@ fn legacy_stack_full_session() {
         "frame_preset",
         "frame_renumber",
         "move",
+        "add_line",
+        "add_polygon",
+        "add_elbow",
+        "add_freedraw",
     ] {
         assert!(
             tools.iter().any(|t| t["name"] == op),
@@ -1119,6 +1123,126 @@ fn update_chart_and_frame_end_to_end() {
         .contains("lengths differ"));
     let stats = call(&mut p, 14, "stats", json!({}));
     assert_eq!(stats["items"], 2, "{stats}");
+
+    p.close_stdin();
+    let status = p.child.wait().expect("wait after EOF");
+    assert!(status.success());
+}
+
+/// C1 创建类工具端到端：add_line / add_polygon / add_elbow / add_freedraw 经
+/// `tools/call` 落到同一 undo 通道；非法点列报 isError 且会话存活（spec §7.3/7.4）。
+#[test]
+fn creation_ops_end_to_end() {
+    let mut p = McpProc::spawn(&["--mcp"]);
+    p.send(&rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["protocolVersion"], "2025-06-18");
+    p.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let call = |p: &mut McpProc, id: i64, name: &str, args: Value| -> Value {
+        p.send(&rpc(
+            id,
+            "tools/call",
+            json!({ "name": name, "arguments": args }),
+        ));
+        let resp = p.read();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+            .expect("inner JSONL response")
+    };
+
+    let inner = call(
+        &mut p,
+        2,
+        "add_line",
+        json!({
+            "points": [[10.0, 10.0], [60.0, 10.0], [60.0, 40.0]],
+            "closed": true,
+            "fill": "#00ff00",
+            "stroke_width": 6.0
+        }),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    let line = inner["id"].as_str().unwrap().to_string();
+
+    let inner = call(
+        &mut p,
+        3,
+        "add_freedraw",
+        json!({"points": [[0.0, 0.0], [10.0, 5.0], [20.0, 0.0]], "stroke_width": 6.0}),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    let ink = inner["id"].as_str().unwrap().to_string();
+
+    let inner = call(
+        &mut p,
+        4,
+        "add_elbow",
+        json!({"points": [[0.0, 0.0], [100.0, 60.0]], "end_arrow": null}),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    let elbow = inner["id"].as_str().unwrap().to_string();
+
+    let inner = call(
+        &mut p,
+        5,
+        "add_polygon",
+        json!({"points": [[0.0, 0.0], [30.0, 0.0], [15.0, 25.0]]}),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    let poly = inner["id"].as_str().unwrap().to_string();
+
+    // 线类几何归一化与样式
+    let full = call(&mut p, 6, "list", json!({"ids": [line], "full": true}));
+    let item = &full["items"][0];
+    assert_eq!(item["transform"]["pos"], json!([10.0, 10.0]));
+    let kind = &item["kind"]["Shape"];
+    assert_eq!(kind["shape_type"], "Polyline");
+    assert_eq!(kind["base_size"], json!([50.0, 30.0]));
+    assert_eq!(kind["closed"], true);
+    assert_eq!(kind["fill"], json!([0, 255, 0, 255]));
+    let full = call(&mut p, 7, "list", json!({"ids": [ink], "full": true}));
+    assert_eq!(
+        full["items"][0]["kind"]["Freedraw"]["pressures"],
+        json!([1.0, 1.0, 1.0])
+    );
+    let full = call(&mut p, 8, "list", json!({"ids": [elbow], "full": true}));
+    assert_eq!(full["items"][0]["kind"]["Shape"]["end_arrow"], Value::Null);
+
+    // 非法点列 → isError，会话存活、文档不变
+    p.send(&rpc(
+        9,
+        "tools/call",
+        json!({"name": "add_line", "arguments": {"points": [[0.0, 0.0]]}}),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    let inner: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(inner["ok"], false);
+    assert!(inner["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("at least 2 points"));
+    let stats = call(&mut p, 10, "stats", json!({}));
+    assert_eq!(stats["items"], 4, "{stats}");
+
+    // 一条 undo 只回滚最后一个多边形
+    let inner = call(&mut p, 11, "undo", json!({}));
+    assert_eq!(inner["performed"], true, "{inner}");
+    let stats = call(&mut p, 12, "stats", json!({}));
+    assert_eq!(stats["items"], 3, "{stats}");
+    p.send(&rpc(
+        13,
+        "tools/call",
+        json!({"name": "list", "arguments": {"ids": [poly]}}),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
 
     p.close_stdin();
     let status = p.child.wait().expect("wait after EOF");

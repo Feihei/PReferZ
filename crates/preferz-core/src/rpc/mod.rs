@@ -9,8 +9,8 @@
 //!
 //! - [`protocol`] / [`dispatch`]：JSONL 协议（`{"cmd": ...}` 请求/响应）
 //! - [`mcp`] / [`tools`]：MCP stdio JSON-RPC 2.0 双栈（2026-07-28 无状态
-//!   spec + ≤2025-11-25 旧栈握手兜底），28 个工具一一转投 JSONL dispatch
-//!   （17 个手写 + `crate::ops` 注册表 11 个；`screenshot` 例外：GUI 侧异步
+//!   spec + ≤2025-11-25 旧栈握手兜底），32 个工具一一转投 JSONL dispatch
+//!   （11 个手写 + `crate::ops` 注册表 21 个；`screenshot` 例外：GUI 侧异步
 //!   截图，见 `RpcDoc::capture_screenshot`）
 
 mod dispatch;

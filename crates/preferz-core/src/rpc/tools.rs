@@ -1,12 +1,11 @@
-//! MCP 工具表：28 个工具的 schema（`tools/list` 返回值）。
+//! MCP 工具表：32 个工具的 schema（`tools/list` 返回值）。
 //!
 //! 设计约定：
 //! - 表按名称**字典序排列**（2026-07-28 spec 要求工具列表确定性排序）；合并手写
 //!   非注册表工具与 `ops` 注册表（S2）后统一排序。
-//! - 注册表工具（`arrange` / `crop` / `flip` / `frame_preset` / `frame_renumber` /
-//!   `group` / `move` / `normalize` / `rotate` / `scale` / `z_order`）的
-//!   `description` / `inputSchema` / annotations 直接取自 [`crate::ops::all`]，
-//!   与 dispatch 查表执行同源；其余工具在此手写。
+//! - 注册表工具（`ops::all()` 的 21 个：S2 的 11 个文档操作 + S3 迁移的 6 个创建类 +
+//!   C1 新增的 4 个创建类）的 `description` / `inputSchema` / annotations 直接取自
+//!   [`crate::ops::all`]，与 dispatch 查表执行同源；其余 11 个工具在此手写。
 //! - 工具与 JSONL 命令一一对应：`tools/call` 把 `name` 当 `cmd`、`arguments`
 //!   当请求体直接转投 [`crate::rpc::dispatch`]，两套入口共享同一套语义与
 //!   undo 通道，不另写映射层。
@@ -30,163 +29,9 @@ pub struct ToolDef {
     pub destructive: bool,
 }
 
-/// 手写非注册表工具（协议 / 会话 / 创建 / 属性类）。`json!` 非_const，由 [`TOOLS`] 调用。
+/// 手写非注册表工具（协议 / 会话 / 属性 / 删除类）。`json!` 非_const，由 [`TOOLS`] 调用。
 fn manual_tools() -> Vec<ToolDef> {
     vec![
-        ToolDef {
-            name: "add_chart",
-            description: "Create a single-series bar or line chart from two-column data. \
-Provide EITHER 'data' (TSV/CSV text: label<TAB>value per line, same parser as GUI \
-clipboard paste) OR 'labels' + 'values' arrays. The chart is placed with its \
-top-left corner at (x, y).",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "data": {
-                        "type": "string",
-                        "description": "Two-column TSV/CSV text: label<TAB>value per line"
-                    },
-                    "labels": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Category labels (alternative to 'data')"
-                    },
-                    "values": {
-                        "type": "array",
-                        "items": {"type": "number"},
-                        "description": "Numeric values, same length as 'labels'"
-                    },
-                    "chart_type": {
-                        "type": "string",
-                        "enum": ["bar", "line"],
-                        "description": "Chart kind, default bar"
-                    },
-                    "x": {"type": "number", "description": "Top-left x, default 0"},
-                    "y": {"type": "number", "description": "Top-left y, default 0"}
-                }
-            }),
-            read_only: false,
-            destructive: false,
-        },
-        ToolDef {
-            name: "add_image",
-            description: "Import an image file from disk as a picture item. Decodes the file \
-(absolute path), registers the asset so save embeds it into the .prz. One undo \
-step. Returns the new item id and sizes (original width/height, displayed w/h).",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Absolute image file path (png/jpg/gif/webp/bmp)"
-                    },
-                    "x": {"type": "number", "description": "Top-left x, default 0"},
-                    "y": {"type": "number", "description": "Top-left y, default 0"},
-                    "w": {"type": "number", "description": "Display width in canvas px; default = original; giving only one of w/h keeps the aspect ratio"},
-                    "h": {"type": "number", "description": "Display height in canvas px; same default/aspect rule as w"}
-                },
-                "required": ["path"]
-            }),
-            read_only: false,
-            destructive: false,
-        },
-        ToolDef {
-            name: "add_item",
-            description: "Escape hatch: create an arbitrary item from a raw ItemKind JSON object \
-(same shape as stored inside .prz files). Prefer add_shape / add_text / add_mermaid \
-/ add_chart when they fit.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "kind": {
-                        "type": "object",
-                        "description": "ItemKind JSON, e.g. {\"Frame\": {\"base_size\": [800.0, 600.0], \"number\": 1}}"
-                    },
-                    "x": {"type": "number", "description": "Top-left x, default 0"},
-                    "y": {"type": "number", "description": "Top-left y, default 0"}
-                },
-                "required": ["kind"]
-            }),
-            read_only: false,
-            destructive: false,
-        },
-        ToolDef {
-            name: "add_mermaid",
-            description: "Create a flowchart on the canvas from a mermaid `flowchart`/`graph` DSL \
-snippet. Supported: TD/TB/BT/LR/RL direction, node shapes [] () {} (( )) etc. \
-(approximated as rectangle/ellipse/diamond), edges --> --- -.-> -.- ==> === <--> \
-with labels (`-->|text|` or `-- text -->`), `&` branching, `<br>` line breaks. \
-NOT supported: subgraph/style/classDef and non-flowchart diagram kinds. Nodes get \
-an auto layered layout with orthogonal elbow connectors; the whole batch is one \
-undo step. Anchor (x, y) is the top-left of the generated bounding box.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "mermaid": {
-                        "type": "string",
-                        "description": "Mermaid flowchart DSL, e.g. \"flowchart TD\\n a[Start] -->|yes| b{Check?}\""
-                    },
-                    "x": {"type": "number", "description": "Anchor top-left x, default 0"},
-                    "y": {"type": "number", "description": "Anchor top-left y, default 0"},
-                    "stroke": {"type": "string", "description": "Stroke/label color for all generated nodes and edges, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
-                    "stroke_width": {"type": "number", "description": "Stroke width in canvas px; omitted = app default"}
-                },
-                "required": ["mermaid"]
-            }),
-            read_only: false,
-            destructive: false,
-        },
-        ToolDef {
-            name: "add_shape",
-            description: "Create a basic shape (rectangle / ellipse / diamond) at (x, y) with \
-size w×h. Aliases accepted: 'rect' for 'rectangle', 'circle' for 'ellipse', and \
-'width'/'height' for 'w'/'h'. One undo step. Returns the new item id.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "shape": {
-                        "type": "string",
-                        "enum": ["rectangle", "rect", "ellipse", "circle", "diamond"],
-                        "description": "Shape kind ('rect' = rectangle, 'circle' = ellipse)"
-                    },
-                    "x": {"type": "number", "description": "Top-left x, default 0"},
-                    "y": {"type": "number", "description": "Top-left y, default 0"},
-                    "w": {"type": "number", "description": "Width (alternative: 'width')"},
-                    "h": {"type": "number", "description": "Height (alternative: 'height')"},
-                    "width": {"type": "number", "description": "Alias of 'w'"},
-                    "height": {"type": "number", "description": "Alias of 'h'"},
-                    "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
-                    "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
-                    "fill": {"type": "string", "description": "Fill color; omit for no fill"}
-                },
-                "required": ["shape"],
-                "anyOf": [
-                    {"required": ["w", "h"]},
-                    {"required": ["w", "height"]},
-                    {"required": ["width", "h"]},
-                    {"required": ["width", "height"]}
-                ]
-            }),
-            read_only: false,
-            destructive: false,
-        },
-        ToolDef {
-            name: "add_text",
-            description: "Create a free text item at (x, y). Returns the new item id.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "text": {"type": "string", "description": "Text content"},
-                    "x": {"type": "number", "description": "Top-left x, default 0"},
-                    "y": {"type": "number", "description": "Top-left y, default 0"},
-                    "font_size": {"type": "number", "description": "Font size, default 20"},
-                    "color": {"type": "string", "description": "Color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"}
-                },
-                "required": ["text"]
-            }),
-            read_only: false,
-            destructive: false,
-        },
         ToolDef {
             name: "delete",
             description: "Delete items by id (falls back to the current selection when 'ids' is \
@@ -419,14 +264,14 @@ mod tests {
     }
 
     #[test]
-    fn has_twenty_eight_tools_unique_and_sorted() {
-        assert_eq!(manual_tools().len(), 17);
-        assert_eq!(crate::ops::all().len(), 11);
-        assert_eq!(tools().len(), 28);
+    fn has_thirty_two_tools_unique_and_sorted() {
+        assert_eq!(manual_tools().len(), 11);
+        assert_eq!(crate::ops::all().len(), 21);
+        assert_eq!(tools().len(), 32);
         let mut names: Vec<&str> = tools().iter().map(|t| t.name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 28, "工具名必须唯一");
+        assert_eq!(names.len(), 32, "工具名必须唯一");
     }
 
     /// 注册表 ops 必须逐一出现在工具表里，且 description / schema / annotations 同源。

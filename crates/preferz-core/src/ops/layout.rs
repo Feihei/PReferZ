@@ -4,12 +4,11 @@ use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
-use super::{opt_ids, opt_number, opt_str, OpSpec};
+use super::{opt_ids, opt_number, opt_str, OpSpec, OpsHost};
 use crate::arrange::{plan_arrange_anchored, ArrangeMode};
 use crate::commands::ArrangeItems;
 use crate::item::ItemId;
 use crate::scene::Scene;
-use crate::session::Session;
 use crate::spaces::{CanvasPoint, CanvasVector};
 
 pub(super) fn specs() -> Vec<OpSpec> {
@@ -58,7 +57,8 @@ current top-left. One undo step. Returns {arranged}.",
 /// 与旧 dispatch 内实现行为一致：`ids` 缺省/null = 整场景；`x`/`y` 任一给出时布局
 /// 左上角落在该点（缺省轴按 0），都不给保持参与项当前包围盒左上角不动；绑定文本
 /// 不参与（随容器排版）。显式 `ids` 先校验存在性（缺失 id 报错），去重后过滤绑定文本。
-fn arrange_run(session: &mut Session, req: &Value) -> Result<Value, String> {
+fn arrange_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    let session = host.session();
     let mode = match opt_str(req, "mode")? {
         None => ArrangeMode::Optimal,
         Some(s) => match s.to_ascii_lowercase().as_str() {

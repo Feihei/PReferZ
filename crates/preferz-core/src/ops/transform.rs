@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
-use super::{ids_property, req_enum, req_number, targets, OpSpec};
+use super::{ids_property, req_enum, req_number, targets, OpSpec, OpsHost};
 use crate::commands::{Command, FlipItems, MoveItems, MultiCommand, SetTextStyle, TransformItem};
 use crate::item::{ItemId, ItemKind, TEXT_FONT_SIZE_MAX, TEXT_FONT_SIZE_MIN};
 use crate::session::Session;
@@ -110,7 +110,8 @@ flipped. One undo step. Returns {flipped, axis}.",
 
 // ─────────────────────────── 实现 ───────────────────────────
 
-fn move_run(session: &mut Session, req: &Value) -> Result<Value, String> {
+fn move_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    let session = host.session();
     let ids = targets(session, req)?;
     let dx = req_number(req, "dx")?;
     let dy = req_number(req, "dy")?;
@@ -171,7 +172,8 @@ fn push_transforms(session: &mut Session, changes: Vec<(ItemId, Transform, Trans
     n
 }
 
-fn rotate_run(session: &mut Session, req: &Value) -> Result<Value, String> {
+fn rotate_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    let session = host.session();
     let ids = targets(session, req)?;
     let angle_deg = req_number(req, "angle")?;
     let eligible = non_bound_targets(session, &ids);
@@ -202,7 +204,8 @@ fn rotate_run(session: &mut Session, req: &Value) -> Result<Value, String> {
     Ok(json!({ "rotated": rotated, "angle": angle_deg }))
 }
 
-fn scale_run(session: &mut Session, req: &Value) -> Result<Value, String> {
+fn scale_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    let session = host.session();
     let ids = targets(session, req)?;
     let factor = req_number(req, "factor")?;
     if factor <= 0.0 {
@@ -282,7 +285,8 @@ enum Axis {
     Vertical,
 }
 
-fn flip_run(session: &mut Session, req: &Value) -> Result<Value, String> {
+fn flip_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    let session = host.session();
     let ids = targets(session, req)?;
     let axis = req_enum(
         req,

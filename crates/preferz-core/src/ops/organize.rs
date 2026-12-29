@@ -2,9 +2,8 @@
 
 use serde_json::{json, Value};
 
-use super::{ids_property, parse_enum_value, targets, OpSpec};
+use super::{ids_property, parse_enum_value, targets, OpSpec, OpsHost};
 use crate::props::{self, ZOrder};
-use crate::session::Session;
 
 pub(super) fn specs() -> Vec<OpSpec> {
     vec![group_op(), z_order_op()]
@@ -69,7 +68,8 @@ enum GroupAction {
     Ungroup,
 }
 
-fn group_run(session: &mut Session, req: &Value) -> Result<Value, String> {
+fn group_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    let session = host.session();
     let ids = targets(session, req)?;
     let action = match req.get("action") {
         None | Some(Value::Null) => GroupAction::Group,
@@ -102,7 +102,8 @@ fn group_run(session: &mut Session, req: &Value) -> Result<Value, String> {
     }
 }
 
-fn z_order_run(session: &mut Session, req: &Value) -> Result<Value, String> {
+fn z_order_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    let session = host.session();
     let ids = targets(session, req)?;
     let mode_val = req
         .get("mode")

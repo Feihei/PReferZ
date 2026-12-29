@@ -3,6 +3,8 @@ use crate::commands::AddItem;
 use crate::item::{CropRect, Item, ItemKind};
 use crate::rpc::dispatch;
 use crate::rpc::test_support::TestDoc;
+use crate::rpc::RpcImage;
+use crate::shape::{ArrowHeadStyle, CurveType, ShapeType};
 
 fn call(doc: &mut TestDoc, req: Value) -> Value {
     dispatch(doc, &req)
@@ -70,7 +72,7 @@ fn registry_is_sorted_unique_and_every_op_is_dispatchable() {
     let mut unique = names.clone();
     unique.dedup();
     assert_eq!(unique.len(), names.len(), "操作名必须唯一");
-    assert_eq!(all().len(), 11);
+    assert_eq!(all().len(), 21);
     for op in all() {
         assert_eq!(op.input_schema["type"], "object", "{}", op.name);
         assert!(!op.description.is_empty(), "{} 缺少 description", op.name);
@@ -1183,4 +1185,399 @@ fn arrange_migrated_behavior_and_validation() {
     assert_eq!(resp["ok"], false);
     let resp = call(&mut doc, json!({"cmd": "arrange", "mode": "spiral"}));
     assert_eq!(resp["ok"], false);
+}
+
+// ─────────────────────────── 创建类（S3 / C1） ───────────────────────────
+
+#[test]
+fn migrated_create_ops_keep_results_and_single_undo() {
+    // add_shape
+    let mut doc = TestDoc::new();
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "add_shape", "shape": "rect", "x": 10.0, "y": 20.0, "w": 30.0, "h": 40.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let shape_id = ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap();
+    let item = doc.session.scene.get_item(&shape_id).unwrap();
+    assert!(matches!(
+        &item.kind,
+        ItemKind::Shape { shape_type: ShapeType::Rectangle, base_size, .. } if *base_size == (30.0, 40.0)
+    ));
+    assert!(approx(item.transform.pos.x, 10.0) && approx(item.transform.pos.y, 20.0));
+
+    // add_text
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "add_text", "text": "hi", "font_size": 18}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+
+    // add_item（Frame 转义舱）
+    let kind = json!({"Frame": {"base_size": [800.0, 600.0], "number": 2}});
+    let resp = call(&mut doc, json!({"cmd": "add_item", "kind": kind}));
+    assert_eq!(resp["ok"], true, "{resp}");
+
+    // add_mermaid：整批一条 undo
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "add_mermaid", "mermaid": "flowchart TD\n a[开始] --> b{判断}"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["nodes"], 2);
+    assert_eq!(resp["edges"], 1);
+    assert_eq!(undo_len(&doc), before + 1);
+    assert!(undo(&mut doc));
+    assert_eq!(doc.session.scene.items.len(), 3);
+
+    // add_chart
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "add_chart", "labels": ["a", "b"], "values": [1, -2], "chart_type": "line"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["points"], 2);
+
+    // add_image 走宿主 load_image
+    doc.canned_image = Some(RpcImage {
+        texture_id: 9,
+        filename: Some("a.png".to_string()),
+        width: 200,
+        height: 100,
+    });
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "add_image", "path": "a.png", "w": 100.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["width"], 200);
+    assert_eq!(resp["w"], 100.0);
+    assert_eq!(resp["h"], 50.0);
+}
+
+#[test]
+fn add_line_normalizes_points_and_applies_style() {
+    let mut doc = TestDoc::new();
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "add_line", "points": [[100.0, 50.0], [200.0, 50.0], [200.0, 150.0]]}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let id = ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap();
+    let item = doc.session.scene.get_item(&id).unwrap();
+    assert!(approx(item.transform.pos.x, 100.0) && approx(item.transform.pos.y, 50.0));
+    match &item.kind {
+        ItemKind::Shape {
+            shape_type,
+            base_size,
+            points,
+            closed,
+            curve_type,
+            start_arrow,
+            end_arrow,
+            ..
+        } => {
+            assert_eq!(*shape_type, ShapeType::Polyline);
+            assert_eq!(*base_size, (100.0, 100.0));
+            assert_eq!(*points, vec![(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)]);
+            assert!(!*closed);
+            assert_eq!(*curve_type, CurveType::Straight);
+            assert!(start_arrow.is_none() && end_arrow.is_none());
+        }
+        other => panic!("expected polyline, got {other:?}"),
+    }
+    assert!(undo(&mut doc));
+    assert!(doc.session.scene.get_item(&id).is_none());
+
+    // 闭合 + 曲线 + 箭头 + 填充
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "add_line",
+            "points": [[0.0, 0.0], [40.0, 0.0], [40.0, 40.0]],
+            "closed": true,
+            "curve_type": "curved",
+            "start_arrow": "dot",
+            "end_arrow": "triangle",
+            "fill": "#ff0000",
+            "stroke_width": 6.0
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let id = ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap();
+    match &doc.session.scene.get_item(&id).unwrap().kind {
+        ItemKind::Shape {
+            closed,
+            curve_type,
+            start_arrow,
+            end_arrow,
+            fill,
+            fill_follow_stroke,
+            stroke,
+            ..
+        } => {
+            assert!(*closed);
+            assert_eq!(*curve_type, CurveType::Curved);
+            assert_eq!(*start_arrow, Some(ArrowHeadStyle::Dot));
+            assert_eq!(*end_arrow, Some(ArrowHeadStyle::Triangle));
+            assert_eq!(*fill, Some([255, 0, 0, 255]));
+            assert!(!*fill_follow_stroke);
+            assert!(approx(stroke.width, 6.0));
+        }
+        other => panic!("expected polyline, got {other:?}"),
+    }
+
+    // 校验失败不改文档
+    let before = undo_len(&doc);
+    for (req, needle) in [
+        (json!({"cmd": "add_line"}), "missing 'points'"),
+        (
+            json!({"cmd": "add_line", "points": [[0.0, 0.0]]}),
+            "at least 2 points",
+        ),
+        (
+            json!({"cmd": "add_line", "points": [[0.0, 0.0], [10.0, 10.0]], "closed": true}),
+            "at least 3 points",
+        ),
+        (
+            json!({"cmd": "add_line", "points": [[0.0, 0.0], [10.0, 10.0]], "fill": "#fff"}),
+            "requires a closed line",
+        ),
+        (
+            json!({"cmd": "add_line", "points": [[5.0, 5.0], [5.0, 5.0]]}),
+            "all be identical",
+        ),
+        (
+            json!({
+                "cmd": "add_line",
+                "points": [[0.0, 0.0], [10.0, 10.0]],
+                "end_arrow": "bar"
+            }),
+            "invalid 'end_arrow'",
+        ),
+        (
+            json!({"cmd": "add_line", "points": [["a", 0.0], [1.0, 1.0]]}),
+            "array of 2 numbers",
+        ),
+    ] {
+        let resp = call(&mut doc, req);
+        assert_eq!(resp["ok"], false, "{resp}");
+        let err = resp["error"].as_str().unwrap_or_default();
+        assert!(err.contains(needle), "expected '{needle}' in '{err}'");
+    }
+    assert_eq!(undo_len(&doc), before);
+}
+
+#[test]
+fn add_polygon_creates_closed_polyline_with_curve_and_fill() {
+    let mut doc = TestDoc::new();
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "add_polygon",
+            "points": [[10.0, 10.0], [60.0, 10.0], [35.0, 50.0]],
+            "curve_type": "curved",
+            "fill": "#00ff00"
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let id = ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap();
+    let item = doc.session.scene.get_item(&id).unwrap();
+    assert!(approx(item.transform.pos.x, 10.0) && approx(item.transform.pos.y, 10.0));
+    match &item.kind {
+        ItemKind::Shape {
+            shape_type,
+            base_size,
+            closed,
+            curve_type,
+            fill,
+            fill_follow_stroke,
+            start_arrow,
+            end_arrow,
+            ..
+        } => {
+            assert_eq!(*shape_type, ShapeType::Polyline);
+            assert_eq!(*base_size, (50.0, 40.0));
+            assert!(*closed);
+            assert_eq!(*curve_type, CurveType::Curved);
+            assert_eq!(*fill, Some([0, 255, 0, 255]));
+            assert!(!*fill_follow_stroke);
+            assert!(start_arrow.is_none() && end_arrow.is_none());
+        }
+        other => panic!("expected polygon, got {other:?}"),
+    }
+
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "add_polygon", "points": [[0.0, 0.0], [10.0, 10.0]]}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("at least 3 points"));
+    assert_eq!(undo_len(&doc), before);
+}
+
+#[test]
+fn add_elbow_defaults_end_arrow_and_honors_overrides() {
+    let mut doc = TestDoc::new();
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "add_elbow", "points": [[10.0, 20.0], [30.0, 80.0]]}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let id = ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap();
+    let item = doc.session.scene.get_item(&id).unwrap();
+    assert!(approx(item.transform.pos.x, 10.0) && approx(item.transform.pos.y, 20.0));
+    match &item.kind {
+        ItemKind::Shape {
+            shape_type,
+            base_size,
+            start_arrow,
+            end_arrow,
+            roundness,
+            ..
+        } => {
+            assert_eq!(*shape_type, ShapeType::Elbow);
+            assert_eq!(*base_size, (20.0, 60.0));
+            assert!(start_arrow.is_none());
+            assert_eq!(*end_arrow, Some(ArrowHeadStyle::Arrow));
+            assert_eq!(*roundness, 0.0);
+        }
+        other => panic!("expected elbow, got {other:?}"),
+    }
+
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "add_elbow",
+            "points": [[0.0, 0.0], [50.0, 50.0]],
+            "start_arrow": "triangle_outline",
+            "end_arrow": null,
+            "roundness": 0.25
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let id = ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap();
+    match &doc.session.scene.get_item(&id).unwrap().kind {
+        ItemKind::Shape {
+            start_arrow,
+            end_arrow,
+            roundness,
+            ..
+        } => {
+            assert_eq!(*start_arrow, Some(ArrowHeadStyle::TriangleOutline));
+            assert!(end_arrow.is_none());
+            assert!(approx(*roundness, 0.25));
+        }
+        other => panic!("expected elbow, got {other:?}"),
+    }
+
+    let before = undo_len(&doc);
+    for (req, needle) in [
+        (
+            json!({"cmd": "add_elbow", "points": [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]]}),
+            "exactly 2 points",
+        ),
+        (
+            json!({"cmd": "add_elbow", "points": [[0.0, 0.0], [10.0, 10.0]], "roundness": 1.5}),
+            "between 0 and 1",
+        ),
+        (
+            json!({"cmd": "add_elbow", "points": [[0.0, 0.0], [10.0, 10.0]], "stroke_width": 0}),
+            "positive finite",
+        ),
+    ] {
+        let resp = call(&mut doc, req);
+        assert_eq!(resp["ok"], false, "{resp}");
+        let err = resp["error"].as_str().unwrap_or_default();
+        assert!(err.contains(needle), "expected '{needle}' in '{err}'");
+    }
+    assert_eq!(undo_len(&doc), before);
+}
+
+#[test]
+fn add_freedraw_defaults_pressures_and_color_and_validates() {
+    let mut doc = TestDoc::new();
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "add_freedraw", "points": [[10.0, 10.0], [20.0, 30.0]]}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let id = ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap();
+    let item = doc.session.scene.get_item(&id).unwrap();
+    assert!(approx(item.transform.pos.x, 10.0) && approx(item.transform.pos.y, 10.0));
+    match &item.kind {
+        ItemKind::Freedraw {
+            points,
+            pressures,
+            stroke_width,
+            color,
+        } => {
+            assert_eq!(*points, vec![(0.0, 0.0), (10.0, 20.0)]);
+            assert_eq!(*pressures, vec![1.0, 1.0]);
+            assert!(approx(*stroke_width, 4.0));
+            assert_eq!(*color, crate::color_space::DEFAULT_INK_RGBA);
+        }
+        other => panic!("expected freedraw, got {other:?}"),
+    }
+
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "add_freedraw",
+            "points": [[0.0, 0.0], [10.0, 0.0], [20.0, 10.0]],
+            "pressures": [0.5, 1.0, 0.75],
+            "stroke_width": 8.0,
+            "color": "#ff0000"
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let id = ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap();
+    match &doc.session.scene.get_item(&id).unwrap().kind {
+        ItemKind::Freedraw {
+            pressures,
+            stroke_width,
+            color,
+            ..
+        } => {
+            assert_eq!(*pressures, vec![0.5, 1.0, 0.75]);
+            assert!(approx(*stroke_width, 8.0));
+            assert_eq!(*color, [255, 0, 0, 255]);
+        }
+        other => panic!("expected freedraw, got {other:?}"),
+    }
+
+    let before = undo_len(&doc);
+    for (req, needle) in [
+        (
+            json!({"cmd": "add_freedraw", "points": [[0.0, 0.0]]}),
+            "at least 2 points",
+        ),
+        (
+            json!({"cmd": "add_freedraw", "points": [[0.0, 0.0], [1.0, 1.0]], "pressures": [1.0]}),
+            "must match 'points' length",
+        ),
+        (
+            json!({"cmd": "add_freedraw", "points": [[0.0, 0.0], [1.0, 1.0]], "pressures": [0.0, 1.0]}),
+            "in (0, 1]",
+        ),
+        (
+            json!({"cmd": "add_freedraw", "points": [[1.0, 1.0], [1.0, 1.0]]}),
+            "all be identical",
+        ),
+        (
+            json!({"cmd": "add_freedraw", "points": [[0.0, 0.0], [1.0, 1.0]], "color": 5}),
+            "color must be a hex string",
+        ),
+    ] {
+        let resp = call(&mut doc, req);
+        assert_eq!(resp["ok"], false, "{resp}");
+        let err = resp["error"].as_str().unwrap_or_default();
+        assert!(err.contains(needle), "expected '{needle}' in '{err}'");
+    }
+    assert_eq!(undo_len(&doc), before);
 }

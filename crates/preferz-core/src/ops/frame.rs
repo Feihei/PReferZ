@@ -4,12 +4,11 @@ use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
-use super::{ids_property, targets, OpSpec};
+use super::{ids_property, targets, OpSpec, OpsHost};
 use crate::commands::{
     Command, FrameGeom, MultiCommand, RenumberFrame, SetFrameFollowGlobal, SetFrameSize,
 };
 use crate::item::{frame_geom_for_preset, frame_preset_spec, ItemId, ItemKind, FRAME_PRESET_SPECS};
-use crate::session::Session;
 
 pub(super) fn specs() -> Vec<OpSpec> {
     vec![frame_preset_op(), frame_renumber_op()]
@@ -68,7 +67,8 @@ Returns {renumbered, number, shifted}.",
 
 // ─────────────────────────── 实现 ───────────────────────────
 
-fn frame_preset_run(session: &mut Session, req: &Value) -> Result<Value, String> {
+fn frame_preset_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    let session = host.session();
     let ids = targets(session, req)?;
     let key_raw = req
         .get("preset")
@@ -127,7 +127,8 @@ fn frame_preset_run(session: &mut Session, req: &Value) -> Result<Value, String>
     Ok(json!({ "applied": applied, "preset": canonical }))
 }
 
-fn frame_renumber_run(session: &mut Session, req: &Value) -> Result<Value, String> {
+fn frame_renumber_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    let session = host.session();
     let ids = targets(session, req)?;
     if ids.len() != 1 {
         return Err(format!(

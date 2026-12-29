@@ -110,3 +110,15 @@ pub trait RpcDoc {
     /// 渲染器恒报错）。`max_width`（可选）：输出宽度上限，超出按比例降采样。
     fn capture_screenshot(&mut self, max_width: Option<u32>) -> Result<ScreenshotReply, RpcError>;
 }
+
+/// 所有 [`RpcDoc`] 自动成为 [`crate::ops::OpsHost`]：注册表操作经 `doc.session()`
+/// 改文档、经 `doc.load_image()` 要宿主解码图片（`RpcError` 取 message 文本）。
+impl<T: RpcDoc + ?Sized> crate::ops::OpsHost for T {
+    fn session(&mut self) -> &mut Session {
+        RpcDoc::session(self)
+    }
+
+    fn load_image(&mut self, path: &Path) -> Result<RpcImage, String> {
+        RpcDoc::load_image(self, path).map_err(|e| e.message)
+    }
+}
