@@ -6,6 +6,7 @@ pub mod flowchart;
 pub mod freedraw;
 pub mod item;
 pub mod mermaid;
+pub mod props;
 pub mod routing;
 pub mod rpc;
 pub mod scene;

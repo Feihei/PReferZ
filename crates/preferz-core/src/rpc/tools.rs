@@ -373,143 +373,34 @@ before any change; the whole update is one undo step (including color-follow sid
 Values already equal to the current state do not create an undo entry (changed:false). \
 Returns {updated, changed}. Unsupported in v1: chart styling, pixmap crop/normalize, \
 rotate/scale/flip, frame name/size/ratio, connector bindings, new drawing kinds, export.",
-            input_schema: json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "ids": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Target item UUIDs; omit to use the current selection"
-                    },
-                    "link": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
-                        "description": "Element link: web URL or local file/folder path; null or blank clears it"
-                    },
-                    "z_order": {
-                        "type": "string",
-                        "enum": ["front", "back", "forward", "backward"],
-                        "description": "Change stacking order (frames are excluded)"
-                    },
-                    "group": {
-                        "type": "boolean",
-                        "description": "true groups all target items (needs >=2); false ungroups them"
-                    },
-                    "color": {
-                        "anyOf": [
-                            {"type": "string"},
-                            {"type": "array", "items": {"type": "number"}}
-                        ],
-                        "description": "Shape stroke color / text color / freedraw ink color; \"#rrggbb\" or [r,g,b,a]"
-                    },
-                    "stroke_width": {
-                        "type": "number",
-                        "exclusiveMinimum": 0,
-                        "description": "Shape stroke width or freedraw base width in canvas px"
-                    },
-                    "dash": {
-                        "type": "string",
-                        "enum": ["solid", "dashed", "dotted"],
-                        "description": "Shape stroke dash style"
-                    },
-                    "fill": {
-                        "anyOf": [
-                            {"type": "string"},
-                            {"type": "array", "items": {"type": "number"}},
-                            {"type": "null"}
-                        ],
-                        "description": "Shape fill color (null removes fill; explicit color stops following stroke)"
-                    },
-                    "fill_style": {
-                        "type": "string",
-                        "enum": ["solid", "hachure", "crosshatch", "zigzag", "dots"],
-                        "description": "Shape fill pattern (requires a fill on the shape or a 'fill' in the same call)"
-                    },
-                    "sloppiness": {
-                        "type": "string",
-                        "enum": ["off", "architect", "artist", "cartoonist"],
-                        "description": "Shape hand-drawn roughness level"
-                    },
-                    "roundness": {
-                        "type": "number",
-                        "minimum": 0,
-                        "maximum": 1,
-                        "description": "Corner roundness ratio (rectangle or elbow shapes only)"
-                    },
-                    "closed": {
-                        "type": "boolean",
-                        "description": "Close/open a polyline"
-                    },
-                    "curve_type": {
-                        "type": "string",
-                        "enum": ["straight", "curved"],
-                        "description": "Polyline curve mode"
-                    },
-                    "start_arrow": {
-                        "anyOf": [
-                            {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
-                            {"type": "null"}
-                        ],
-                        "description": "Arrowhead style at the start of a polyline or elbow; null removes it"
-                    },
-                    "end_arrow": {
-                        "anyOf": [
-                            {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
-                            {"type": "null"}
-                        ],
-                        "description": "Arrowhead style at the end of a polyline or elbow; null removes it"
-                    },
-                    "text": {"type": "string", "description": "Replace text item content"},
-                    "font_size": {
-                        "type": "number",
-                        "exclusiveMinimum": 0,
-                        "description": "Text font size"
-                    },
-                    "background": {
-                        "anyOf": [
-                            {"type": "string"},
-                            {"type": "array", "items": {"type": "number"}},
-                            {"type": "null"}
-                        ],
-                        "description": "Text background color (null = transparent)"
-                    },
-                    "font_family": {
-                        "type": "string",
-                        "enum": ["normal", "handwriting"],
-                        "description": "Text font family"
-                    },
-                    "align_h": {
-                        "type": "string",
-                        "enum": ["left", "center", "right"],
-                        "description": "Text horizontal alignment (bound texts)"
-                    },
-                    "align_v": {
-                        "type": "string",
-                        "enum": ["top", "middle", "bottom"],
-                        "description": "Text vertical alignment (bound texts)"
-                    },
-                    "opacity": {
-                        "type": "number",
-                        "minimum": 0,
-                        "maximum": 1,
-                        "description": "Pixmap opacity (1 = opaque)"
-                    },
-                    "grayscale": {
-                        "type": "boolean",
-                        "description": "Show pixmap in grayscale"
-                    },
-                    "number": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Frame number"
-                    }
-                }
-            }),
+            input_schema: update_schema(),
             read_only: false,
             destructive: false,
         },
     ]
 });
+
+/// `update` 工具的 `inputSchema`：`ids` + 属性字段表（[`crate::props::field_specs`]）。
+/// 字段名与每字段 schema 同源，避免 `tools/list` 与实际接受字段漂移。
+fn update_schema() -> Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "ids".to_string(),
+        json!({
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Target item UUIDs; omit to use the current selection"
+        }),
+    );
+    for spec in crate::props::field_specs() {
+        properties.insert(spec.name.to_string(), spec.schema.clone());
+    }
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": Value::Object(properties),
+    })
+}
 
 /// 工具表切片（首次访问时构建，之后缓存）。
 pub fn tools() -> &'static [ToolDef] {

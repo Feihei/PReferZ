@@ -129,59 +129,8 @@ pub fn opt_ids(req: &Value) -> Result<Option<Vec<ItemId>>, String> {
     }
 }
 
-/// 解析 RGBA 颜色：`"#rgb"` / `"#rrggbb"` / `"#rrggbbaa"`（# 可省略），
-/// 或数组 `[r,g,b]` / `[r,g,b,a]`（0–255）。
-pub fn parse_color(v: &Value) -> Result<[u8; 4], String> {
-    match v {
-        Value::String(s) => parse_hex_color(s.trim_start_matches('#')),
-        Value::Array(arr) => {
-            let comps: Result<Vec<u8>, String> = arr
-                .iter()
-                .map(|c| {
-                    c.as_f64()
-                        .map(|n| n.clamp(0.0, 255.0) as u8)
-                        .ok_or_else(|| "color array entries must be numbers".to_string())
-                })
-                .collect();
-            let comps = comps?;
-            match comps.len() {
-                3 => Ok([comps[0], comps[1], comps[2], 255]),
-                4 => Ok([comps[0], comps[1], comps[2], comps[3]]),
-                _ => Err("color array must have 3 (rgb) or 4 (rgba) entries".to_string()),
-            }
-        }
-        _ => Err("color must be a hex string or an [r,g,b,a] array".to_string()),
-    }
-}
-
-fn parse_hex_color(hex: &str) -> Result<[u8; 4], String> {
-    let mut chars = hex.chars();
-    let nibbles: Vec<u8> = chars
-        .by_ref()
-        .map(|c| {
-            c.to_digit(16)
-                .map(|d| d as u8)
-                .ok_or_else(|| format!("invalid hex digit '{c}' in color"))
-        })
-        .collect::<Result<_, _>>()?;
-    match nibbles.len() {
-        // rgb → 每位置双份
-        3 => Ok([nibbles[0] * 17, nibbles[1] * 17, nibbles[2] * 17, 255]),
-        6 => Ok([
-            (nibbles[0] << 4) | nibbles[1],
-            (nibbles[2] << 4) | nibbles[3],
-            (nibbles[4] << 4) | nibbles[5],
-            255,
-        ]),
-        8 => Ok([
-            (nibbles[0] << 4) | nibbles[1],
-            (nibbles[2] << 4) | nibbles[3],
-            (nibbles[4] << 4) | nibbles[5],
-            (nibbles[6] << 4) | nibbles[7],
-        ]),
-        n => Err(format!("hex color must be 3/6/8 hex digits, got {n}")),
-    }
-}
+/// 解析 RGBA 颜色：实现已收口到 [`crate::props::parse_color`]（属性与协议共用）。
+pub use crate::props::parse_color;
 
 #[cfg(test)]
 mod tests {
