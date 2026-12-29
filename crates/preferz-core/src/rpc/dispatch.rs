@@ -119,6 +119,8 @@ fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, RpcError>
         "undo" => Ok(json!({ "performed": doc.session().undo() })),
         "redo" => Ok(json!({ "performed": doc.session().redo() })),
 
+        "update" => super::update::run(doc, req).map_err(RpcError::from),
+
         // 截图：JSONL 文本协议只回尺寸元数据（PNG 字节走 MCP image content
         // 通道）；headless 宿主无渲染器，`capture_screenshot` 返回结构化错误。
         "screenshot" => {

@@ -132,16 +132,17 @@ fn legacy_stack_full_session() {
         "preferz"
     );
 
-    // 3) tools/list：18 个工具 + 缓存元数据
+    // 3) tools/list：19 个工具 + 缓存元数据
     p.send(&rpc(3, "tools/list", json!({})));
     let resp = p.read();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 19);
     assert!(tools.iter().any(|t| t["name"] == "add_mermaid"));
     assert!(tools.iter().any(|t| t["name"] == "add_chart"));
     assert!(tools.iter().any(|t| t["name"] == "add_image"));
     assert!(tools.iter().any(|t| t["name"] == "arrange"));
     assert!(tools.iter().any(|t| t["name"] == "screenshot"));
+    assert!(tools.iter().any(|t| t["name"] == "update"));
 
     // 4) tools/call add_shape → 成功 result
     p.send(&rpc(
@@ -659,4 +660,101 @@ fn headless_add_image_roundtrip_via_prz() {
     let _ = std::fs::remove_file(&png_path);
     let _ = std::fs::remove_file(&prz_path);
     let _ = std::fs::remove_dir(dir);
+}
+
+/// `update` 工具端到端：link + 样式批量更新一条 undo，未知字段回 isError。
+#[test]
+fn update_tool_end_to_end() {
+    let mut p = McpProc::spawn(&["--mcp"]);
+    p.send(&rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["protocolVersion"], "2025-06-18");
+    p.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let call = |p: &mut McpProc, id: i64, name: &str, args: Value| -> Value {
+        p.send(&rpc(
+            id,
+            "tools/call",
+            json!({ "name": name, "arguments": args }),
+        ));
+        let resp = p.read();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+            .expect("inner JSONL response")
+    };
+
+    let inner = call(
+        &mut p,
+        2,
+        "add_shape",
+        json!({"shape": "rectangle", "x": 10, "y": 20, "w": 100, "h": 50}),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    let shape_id = inner["id"].as_str().unwrap().to_string();
+
+    let inner = call(
+        &mut p,
+        3,
+        "update",
+        json!({
+            "ids": [shape_id],
+            "link": "https://example.com/board",
+            "color": "#ff0000",
+            "stroke_width": 6,
+            "fill": "#00ff00",
+            "fill_style": "dots",
+            "roundness": 0.25
+        }),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    assert_eq!(inner["updated"], 1);
+    assert_eq!(inner["changed"], true);
+
+    let inner = call(&mut p, 4, "list", json!({"ids": [shape_id], "full": true}));
+    let item = &inner["items"][0];
+    assert_eq!(item["link"], "https://example.com/board", "{item}");
+    let shape = &item["kind"]["Shape"];
+    assert_eq!(shape["stroke"]["color"], json!([255, 0, 0, 255]));
+    assert_eq!(shape["stroke"]["width"], 6.0);
+    assert_eq!(shape["fill"], json!([0, 255, 0, 255]));
+    assert_eq!(shape["fill_style"], "dots");
+    assert_eq!(shape["fill_follow_stroke"], false);
+    assert_eq!(shape["roundness"], 0.25);
+
+    // 未知字段 → 工具级 isError（内层 ok:false），会话不死
+    p.send(&rpc(
+        5,
+        "tools/call",
+        json!({
+            "name": "update",
+            "arguments": {"ids": [shape_id], "bogus_field": 1}
+        }),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    let inner: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(inner["ok"], false);
+    assert!(inner["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("unknown update field"));
+
+    // 一条 undo 回滚整次 update
+    let inner = call(&mut p, 6, "undo", json!({}));
+    assert_eq!(inner["performed"], true, "{inner}");
+    let inner = call(&mut p, 7, "list", json!({"ids": [shape_id], "full": true}));
+    let item = &inner["items"][0];
+    assert!(item["link"].is_null(), "{item}");
+    let shape = &item["kind"]["Shape"];
+    assert_ne!(shape["stroke"]["color"], json!([255, 0, 0, 255]));
+    assert!(shape["fill"].is_null());
+
+    p.close_stdin();
+    let status = p.child.wait().expect("wait after EOF");
+    assert!(status.success());
 }
