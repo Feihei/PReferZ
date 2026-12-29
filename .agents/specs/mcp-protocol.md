@@ -1,10 +1,11 @@
 # MCP 服务端协议契约（2026-07-28 双栈）
 
-> 状态：现行契约（2026-12-29 复审立稿，M1–M4 已全部落地）
+> 状态：现行契约（2026-12-29 复审立稿，M1–M4 已全部落地；同日增补 §6 通用 `update` 工具）
 > 依据：MCP 官方规范 `2026-07-28`（schema / basic/index / basic/versioning /
 > basic/transports/stdio / server/discover / server/tools / server/utilities/caching）
 > 代码锚点：`crates/preferz-core/src/rpc/mcp.rs`（协议核心，宿主无关）、
-> `crates/preferz-core/src/rpc/tools.rs`（18 工具 schema）、
+> `crates/preferz-core/src/rpc/tools.rs`（19 工具 schema）、
+> `crates/preferz-core/src/rpc/update.rs`（通用属性更新命令）、
 > `crates/preferz/src/cli/mcp.rs`（headless stdio / 代理桥分帧）、
 > `crates/preferz/src/preferz_app/mcp_serve.rs`（GUI 侧连接与截图拦截）
 > 实施批次记录见 [`../plan.md`](../plan.md) §MCP 协议合规修复（M 批次）。
@@ -38,7 +39,7 @@
 | 方法 | 适用栈 | 行为 |
 |---|---|---|
 | `server/discover` | 现代专属 | 必须实现。缺现代 `_meta` → `-32602`。结果字段：`resultType:"complete"`、`supportedVersions:["2026-07-28"]`、`capabilities:{tools:{}}`、`instructions`、`ttlMs`、`cacheScope`；**无顶层 `serverInfo`**，身份在 `result._meta["io.modelcontextprotocol/serverInfo"]`（见 §4） |
-| `tools/list` | 两栈 | 18 工具按**字典序**确定性排列；结果带 `resultType`、`ttlMs`、`cacheScope`，以及统一的 `_meta.serverInfo` |
+| `tools/list` | 两栈 | 19 工具按**字典序**确定性排列；结果带 `resultType`、`ttlMs`、`cacheScope`，以及统一的 `_meta.serverInfo` |
 | `tools/call` | 两栈 | 未知工具 → JSON-RPC `-32602`（协议错误示例：`Unknown tool: <name>`）；缺 `name`/`arguments` 非对象 → `-32602`；参数错误与领域失败 → `isError:true` 的 result（会话不死）；成功 result 带 `content`（序列化 JSON 的 text block）+ `resultType:"complete"` + `_meta.serverInfo`，**不带** `ttlMs`/`cacheScope` |
 | `initialize` | 仅旧栈 | 现代 `_meta` 调用 → `-32601`（现代栈无握手）。旧栈版本协商集合：`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`；客户端报其他版本（**含 `2026-07-28`**）一律协商到 `2025-11-25`。回 `protocolVersion` / `capabilities` / `serverInfo`（旧栈契约顶层字段）/ `instructions`，另附带结果 `_meta.serverInfo` |
 | `ping` | 仅旧栈 | 现代 → `-32601`（已移除）；旧栈 → `{}` 外加结果 `_meta.serverInfo` |
@@ -69,14 +70,15 @@
 
 ## 5. 工具表与 schema 约定
 
-- 18 个工具：`add_chart` `add_image` `add_item` `add_mermaid` `add_shape` `add_text`
+- 19 个工具：`add_chart` `add_image` `add_item` `add_mermaid` `add_shape` `add_text`
   `arrange` `delete` `list` `move` `new` `open` `redo` `save` `screenshot` `select`
-  `stats` `undo`，按名称字典序；`readOnlyHint` 只给只读工具，`destructiveHint` 只给 `delete`。
+  `stats` `undo` `update`，按名称字典序；`readOnlyHint` 只给只读工具，`destructiveHint` 只给 `delete`。
 - 工具 schema 必须与实际接受参数一致：`add_shape` 的 `inputSchema` 已声明实现接受的全部
   别名——`shape.enum = ["rectangle","rect","ellipse","circle","diamond"]`，
   `width`/`height` 作为显式属性声明，`required: ["shape"]` + `anyOf` 要求
   `w|width` 与 `h|height` 各提供其一；`tools.rs` 的 `add_shape_schema_matches_implementation`
-  单测逐项回投 `dispatch` 验证 schema 与实现一致。
+  单测逐项回投 `dispatch` 验证 schema 与实现一致。`update` 接受的全部字段（见 §6）同样
+  逐一在 `inputSchema.properties` 中声明，未知字段由 dispatch 拒绝。
 - `tools/call` 直投 `rpc::dispatch`：`name` 当 `cmd`，`arguments` 当请求体，共享 undo 通道。
 - `screenshot` 在 GUI 侧被提前拦截（`mcp_serve.rs::parse_screenshot_intent`），拦截前调用
   与主路径同源的 `rpc::precheck`：无 `id` 通知与 `notifications/*` 交回 `handle_message`
@@ -84,18 +86,79 @@
   标准错误帧（`-32022` 带 `data`、`-32602`、`-32600`）；只有 `Precheck::Proceed` 的合法
   截图才入截图队列。headless 无渲染器，恒回结构化 `isError`。
 
-## 6. 回归测试锚点
+## 6. 通用 `update` 工具（2026-12-29 U 批次）
+
+> 目标：补齐「新建后无法改属性」的空白（链接、样式、文本、z-order、编组等），
+> 一个工具覆盖跨类型通用属性与按 kind 适用属性；实现落在 `rpc/update.rs`，
+> 经同一 undo 通道原子提交（单条 `MultiCommand` = 一条 undo 记录）。
+
+### 6.1 请求形态与错误策略
+
+| 规则 | 行为 |
+|---|---|
+| 请求 | `{"ids"?: [uuid], <至少一个属性字段>}`；`ids` 省略/`null` 回退当前选区；显式 `[]` 或空选区 → 错误 |
+| 目标校验 | 任一 id 不存在 → 错误 `no item with id <uuid>`；重复 id 去重保序 |
+| 先校验后应用 | 属性名、取值类型/范围、所有目标均在任何写入前校验完毕；任一错误 → 不改文档、不入 undo |
+| 未知字段 | 除 `cmd`/`req_id`/`ids` 与 §6.2 字段外的键 → 错误（防拼写错静默无效） |
+| 适用性 | 字段只作用于**支持它的目标**；若某字段在所有目标上都不适用 → 错误（不静默 no-op）；多选混合类型时可同时传 `color`(shape/text/freedraw) 等通用字段 |
+| 空更新 | 无字段 → 错误；有字段但值全与现状相同 → 不入 undo，返回 `changed:false, updated:0` |
+| 响应 | `{"updated": <实际变化的目标数>, "changed": <是否入栈>}`；整次调用一条 undo，`undo` 一步回滚（含颜色联动副作用） |
+
+### 6.2 字段表（`update` = JSONL 命令 = MCP 工具，schema 全量声明）
+
+| 字段 | 类型/取值 | 适用 kind | 语义 |
+|---|---|---|---|
+| `link` | string \| null | 全部 | 经 `sanitize_link` 去空白；null/空白清链接；相对路径原样保存，点击时按当前 `.prz` 目录解析 |
+| `z_order` | `"front"\|"back"\|"forward"\|"backward"` | 非 Frame | `ReorderItems` / `ReorderRelative`；多目标先按当前 z 排序；Frame 恒底层不参与（单 Frame 目标 → 不适用错误） |
+| `group` | bool | 全部 | `true` 把全部目标编为一组（需 ≥2 目标，已属别组则换组）；`false` 解组（仅已编组目标变化） |
+| `color` | color | Shape / Text / Freedraw | Shape=描边色（联动跟随填充与跟随文字的 RGB，同 GUI）；Text=文字色且 `follow_stroke=false`；Freedraw=墨迹色 |
+| `stroke_width` | number > 0 | Shape / Freedraw | Shape 描边宽 / Freedraw 基准笔宽 |
+| `dash` | `"solid"\|"dashed"\|"dotted"` | Shape | 描边线型 |
+| `fill` | color \| null | fillable Shape | 显式颜色 → `fill=Some` 且 `fill_follow_stroke=false`；null → 无填充并复位 `fill_style=solid` |
+| `fill_style` | `"solid"\|"hachure"\|"cross_hatch"\|"zigzag"\|"dots"` | fillable Shape 且有填充 | 仅最终 `fill` 非空时适用（旧态已有填充或同请求给 `fill`），否则不适用 |
+| `sloppiness` | `"off"\|"architect"\|"artist"\|"cartoonist"` | Shape | 手绘抖动档 |
+| `roundness` | number 0..1 | Rectangle / Elbow | 圆角比例（同 GUI 过滤） |
+| `closed` | bool | Polyline | 闭合开关 |
+| `curve_type` | `"straight"\|"curved"` | Polyline | 曲线模式 |
+| `start_arrow` / `end_arrow` | `"arrow"\|"triangle"\|"triangle_outline"\|"dot"` \| null | Polyline / Elbow | 箭头样式；null 移除 |
+| `text` | string | Text | 替换文字内容（`EditTextContent`，清测量缓存） |
+| `font_size` | number > 0 | Text | 字号 |
+| `background` | color \| null | Text | 文字背景色（null 透明；GUI 无入口但字段与渲染保留） |
+| `font_family` | `"normal"\|"handwriting"` | Text | 字体族 |
+| `align_h` | `"left"\|"center"\|"right"` | Text | 水平对齐（绑定文字生效） |
+| `align_v` | `"top"\|"middle"\|"bottom"` | Text | 垂直对齐（绑定文字生效） |
+| `opacity` | number 0..1 | Pixmap | 不透明度 |
+| `grayscale` | bool | Pixmap | 灰度显示 |
+| `number` | integer ≥ 1 | Frame | 画框编号（不做重排/去冲突，保留 `RenumberFrame` 语义） |
+
+- fillable Shape = Rectangle / Ellipse / Diamond，或 `closed=true` 的 Polyline；Elbow 与开放
+  Polyline 不可填。同请求 `{closed: true, fill: ...}` 按**最终**闭合态判定适用。
+- Shape `color` 联动与 GUI `sync_stroke_color_side_effects` 同规则：`fill_follow_stroke` 且
+  `fill=Some` → 填充 RGB 跟随（保 alpha）；绑定文字且 `follow_stroke` → 文字颜色跟随。同请求
+  显式 `fill` 优先（不走跟随、且 `fill_follow_stroke=false`）。联动命中整批并入同一 undo。
+- 文本 `color` 明确手选色 → 置 `follow_stroke=false`（同 GUI）；`background` 不暴露
+  follow 开关。
+- 多字段同请求按「每类命令一次批量快照」合成：`SetLink`、`SetStrokeStyle`、`SetShapeFill`、
+  `SetSloppiness`、`SetRoundness`、`SetClosed`、`SetCurveType`、`SetArrowHeads`、
+  `SetTextStyle`、`EditTextContent`、`SetFreedrawStyle`、`SetPixmapStyle`、`SetFrameNumber`、
+  `ReorderItems`/`ReorderRelative`、`SetGroup` 装入一条 `MultiCommand`。
+- v1 明确未覆盖（留待后续批次，见 `plan.md` U 批次后续）：Chart 属性（颜色/数据）、Pixmap
+  crop/normalize、旋转/缩放/翻转/绝对定位、Frame 名称/尺寸/比例、端点绑定/边标签/容器绑定
+  创建、新增绘制类型（line/elbow/polygon/freedraw）、PNG/SVG 导出、视口/演示控制。
+
+## 7. 回归测试锚点
 
 - 单测（core）：`preferz-core/src/rpc/mcp.rs` tests（版本协商、通知静默、ping 分栈、
   discover、`-32022` 及 `error.data`、现代 `_meta` 校验、`precheck_classifies_requests`、
   `every_success_result_carries_server_info_meta`、`tools/list` 排序与缓存字段、
   `tools/call` 往返/isError/未知工具）；`tools.rs` 的
-  `add_shape_schema_matches_implementation`；`dispatch.rs` 的
+  `add_shape_schema_matches_implementation` 与 `update` schema 字段覆盖测试；
+  `update.rs` 的 update 全字段/副作用/错误策略单测；`dispatch.rs` 的
   `add_shape_accepts_documented_aliases_and_canonical_names`。
 - 单测（GUI）：`preferz_app/mcp_serve.rs` 的
   `gui_poll_mcp_screenshot_interception_shares_protocol_validation`（直接驱动 `poll_mcp`：
   通知静默、版本错 `-32022` 带 data、缺 `clientCapabilities` `-32602`、`id:null` `-32600`、
   合法现代/旧栈截图入队）与 `screenshot_frames_are_valid_mcp_results`（截图帧 `_meta`）。
 - 集成：`crates/preferz/tests/mcp.rs`（旧栈全流程、新栈 discover + `_meta` 校验、坏帧鲁棒、
-  代理桥与降级）。
+  代理桥与降级、`update` 端到端）。
 - 契约一旦变更，先改本文件再改代码与测试。

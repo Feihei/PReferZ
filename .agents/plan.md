@@ -325,6 +325,40 @@
 
 ---
 
+## MCP 通用 update 工具（U 批次，2026-12-29 用户拍板 C 方案立项）
+
+> 背景：实测 AI agent 无法通过 MCP 给已有元素加 link（`Item.link` 仅 GUI `SetLink`
+> 可写，`add_item` 硬编码 `link: None`）；进一步审计发现 MCP 没有任何“修改已有元素属性”
+> 入口（样式/文本/link/z 序/编组等核心命令均未暴露）。用户拍板走 **C 方案：通用
+> `update` 工具**（非独立 `set_link`），契约见 [`specs/mcp-protocol.md`](specs/mcp-protocol.md) §6。
+
+| 能力组 | 字段 | 底层命令 |
+|---|---|---|
+| 通用 | `link` / `z_order` / `group` | `SetLink` / `ReorderItems`·`ReorderRelative` / `SetGroup` |
+| Shape | `color` `stroke_width` `dash` `fill` `fill_style` `sloppiness` `roundness` `closed` `curve_type` `start_arrow` `end_arrow` | `SetStrokeStyle` `SetShapeFill` `SetSloppiness` `SetRoundness` `SetClosed` `SetCurveType` `SetArrowHeads`（泳道内一次批量快照） |
+| Text | `text` `font_size` `color` `background` `font_family` `align_h` `align_v` | `EditTextContent` + `SetTextStyle` |
+| Freedraw | `color` `stroke_width` | `SetFreedrawStyle` |
+| Pixmap | `opacity` `grayscale` | `SetPixmapStyle` |
+| Frame | `number` | `SetFrameNumber` |
+
+关键约束：先校验后应用（错误不改文档）；字段按 kind 适用，某字段在所有目标上都不适用则报错；
+混合类型可用通用字段；多字段/多目标合成单条 `MultiCommand`（一条 undo）；Shape `color`
+复刻 GUI 的跟随填充/绑定文字联动；未知字段拒绝；值全同 → 不入 undo（`changed:false`）。
+
+### 分批实施（每批独立 commit，文档 commit 先行）
+
+- [x] **U1 契约文档**（`docs(mcp)`）：`specs/mcp-protocol.md` §6 字段表/错误策略/未覆盖清单；plan 本批次。
+- [ ] **U2 实现**（`feat(mcp)`）：新增 `preferz-core/src/rpc/update.rs`（`update` 命令）接入 `dispatch`；
+  `tools.rs` 增第 19 个工具 `update`（schema 全量字段 + 字典序）；同步工具计数注释/断言。
+- [ ] **U3 测试与归档**（`test(mcp)` / `docs(mcp)`）：update 单测（每字段语义、颜色联动副作用、
+  混选适用性、未知字段/空更新/错误不改文档、单 undo 回滚、group/z_order）；MCP 工具 schema↔
+  实现一致性与端到端 `tools/call update`；README/help 计数；CHANGELOG；全量门禁。
+
+验收：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+`cargo test --workspace` 全绿。
+
+---
+
 ## 远期 / 未决
 
 > 详细记录在本地 `.issues/issues.md`（gitignore 排除、不入库）。
