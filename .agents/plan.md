@@ -316,7 +316,7 @@
 
 ### 分批实施（每批独立 commit，文档 commit 先行）
 
-- [ ] **M1 协议核心修复**（`fix(mcp)`）：M1a `-32022` data + M1b 未知工具 `-32602` + M1c 现代 `_meta` 校验/`discover` 必带/`id:null` + M1d 旧栈协商集合与 `initialize` 分流；同步 `rpc/mcp.rs` 单测与 `tests/mcp.rs` 集成测试（新栈请求补 `clientCapabilities`）。
+- [x] **M1 协议核心修复**（`fix(mcp)`）：M1a `-32022` data + M1b 未知工具 `-32602` + M1c 现代 `_meta` 校验/`discover` 必带/`id:null` + M1d 旧栈协商集合与 `initialize` 分流；同步 `rpc/mcp.rs` 单测与 `tests/mcp.rs` 集成测试（新栈请求补 `clientCapabilities`）。——`5f1a028`（2026-12-29），见 CHANGELOG §MCP 协议合规修复 M1
 - [ ] **M2 结果元信息**（`fix(mcp)`）：`_meta.serverInfo` 统一附加 + discover `serverInfo` 迁移评估。
 - [ ] **M3 GUI 截图拦截校验**（`fix(mcp)`）：版本校验前移 + 通知跳过；补 GUI 侧单测。
 - [ ] **M4 工具 schema 一致性**（`fix(mcp)`）：`add_shape` schema 与描述/实现对齐。
