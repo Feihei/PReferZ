@@ -381,6 +381,7 @@
 | S2 ops 注册表骨架 | ✅ | `b175820`（spec）+ `eee5376`（实现）：`preferz-core/src/ops/` 11 个操作，MCP 工具 19 → 28（622 passed, 2 ignored） |
 | V2 / V3 属性补全：Chart 数据样式 + Frame 名称尺寸 | ✅ | `04ad138`（spec）+ `b01f161`（实现）：`update` 字段 29 → 35（627 passed, 2 ignored） |
 | C1 + S3 创建类补全与迁移：4 个新创建 op + 6 个旧创建命令入表 | ✅ | `6af96f9`（spec）+ `04f1343`（实现）：MCP 工具 28 → 32（11 手写 + 21 ops），633 passed, 2 ignored |
+| X1 导出 PNG / SVG（App-op 首个） | ✅ | `de228db`（spec）+ `bf494ea`（实现）：MCP 工具 32 → 33（11 手写 + 22 ops），638 passed, 2 ignored |
 
 ### S 批次：注册表迁移节奏（判断标准：该命令族马上要改 + 参数为平铺 JSON/无交互态/对应一条 undo + 已有三层测试兜底）
 
@@ -389,7 +390,7 @@
 | **S1** | 属性引擎落地：`props` 补 V1 字段（几何变换、Pixmap crop），`update` 与 MCP schema 自动跟随；GUI 属性栏接入 `props` 共享规则——`shape_fillable`（填充节过滤）、`explicit_fill` / `explicit_text_color`（显式色脱离跟随）、`stroke_color_side_effects`（描边色→跟随填充 / 绑定文字联动），删掉 GUI 里的重复规则实现；GUI 仍保留「预览直改 + 快照合成」交互框架（连续滑块/取色器需要，不调用 `plan`） | 现在 | ✅ `4610157` / `e055602` / `febfea0` |
 | **S2** | 搭 `ops` 注册表骨架（`OpSpec{name, description, input_schema, read_only, destructive, execute}`），迁移无交互状态的文档操作：`move` / `rotate` / `scale` / `flip` / `crop` / `normalize` / `arrange` / frame preset 与重编号；`group` / `z_order` 的独立命令并入同一入口 | S1 落地后 / 做变换类命令前 | ✅ `b175820` / `eee5376` |
 | **S3** | 创建类 `add_shape` / `add_text` / `add_image` / `add_chart` / `add_mermaid` / `add_item` 迁入注册表，schema 由注册表生成；**与 C 批次（创建类型补全）同一批进行**——旧创建命令随新增创建类型一起迁移（M4 的 `rect`/`circle` schema 漂移即手工双写所致） | 做 C 批次时 | ✅ `6af96f9` / `04f1343` |
-| **S4** | 会话/文件命令 `open` / `save` / `list` / `select` 与 `RpcDoc` 一起迁移；之后新增 app-ops（导出 / 视口 / 演示 / 剪贴板），只暴露 headless 可执行或 GUI 侧拦截的那部分 | 做 X 批次时 | ⏳ |
+| **S4** | 会话/文件命令 `open` / `save` / `list` / `select` 与 `RpcDoc` 一起迁移；之后新增 app-ops（导出 / 视口 / 演示 / 剪贴板），只暴露 headless 可执行或 GUI 侧拦截的那部分 | 做 X 批次时（X1 未触发：`export` 直接进 ops 注册表 + `OpsHost::export_image`；X2 / X3 触发） | ⏳ |
 
 不迁移：`undo` / `redo` / `ping` / `server/discover` / `screenshot`（协议控制或依赖 egui 上下文）；
 GUI 拖拽预览/缩放等瞬时交互；模态 UI（设置、导出对话框、取色器）。
@@ -417,7 +418,7 @@ GUI 拖拽预览/缩放等瞬时交互；模态 UI（设置、导出对话框、
 
 | 子批 | 内容 | 约束 | 状态 |
 |---|---|---|---|
-| X1 | PNG / SVG 导出工具（选区或整画布） | 渲染依赖 binary 层 egui Context：GUI 模式可用（走代理），headless 返回结构化错误 | ⏳ |
+| X1 | PNG / SVG 导出工具（选区或整画布） | 渲染依赖 binary 层 egui Context：GUI 模式可用（走代理），headless 返回结构化错误 | ✅ `de228db` / `bf494ea`：`export` op（`format` / `path` / `ids?` / `scale?` / `transparent?`），core 抽出 `export_region` / `expand_export_ids` / `MAX_EXPORT_PIXELS` 与 GUI 导出共用；`OpsHost::export_image` + `RpcDoc::export_image` 默认结构化错误，`GuiDoc` 覆盖走离屏渲染；MCP 工具 32 → 33，638 passed |
 | X2 | 视口控制（缩放 / 平移 / fit）、演示模式切换与翻页 | GUI 会话态，走 app-ops，不改文档 | ⏳ |
 | X3 | 剪贴板复制 / 粘贴、`select` 模式补全 | `select` additive 与 V5 合并 | ⏳ |
 
@@ -426,11 +427,13 @@ GUI 拖拽预览/缩放等瞬时交互；模态 UI（设置、导出对话框、
 每批独立 commit（文档 commit 先行，文档/实现分开），`cargo fmt --all --check`、
 `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；
 契约变更先改 `specs/mcp-protocol.md`。推进顺序：**~~S1（V1 字段 + GUI 接入）~~ →
-~~S2（ops 注册表骨架）~~ → ~~V2 / V3（Chart 与 Frame 字段）~~ → ~~C1（含 S3 创建类迁移）~~ → X**。
+~~S2（ops 注册表骨架）~~ → ~~V2 / V3（Chart 与 Frame 字段）~~ → ~~C1（含 S3 创建类迁移）~~ →
+~~X1（export）~~ → X2 → X3**。
 S1 已交付（2026-12-29，`4610157` / `e055602` / `febfea0`，603 passed, 2 ignored）；
 S2 已交付（2026-12-29，`b175820` / `eee5376`，11 个 ops / 28 个工具，622 passed, 2 ignored）；
 V2 / V3 已交付（2026-12-29，`04ad138` / `b01f161`，`update` 字段 29 → 35，627 passed, 2 ignored）；
-C1 + S3 已交付（2026-12-29，`6af96f9` / `04f1343`，MCP 工具 28 → 32（11 手写 + 21 ops），633 passed, 2 ignored）。
+C1 + S3 已交付（2026-12-29，`6af96f9` / `04f1343`，MCP 工具 28 → 32（11 手写 + 21 ops），633 passed, 2 ignored）；
+X1 已交付（2026-12-29，`de228db` / `bf494ea`，MCP 工具 32 → 33（11 手写 + 22 ops），638 passed, 2 ignored）。
 
 ---
 
