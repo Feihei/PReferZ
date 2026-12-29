@@ -113,6 +113,10 @@
 | `link` | string \| null | 全部 | 经 `sanitize_link` 去空白；null/空白清链接；相对路径原样保存，点击时按当前 `.prz` 目录解析 |
 | `z_order` | `"front"\|"back"\|"forward"\|"backward"` | 非 Frame | `ReorderItems` / `ReorderRelative`；多目标先按当前 z 排序；Frame 恒底层不参与（单 Frame 目标 → 不适用错误） |
 | `group` | bool | 全部 | `true` 把全部目标编为一组（需 ≥2 目标，已属别组则换组）；`false` 解组（仅已编组目标变化） |
+| `x` / `y` | number | 非绑定文字 | 未旋转外框左上角的画布坐标（Excalidraw 语义：视觉中心 − 缩放后 `base_size`/2；旋转不改变它，未旋转时等于 `transform.pos`）；`list` 摘要的 `x`/`y` 同义 |
+| `rotation` | number（度） | 非绑定文字 | 绝对旋转角（度，屏幕坐标顺时针为正）；绕当前视觉中心旋转并补偿 `pos`（同 GUI），不改变 `x`/`y` |
+| `flip_h` / `flip_v` | bool | 非 Text | 绝对镜像开关；文字无镜像语义（Text 跳过，全为 Text 则不适用） |
+| `crop` | `{x,y,width,height}` \| null | Pixmap | 原图像素坐标裁剪区域（同 `.prz` 的 `crop`）；`x`/`y` ≥ 0、`width`/`height` > 0 且不得越出原图边界（容差 1e-3）；null 移除裁剪恢复全图；整图矩形归一为 null（不产生状态变更）。裁剪保持可见区域在原画布位置（`Item::transform_after_crop` 同步调整 `scale`/`pos`） |
 | `color` | color | Shape / Text / Freedraw | Shape=描边色（联动跟随填充与跟随文字的 RGB，同 GUI）；Text=文字色且 `follow_stroke=false`；Freedraw=墨迹色 |
 | `stroke_width` | number > 0 | Shape / Freedraw | Shape 描边宽 / Freedraw 基准笔宽 |
 | `dash` | `"solid"\|"dashed"\|"dotted"` | Shape | 描边线型 |
@@ -135,6 +139,17 @@
 
 - fillable Shape = Rectangle / Ellipse / Diamond，或 `closed=true` 的 Polyline；Elbow 与开放
   Polyline 不可填。同请求 `{closed: true, fill: ...}` 按**最终**闭合态判定适用。
+- **绑定文字** = `Scene::is_bound_text` 判定（挂在存活容器上的 Text）随容器排版，无独立几何
+  语义：`x`/`y`/`rotation`/`flip_h`/`flip_v` 对它不适用（混选时跳过，全为绑定文字时报错）。
+- 几何字段与 `crop` 同请求组合的顺序：`crop` 先调整 transform（保持裁剪区原位），再
+  `rotation`（绕视觉中心）、`flip_*`（绝对）、`x`/`y`（最终未旋转外框位置）；`rotation` 与
+  `x`/`y` 可交换。仅 transform 变化走 `TransformItem`（`preview_applied=false`），与 crop 同现
+  时合并为一条 `CropItems`（旧/新 transform + 旧/新 crop，一条 undo）。
+- 语义共享（S1）：`props::shape_fillable`（填充判定）、`props::explicit_fill` /
+  `props::explicit_text_color`（显式色脱离跟随）、`props::stroke_color_side_effects`（描边色→
+  跟随填充/绑定文字联动）同时供 `props::plan` 与 GUI 属性栏（`preferz_app/props.rs`）使用；
+  GUI 仍保留「预览直改 + 快照合成」交互框架（不调用 `plan`）。`list` 摘要的 `x`/`y` 改为
+  未旋转外框左上角并新增 `rotation`（度）。
 - Shape `color` 联动与 GUI `sync_stroke_color_side_effects` 同规则：`fill_follow_stroke` 且
   `fill=Some` → 填充 RGB 跟随（保 alpha）；绑定文字且 `follow_stroke` → 文字颜色跟随。同请求
   显式 `fill` 优先（不走跟随、且 `fill_follow_stroke=false`）。联动命中整批并入同一 undo。
@@ -144,9 +159,9 @@
   `SetSloppiness`、`SetRoundness`、`SetClosed`、`SetCurveType`、`SetArrowHeads`、
   `SetTextStyle`、`EditTextContent`、`SetFreedrawStyle`、`SetPixmapStyle`、`SetFrameNumber`、
   `ReorderItems`/`ReorderRelative`、`SetGroup` 装入一条 `MultiCommand`。
-- v1 明确未覆盖（后续批次见 `plan.md` §MCP 命令注册表迁移与操作补全）：Chart 属性（颜色/数据，V2）、
-  Pixmap crop/normalize 与绝对定位/旋转/翻转（V1/V5）、Frame 名称/尺寸/比例（V3）、端点绑定/边标签/
-  容器绑定（V4）、新增绘制类型 line/elbow/polygon/freedraw（C1）、PNG/SVG 导出与视口/演示控制（X1/X2）。
+- 仍明确未覆盖（后续批次见 `plan.md` §MCP 命令注册表迁移与操作补全）：Chart 属性（颜色/数据，V2）、
+  Pixmap normalize（V5）、Frame 名称/尺寸/比例（V3）、端点绑定/边标签/容器绑定（V4）、
+  新增绘制类型 line/elbow/polygon/freedraw（C1）、PNG/SVG 导出与视口/演示控制（X1/X2）。
 
 ## 7. 回归测试锚点
 
@@ -155,8 +170,9 @@
   `every_success_result_carries_server_info_meta`、`tools/list` 排序与缓存字段、
   `tools/call` 往返/isError/未知工具）；`tools.rs` 的
   `add_shape_schema_matches_implementation` 与 `update` schema 字段覆盖测试；
-  `update.rs` 的 update 全字段/副作用/错误策略单测；`props.rs` 的
-  `field_specs_are_unique_and_described`；`dispatch.rs` 的
+  `update.rs` 的 update 全字段/副作用/错误策略单测（含几何 `geometry_*` 与 `pixmap_crop_*`）；
+  `props.rs` 的 `field_specs_are_unique_and_described`、`shared_rule_helpers_match_rpc_and_gui_semantics`；
+  `dispatch.rs` 的
   `add_shape_accepts_documented_aliases_and_canonical_names`。
 - 单测（GUI）：`preferz_app/mcp_serve.rs` 的
   `gui_poll_mcp_screenshot_interception_shares_protocol_validation`（直接驱动 `poll_mcp`：
