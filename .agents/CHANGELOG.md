@@ -2609,3 +2609,13 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **MCP schema 同源**：`rpc/tools.rs` 的 `update.input_schema` 改为 `update_schema()` 从 `props::field_specs()` 生成，删除手写 23 字段；`update_schema_matches_implementation_fields` 继续把关。
 - **测试与门禁**：新增 `props::tests::field_specs_are_unique_and_described`（字段名唯一 + 每个字段有非空 description）；非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**599 passed, 2 ignored**）。
 - **文档纠偏**：U 批次实现的 `update` 属性字段实际为 **23 个**（schema 共 24 个属性含 `ids`），上文「24 字段」系笔误；后续路线见 `plan.md` §MCP 命令注册表迁移与操作补全（S/V/C/X 批次）。
+
+### MCP 属性补全第一批（S1 / V1，2026-12-29，`4610157` / `e055602` / `febfea0`）
+
+> 承接 `ed873ac` 属性引擎：先落 V1 字段（几何变换 + Pixmap crop）并把 GUI 属性栏的重复规则收口到 `props`。契约先行 `4610157`（`specs/mcp-protocol.md` §6），实现 `e055602`（core）与 `febfea0`（GUI）；未 push。
+
+- **字段 23 → 29（`preferz-core/src/props.rs`）**：`x` / `y`（未旋转外框左上角，Excalidraw 语义：视觉中心 − 缩放后 `base_size`/2；旋转不改变它，未旋转时等于 `transform.pos`）、`rotation`（绝对度数，屏幕坐标顺时针为正，绕视觉中心旋转并补偿 `pos`）、`flip_h` / `flip_v`（绝对布尔；Text 无镜像语义 → 跳过/不适用）、`crop`（Pixmap 原图像素坐标 `{x,y,width,height}` 或 `null`；`x`/`y` ≥ 0、宽高 > 0、不越出原图边界（容差 1e-3），整图矩形归一为 `null`）。字段表驱动 MCP `update.inputSchema` 自动跟随。
+- **适用性与组合规则**：绑定文字（`Scene::is_bound_text`）随容器排版、无独立几何语义 → 几何字段不适用（混选跳过，全为绑定文字报错）；几何字段与 `crop` 同请求按 `crop`（`Item::transform_after_crop`，保持裁剪区原位）→ `rotation`（绕中心）→ `flip` → `x`/`y` 组合；仅 transform 变化走 `TransformItem`（`preview_applied=false`），与 crop 同现合并为一条 `CropItems`（旧/新 crop + 旧/新 transform，一条 undo）。
+- **core 几何辅助（`crates/preferz-core/src/item.rs`）**：新增 `canvas_center` / `unrotated_top_left` / `transform_with_rotation` / `transform_with_top_left`；`list` 摘要 `x`/`y` 改为未旋转外框左上角（未旋转时与旧值一致）并新增 `rotation`（度），与 `update` 字段口径一致。
+- **GUI 属性栏接入共享规则（`febfea0`，+44 / −96）**：`preferz_app/props.rs` 改用 `preferz_core::props::{shape_fillable, explicit_fill, explicit_text_color, stroke_color_side_effects}`——填充节过滤、手选填充/文字色脱离跟随、描边色→跟随填充（保 alpha）/绑定文字联动不再各写一份；GUI 仍保留「预览直改 + 帧末快照合成一条 MultiCommand」的交互框架（连续滑块/取色器所需，不调用 `plan`）。行为不变。
+- **测试与门禁**：`rpc/update.rs` 新增 3 项（`geometry_position_rotation_flip_and_undo`、`geometry_skips_text_and_bound_text`、`pixmap_crop_keeps_region_in_place_and_combines_with_geometry`）；`props.rs` 新增 `shared_rule_helpers_match_rpc_and_gui_semantics` 并扩展字段表测试（6 个新字段）；`tools.rs` schema 字段集断言 29 字段（+ `ids` 共 30 个 schema 属性）；`tests/mcp.rs` `update_tool_end_to_end` 扩展几何断言与 undo 后 `x`/`y` 回落。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**603 passed, 2 ignored**）。

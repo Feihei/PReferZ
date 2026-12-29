@@ -376,14 +376,15 @@
 | M 批次：MCP 2026-07-28 合规修复（M1–M4） | ✅ 已归档 | `5f1a028` / `0b40577` / `bbd806c` / `abde3dc` |
 | U 批次：通用 `update` 工具（23 字段，第 19 个工具） | ✅ 已归档 | 契约 `10c947d`、实现 `772c0c9`、归档 `42464f2` |
 | S1 前置：属性引擎抽取（行为不变） | ✅ | `ed873ac`：新增 `preferz-core/src/props.rs`（`field_specs` / `PropPatch` / `plan` / `parse_color`）；`rpc/update.rs` 变薄适配层；MCP `update` schema 由字段表生成（599 passed, 2 ignored） |
-| 属性语义收口 | 🔶 | 引擎已就位，但调用方只有 RPC；GUI 属性栏尚未接入（S1-G） |
-| S1 字段补全 + GUI 接入（V1 + S1-G） | ⏳ | **下一步** |
+| 属性语义收口 | ✅ | `febfea0`：GUI 属性栏接入 `props` 共享规则（可填充判定 / 显式填色与文字色 / 描边色联动）；保留预览直改框架 |
+| S1 字段补全 + GUI 接入（V1 + S1-G） | ✅ | `4610157`（spec）+ `e055602`（core 字段）+ `febfea0`（GUI）：`update` 字段 23 → 29，验证 603 passed, 2 ignored |
+| S2 ops 注册表骨架 | ⏳ | **下一步**（见下） |
 
 ### S 批次：注册表迁移节奏（判断标准：该命令族马上要改 + 参数为平铺 JSON/无交互态/对应一条 undo + 已有三层测试兜底）
 
 | 阶段 | 内容 | 触发时机 | 状态 |
 |---|---|---|---|
-| **S1** | 属性引擎落地：`props` 补 V1 字段（几何变换、Pixmap crop），`update` 与 MCP schema 自动跟随；GUI `preferz_app/props.rs` 属性栏接入 `props`（先接 `color` / `stroke_width` / `fill` / `dash` / `text` / `background` 等与 `update` 重复的字段，删掉重复的联动实现） | 现在 | ⏳ |
+| **S1** | 属性引擎落地：`props` 补 V1 字段（几何变换、Pixmap crop），`update` 与 MCP schema 自动跟随；GUI 属性栏接入 `props` 共享规则——`shape_fillable`（填充节过滤）、`explicit_fill` / `explicit_text_color`（显式色脱离跟随）、`stroke_color_side_effects`（描边色→跟随填充 / 绑定文字联动），删掉 GUI 里的重复规则实现；GUI 仍保留「预览直改 + 快照合成」交互框架（连续滑块/取色器需要，不调用 `plan`） | 现在 | ✅ `4610157` / `e055602` / `febfea0` |
 | **S2** | 搭 `ops` 注册表骨架（`OpSpec{name, params, execute}`），迁移无交互状态的文档操作：`move` / `rotate` / `scale` / `flip` / `crop` / `normalize` / `arrange` / frame preset 与重编号；`group` / `z_order` 的独立命令并入同一入口 | S1 落地后 / 做变换类命令前 | ⏳ |
 | **S3** | 创建类 `add_shape` / `add_text` / `add_image` / `add_chart` / `add_mermaid` / `add_item` 迁入注册表，schema 由注册表生成；**与 C 批次（创建类型补全）同一批进行**——旧创建命令随新增创建类型一起迁移（M4 的 `rect`/`circle` schema 漂移即手工双写所致） | 做 C 批次时 | ⏳ |
 | **S4** | 会话/文件命令 `open` / `save` / `list` / `select` 与 `RpcDoc` 一起迁移；之后新增 app-ops（导出 / 视口 / 演示 / 剪贴板），只暴露 headless 可执行或 GUI 侧拦截的那部分 | 做 X 批次时 | ⏳ |
@@ -395,7 +396,7 @@ GUI 拖拽预览/缩放等瞬时交互；模态 UI（设置、导出对话框、
 
 | 子批 | 字段 / 能力 | 依赖 | 状态 |
 |---|---|---|---|
-| **V1** | `x` `y`（绝对画布位置）、`rotation`（绝对角度，度）、`flip_h` `flip_v`（绝对布尔）；Pixmap `crop`（原图像素坐标，`SetPixmapProps::with_crop`、`CropRect::clamp_to`） | 复用现有 core 命令（`MoveItems` / `TransformItem` / `SetPixmapProps` 等）；实施前核实 Text、绑定文字、成组移动与 GUI `apply_transform` 规则，写入 spec §6 | ⏳（与 S1 同批） |
+| **V1** | `x` `y`（未旋转外框左上角，Excalidraw 语义）、`rotation`（绝对角度，度，绕视觉中心）、`flip_h` `flip_v`（绝对布尔，Text 不适用）；Pixmap `crop`（原图像素坐标 `{x,y,width,height}` \| null，越界报错，保持裁剪区原位） | 复用 `TransformItem`（`preview_applied=false`）与 `CropItems`（crop + transform 合并一条命令）；`Item` 新增 `canvas_center` / `unrotated_top_left` / `transform_with_rotation` / `transform_with_top_left`；绑定文字（`Scene::is_bound_text`）不参与几何字段；`list` 摘要 `x`/`y` 同义并新增 `rotation` 度 | ✅ `4610157` / `e055602` |
 | **V2** | Chart：`chart_type` / `labels` / `values` / 颜色 / 描边 / 抖动 | 新增 `SetChart` 类命令（图表目前建后不可改，GUI 也无属性面板） | ⏳ |
 | **V3** | Frame：`name` / `width` / `height`；`follow_global_ratio` 暂缓 | 新增 `SetFrameName`（`Item::set_frame_name` 已有）、`SetFrameSize`（需定锚点语义：左上或中心；GUI 预设为中心锚定）；`follow_global_ratio` 需 `RpcDoc` 暴露全局比例 | ⏳ |
 | **V4** | Shape `label`（边标签）；端点绑定 `start_binding` / `end_binding`；`container_id` | 新增 `SetShapeLabel`；绑定类锚点语义复杂，单独设计 | ⏳ |
@@ -422,8 +423,9 @@ GUI 拖拽预览/缩放等瞬时交互；模态 UI（设置、导出对话框、
 
 每批独立 commit（文档 commit 先行，文档/实现分开），`cargo fmt --all --check`、
 `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；
-契约变更先改 `specs/mcp-protocol.md`。推进顺序：**S1（V1 字段 + GUI 接入）→ S2 →
-V2 / V3 → C1（含 S3 创建类迁移）→ X**。
+契约变更先改 `specs/mcp-protocol.md`。推进顺序：**~~S1（V1 字段 + GUI 接入）~~ → S2 →
+V2 / V3 → C1（含 S3 创建类迁移）→ X**。S1 已交付（2026-12-29，`4610157` / `e055602` /
+`febfea0`，603 passed, 2 ignored）。
 
 ---
 
