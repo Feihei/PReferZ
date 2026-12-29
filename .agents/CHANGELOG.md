@@ -2644,3 +2644,19 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **工具描述与协议面**：`update` 工具描述（补 chart 字段与 frame name/size，移出 unsupported 列表）与 CLI `--help` NOTES 同步；无新增工具，工具数仍 28。
 - **测试与门禁**：`rpc/update.rs` 新增 `chart_data_type_and_style_fields`（类型/数据改点数/样式/undo 回滚、仅 labels 长度不符整批失败、空/非法类型、混选 shape+chart 适用性、shape 拒绝 chart 字段）与 `frame_name_width_height_and_follow_fields`（name trim/清空、width/height 有效尺寸与 scale 归一与 follow 解除、与 x/y 同批、同值幂等、非法值、非 Frame 拒绝、旋转画框左上角不漂移、undo 还原）；`props.rs` 字段表测试补新字段；`tools.rs` 字段集合期望 29 → 35；`tests/mcp.rs` 新增 `update_chart_and_frame_end_to_end`（tools/call 改图表数据与样式、画框名称与宽高、单条 undo 只回滚画框、数据不变量失败 isError 会话不死）。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**627 passed, 2 ignored**）。
 - **暂缓/边界**：Frame `follow_global_ratio` 开关字段仍暂缓（需 `RpcDoc` 暴露全局比例）；GUI 未新增 Chart/Frame 属性面板（本批只动 core/RPC/MCP 与字段表驱动的 schema）；`update` 新字段经既有 `links`/`MultiCommand` 通道，不改 GUI 交互路径。
+
+### MCP 创建类迁移 S3 与创建类型补全 C1（2026-12-29，`6af96f9` / `04f1343`）
+
+> 承接 S2 的 ops 注册表与 V2/V3 的 update 字段，补齐 S3 创建类迁移与 C1 的 line/elbow/polygon/freedraw 创建入口。契约先行 `6af96f9`（`specs/mcp-protocol.md` §5 / §7 增补 `OpsHost` 与 §7.3 创建类 op 表、§8 锚点），实现 `04f1343`；未 push。
+
+- **`OpsHost` 宿主 trait（`preferz-core/src/ops/mod.rs`）**：`OpSpec::execute` 签名改为 `fn(&mut dyn OpsHost, &Value) -> Result<Value, String>`；`OpsHost` 提供 `session() -> &mut Session` 与 `load_image(path) -> Result<RpcImage, String>`。`rpc/doc.rs` 为所有 `RpcDoc` 提供 blanket impl（`load_image` 的 `RpcError` 取 message 文本），CLI / GUI / 测试文档零改动成为宿主；现有 11 个 ops 只做签名机械替换（`host.session()`），语义不变。后续新增宿主能力可给 trait 加默认实现，避免各宿主被迫跟进。
+- **S3 迁移 6 个创建命令（新 `preferz-core/src/ops/create.rs`）**：`add_shape` / `add_text` / `add_item` / `add_mermaid` / `add_chart` / `add_image` 的 handler 与手写 schema 原样迁入注册表，`rpc/dispatch.rs` 删除对应分支与私有辅助（`dispatch` 仅余会话/协议/删除/查询/update 等）；行为、参数、返回与错误文案不变。`add_image` 经 `OpsHost::load_image` 调宿主解码，core 仍零 fileio 依赖。
+- **C1 新增 4 个创建 op**：均接收**画布坐标**点列 `points: [[x,y], ...]`，统一按 GUI `drag.rs` 约定归一化为 AABB 局部坐标（`transform.pos` = AABB 左上角、`base_size` = AABB 宽高）：
+  - `add_line`：`points` ≥2（`closed=true` 需 ≥3）、`closed`、`curve_type`（straight/curved）、`start_arrow` / `end_arrow`（arrow/triangle/triangle_outline/dot 或 null，缺省无箭头）、`stroke` / `stroke_width`、`fill`（仅闭合线可用，显式填色置 `fill_follow_stroke=false`）；开放线给 fill 报 `'fill' requires a closed line (set 'closed': true)`。
+  - `add_polygon`：`points` ≥3，恒 `closed=true` 的 `ShapeType::Polyline`；支持 `curve_type` / `stroke` / `stroke_width` / `fill`，无箭头参数。
+  - `add_elbow`：`points` 恰好 2，`ShapeType::Elbow`；`end_arrow` 缺省 `"arrow"`（`null` 移除，`start_arrow` 缺省无），支持 `roundness`（0..1）。
+  - `add_freedraw`：`points` ≥2，`ItemKind::Freedraw`；`pressures` 可选（等长且 ∈ (0,1]，缺省全 1.0）、`stroke_width` 默认 4.0、`color` 默认基色墨；不做 Catmull-Rom 重采样。
+  - 通用校验：`points` 必须为有限数字对、全点重合报 `'points' must not all be identical`；点数下限、`pressures` 长度/范围、`roundness` 范围、`stroke_width` 正有限等全部在写入前校验；失败不改文档、不入 undo；成功经 `AddItem` 一条 undo。
+- **工具计数与文案**：手写工具 17 → 11，注册表 ops 11 → 21，MCP 工具 **28 → 32**；`rpc/tools.rs` 删除 6 个手写创建工具定义、断言改为 11 + 21 = 32 且唯一有序；`rpc/mcp.rs` 计数断言 28 → 32；README（中英）、`--help COMMANDS`/NOTES、`rpc/mod.rs` 文档与 `gen_help_doc.rs` 同步，重新生成 `assets/help.prz` / `help-en.prz`。
+- **测试与门禁**：`ops/tests.rs` 注册表契约 11 → 21 并新增 5 项（`migrated_create_ops_keep_results_and_single_undo`；`add_line_normalizes_points_and_applies_style`；`add_polygon_creates_closed_polyline_with_curve_and_fill`；`add_elbow_defaults_end_arrow_and_honors_overrides`；`add_freedraw_defaults_pressures_and_color_and_validates`）；`tests/mcp.rs` 工具列表断言补 4 个新 op 并新增 `creation_ops_end_to_end`（`add_line` / `add_freedraw` / `add_elbow` / `add_polygon` 经 `tools/call`、几何与样式校验、非法点列 isError 会话存活、单条 undo 回滚最后一个创建）。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**633 passed, 2 ignored**）。
+- **边界**：创建参数与 `update` 字段表的全面对齐（`sloppiness` / `fill_style` / `link` 等）留待 C2；未识别键仍按既有创建命令约定忽略。

@@ -302,5 +302,6 @@ pub struct OpSpec {
   通知静默、版本错 `-32022` 带 data、缺 `clientCapabilities` `-32602`、`id:null` `-32600`、
   合法现代/旧栈截图入队）与 `screenshot_frames_are_valid_mcp_results`（截图帧 `_meta`）。
 - 集成：`crates/preferz/tests/mcp.rs`（旧栈全流程、新栈 discover + `_meta` 校验、坏帧鲁棒、
-  代理桥与降级、`update` 端到端、`update` Chart/Frame 字段端到端）。
+  代理桥与降级、`update` 端到端、`update` Chart/Frame 字段端到端、`ops_registry_tools_end_to_end`、
+  `creation_ops_end_to_end`）。
 - 契约一旦变更，先改本文件再改代码与测试。
