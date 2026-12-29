@@ -2719,3 +2719,65 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **边界**：`viewport` 是会话态——演示模式激活期间视口由当前幻灯片驱动，改动要退出演示后才可见；
   `present` 不改文档、不刷新页序（幻灯片快照与 GUI 一致，进入时固化）；两者都未触发 S4
   （会话/文件类 `open`/`save`/`list`/`select` 仍未入注册表）；X3（剪贴板 / `select` 模式补全）为 X 批次剩余项。
+
+### MCP 剪贴板与选区补全 + S4 会话/文件命令入表（X3，2026-12-29，`dfa3236` / `527ebae`）
+
+> 契约先行 `dfa3236`（`specs/mcp-protocol.md` §3 / §5 / §6.2 / §7 / §7.6–§7.9），实现 `527ebae`；未 push。
+> 本批同时触发并完成 **S4**（`open` / `save` / `list` / `select` 迁入注册表）并合并 **V5**
+> （`select` 的 `additive` 入 schema；Pixmap `normalize` 已由 S2 独立 `normalize` op 提供，闭环 V5）。
+
+- **`copy` / `paste`（`ops/clipboard.rs`）**：
+  - `copy` 解析 `ids?`（缺省回退选区，复用 `targets` 空目标 / 不存在 id 校验），与 GUI 一致做容器 →
+    绑定文字单向展开，按 `(z, id)` 升序存快照；入缓冲前按源场景摘除**不完整组**的 `group_id`（缓冲跨
+    文档自包含，避免临时场景看不到组外成员导致部分组误判整组）。`read_only: false`，不改选区/文档/undo，
+    返回 `{copied}`（含连带绑定文字）。
+  - `paste` 支持成对可选 `x`/`y`（AABB 并集中心对齐到目标画布点，只给一个报错；省略则偏移 `(10, 10)`
+    画布 px，与 GUI 无指针回退一致）。快照装入临时 `Scene` 后调 `Scene::duplicate_items` 分配新 UUID 并
+    重映射集内 `container_id` / 端点绑定 / 整组 `group_id`（集外引用清空），副本 `z` 从当前 `scene.next_z`
+    连续分配置顶，直接 `session.push(AddItems)`（`preview_applied = false`）提交——**一条 undo 撤整批、
+    redo 恢复同一批 UUID**；成功后选区切到新副本。空缓冲 / 参数错均先报错不改场景。返回 `{pasted, ids}`。
+  - **宿主缓冲**：`OpsHost` 与 `RpcDoc` 新增 `clipboard_items` / `set_clipboard_items`（默认
+    `clipboard is not supported by this host`，blanket impl 透传 `RpcError`）。headless `CliDoc` 新增
+    `clipboard_items` 字段（跨 `open`/`new` 保留，不写 `.prz`），支持跨文件复制粘贴；GUI `GuiDoc` 直接
+    读写 `app.clipboard_items`，写缓冲复用从 `copy_selected` 抽出的 `PPreferZApp::store_copied_items`
+    （单张 Pixmap 同时写系统剪贴板可见像素、采样 CB1 令牌、FlashCopied 提示，`copy_selected` 行为不变）。
+    MCP `paste` 只针对内部画布元素缓冲（同步确定性）；外部系统剪贴板文件列表 / 位图后台导入 / 图表弹窗仍归 GUI `Ctrl+V`。
+- **`select` 补全（`ops/session.rs`，V5 合并）**：新增可选 `mode`（`replace` 默认 / `add` / `toggle` /
+  `remove` / `all` / `none`，大小写不敏感）；`additive: true` 未给 `mode` 时等价 `add`（与 `mode` 冲突报错，
+  非 bool 报错）；`mode` / `additive` / `ids` 全部写入 schema（`ids` 不再必填）。`replace`/`add`/`toggle`/
+  `remove` 要求 `ids`（缺省报 `missing 'ids' array`，不存在的 id 沿用旧 `select` 语义跳过，非法 UUID 在改
+  选区前报错）；`all`/`none` 禁止给非 null `ids`，`all` 调 `Scene::select_all()` 跳过绑定文字。返回
+  `{"selected": <操作后选区总数>}`。选区为会话态，不入 undo、不置脏；`select_all` / `deselect` 保留为
+  JSONL 便捷命令（不单独进 MCP 工具表）。schema 描述去掉旧的「全选先 list 再 select」绕行指引。
+- **S4 入表与错误码保留**：`open` / `save` / `list` / `select` 从 `dispatch.rs` 手写分支与 `tools.rs`
+  手写 schema 迁入 `ops/session.rs`（`open`/`save` 经 `OpsHost::open_path` / `save_path` 委托 `RpcDoc`
+  既有逻辑；`list` 摘要与全量输出原样搬迁且**保留 `read_only: true` / `readOnlyHint`**）。为让 `save`
+  入表后不丢 `code: "document_busy"` / `"document_changed"`，`OpSpec.execute` 返回类型改为
+  `Result<Value, RpcError>`：既有 24 个 `*_run` 的 `String` 错误在各 `specs()` 的 `execute` 包装闭包中
+  `.map_err(RpcError::from)` 统一转换（op 函数体零改动），`dispatch` op 分支直接透传 `RpcError`。
+  手写非注册表工具 11 → **7**（`delete` `new` `redo` `screenshot` `stats` `undo` `update`），ops 24 →
+  **30**，MCP 工具 **35 → 37**。
+- **GUI MCP 文档脏标记补齐**：`poll_mcp` 原先直接 `handle_message` 不经过 `push_cmd`，core 内
+  `session.push` 不会置 `app.dirty` 与 autosave 计时。给 `UndoStack` 加单调 `revision()`（push /
+  实际 undo / redo / clear 递增，免疫容量与字节预算淘汰造成的栈长不变），`poll_mcp` 非截图分支在
+  `open`/`new` 之外若 `revision` 变化则 `mark_dirty()` 并 `request_repaint()`；`viewport`/`select`/`copy`
+  等不置脏。
+- **计数与文案**：`tools.rs` / `mcp.rs` / `ops/tests.rs` 计数断言改为 7 + 30 = 37，注册表测试允许 `list`
+  只读与无参成功；README（中英）、CLI `--help` COMMANDS/NOTES、`gen_help_doc.rs` 同步并重新生成
+  `assets/help.prz` / `help-en.prz`；`update` 描述里过时的「v1 不支持 normalize/export」改为指向独立工具。
+- **测试与门禁**：core 新增 `select_modes_additive_and_v5_schema`（六模式、additive 兼容/冲突/类型、
+  all 跳过绑定文字、6 类错误不改选区、schema 断言、JSONL `select_all`/`deselect` 兼容）、
+  `session_ops_migrated_and_save_error_code_preserved`（四命令入表、`list` 只读/排序/全量/未知 id、
+  `busy_save` 的 JSONL `code` 与 MCP `isError` 文本含 `document_busy`）、`copy_paste_bound_text_placement_and_undo`
+  （空缓冲/单边坐标原子报错、绑定文字连带与 `container_id` 重映射、部分组摘除、x/y 定位、新 id 与 z 置顶、
+  一条 undo/redo、缓冲跨 session reset、整组重映射、空选区 copy 报错）；`tools.rs` 新增
+  `select_schema_exposes_mode_ids_and_additive` 并改 `has_thirty_seven_tools_unique_and_sorted`。GUI
+  `mcp_serve.rs` 新增 `gui_doc_copy_paste_end_to_end` 与 `poll_mcp_marks_dirty_on_history_change_only`
+  （含 `UndoStack::with_limits(1, 0)` 淘汰栈长不变仍置脏断言）。集成 `tests/mcp.rs` 新增
+  `clipboard_and_select_modes_end_to_end`（headless 跨 `new`/`open` 剪贴板保留、`select` 模式、
+  跨进程只读文档 `save` 经 MCP 返回 `code: "document_busy"`）。`cargo fmt --all --check` /
+  `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿
+  （**650 passed, 2 ignored**）。GUI 实窗复制粘贴观感与代理桥联动手感列入人工复验。
+- **边界**：`paste` 不导入外部系统剪贴板文件/位图/图表数据（GUI 交互专属）；`select` 不自动扩展编组、
+  显式 `ids` 精确选（与旧行为一致），`all` 跳过绑定文字；V4（绑定字段）与 C2（创建参数对齐字段表）仍为
+  该路线图剩余待办，S 迁移批次 S1–S4 至此全部完成。

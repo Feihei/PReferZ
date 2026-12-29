@@ -466,9 +466,10 @@ pub struct OpSpec {
 
 - 落位：省略 `x`/`y` 时偏移 `(10, 10)` 画布 px（与 GUI `paste_internal(None)` 无指针回退
   一致），避免与原件完全重叠；给了 `x`/`y` 时按缓冲内容包围盒中心整体平移到该点。
-- 副本生成：临时 `Scene` 装缓冲快照后调 `Scene::duplicate_items` —— 分配**新 UUID**，
-  复制集内的 `Text.container_id`、连线 `start_binding`/`end_binding`、`group_id`（仅当
-  整组成员都在集内）重映射到副本 id，集外引用清空；`duplicate_items` 全部结果一次性
+- 副本生成：`copy` 在入缓冲时按源场景剔除不完整组的 `group_id`（缓冲跨文档自包含，
+  避免临时场景看不到组外成员而把部分组误判成整组），随后临时 `Scene` 装缓冲快照后调
+  `Scene::duplicate_items` —— 分配**新 UUID**，复制集内的 `Text.container_id`、连线
+  `start_binding`/`end_binding`、整组 `group_id` 重映射到副本 id，集外引用清空；`duplicate_items` 全部结果一次性
   通过 `AddItems`（`preview_applied = false`，**不预先手动入场景**）经 `session.push`
   提交，副本 `z` 按原相对顺序从当前 `scene.next_z` 起连续分配（置顶且不丢层序），
   **一步 undo 撤掉整批、redo 恢复同一批副本**。
@@ -482,9 +483,10 @@ pub struct OpSpec {
 
 `poll_mcp` 既有路径调用 `handle_message` 后直接回包，core 内 `session.push` 不经过
 `PReferZApp::push_cmd`，导致经 MCP 成功执行的文档写操作（含新 `paste`）未置 `app.dirty`
-与 autosave debounce。X3 在 `poll_mcp` 非截图分支前后对比 `undo_stack.undo_len()`：
-成功响应且 `undo_len_after > undo_len_before`，或命令为 `undo` / `redo` 且响应
-`performed: true` 时补调 `self.mark_dirty()`（`open` / `new` 清栈或重置会话不会误中）；
+与 autosave debounce。X3 给 `UndoStack` 增加单调递增的 `revision()`（每次 push /
+实际执行的 undo / redo / clear 递增，不受容量或字节预算淘汰影响——栈长在淘汰时可能
+不变），`poll_mcp` 非截图分支前后对比 `undo_stack.revision()`：非 `open`/`new` 复位
+命令且 revision 变化时补调 `self.mark_dirty()` 并 `request_repaint()`；
 `viewport` / `present` / `select` / `copy` / `export` / `list` / `stats` 不置脏。
 
 ### 7.9 回归测试锚点（S2 / C1 / X1 / X2 / X3 / S4）
