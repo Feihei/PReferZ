@@ -1,7 +1,8 @@
 # MCP 服务端协议契约（2026-07-28 双栈）
 
 > 状态：现行契约（2026-12-29 复审立稿，M1–M4 已全部落地；同日增补 §6 通用 `update` 工具、
-> §7 操作注册表、§7.4 X1 `export` 导出工具、§7.5 X2 `viewport` / `present` 视口与演示控制）
+> §7 操作注册表、§7.4 X1 `export` 导出工具、§7.5 X2 `viewport` / `present` 视口与演示控制、
+> §7.6 S4 会话/文件命令入表与 `select` 补全（含 V5 `additive`）、§7.7 X3 `copy` / `paste` 剪贴板工具）
 > 依据：MCP 官方规范 `2026-07-28`（schema / basic/index / basic/versioning /
 > basic/transports/stdio / server/discover / server/tools / server/utilities/caching）
 > 代码锚点：`crates/preferz-core/src/rpc/mcp.rs`（协议核心，宿主无关）、
@@ -41,7 +42,7 @@
 | 方法 | 适用栈 | 行为 |
 |---|---|---|
 | `server/discover` | 现代专属 | 必须实现。缺现代 `_meta` → `-32602`。结果字段：`resultType:"complete"`、`supportedVersions:["2026-07-28"]`、`capabilities:{tools:{}}`、`instructions`、`ttlMs`、`cacheScope`；**无顶层 `serverInfo`**，身份在 `result._meta["io.modelcontextprotocol/serverInfo"]`（见 §4） |
-| `tools/list` | 两栈 | 35 工具按**字典序**确定性排列；结果带 `resultType`、`ttlMs`、`cacheScope`，以及统一的 `_meta.serverInfo` |
+| `tools/list` | 两栈 | 37 工具按**字典序**确定性排列；结果带 `resultType`、`ttlMs`、`cacheScope`，以及统一的 `_meta.serverInfo` |
 | `tools/call` | 两栈 | 未知工具 → JSON-RPC `-32602`（协议错误示例：`Unknown tool: <name>`）；缺 `name`/`arguments` 非对象 → `-32602`；参数错误与领域失败 → `isError:true` 的 result（会话不死）；成功 result 带 `content`（序列化 JSON 的 text block）+ `resultType:"complete"` + `_meta.serverInfo`，**不带** `ttlMs`/`cacheScope` |
 | `initialize` | 仅旧栈 | 现代 `_meta` 调用 → `-32601`（现代栈无握手）。旧栈版本协商集合：`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`；客户端报其他版本（**含 `2026-07-28`**）一律协商到 `2025-11-25`。回 `protocolVersion` / `capabilities` / `serverInfo`（旧栈契约顶层字段）/ `instructions`，另附带结果 `_meta.serverInfo` |
 | `ping` | 仅旧栈 | 现代 → `-32601`（已移除）；旧栈 → `{}` 外加结果 `_meta.serverInfo` |
@@ -72,13 +73,14 @@
 
 ## 5. 工具表与 schema 约定
 
-- 35 个工具（X2 后）：11 个手写非注册表工具（`delete` `list` `new` `open` `redo`
-  `save` `screenshot` `select` `stats` `undo` `update`）+ 24 个 ops 注册表工具——S2 的
-  11 个文档操作（`arrange` `crop` `flip` `frame_preset` `frame_renumber` `group` `move`
-  `normalize` `rotate` `scale` `z_order`）、S3 迁移的 6 个创建类（`add_chart`
-  `add_image` `add_item` `add_mermaid` `add_shape` `add_text`）、C1 新增的 4 个创建类
-  （`add_elbow` `add_freedraw` `add_line` `add_polygon`）、X1 新增的 `export`（§7.4）
-  与 X2 新增的 `present` / `viewport`（§7.5）；
+- 37 个工具（X3 / S4 后）：7 个手写非注册表工具（`delete` `new` `redo` `screenshot`
+  `stats` `undo` `update`）+ 30 个 ops 注册表工具——S2 的 11 个文档操作（`arrange` `crop`
+  `flip` `frame_preset` `frame_renumber` `group` `move` `normalize` `rotate` `scale`
+  `z_order`）、S3 迁移的 6 个创建类（`add_chart` `add_image` `add_item` `add_mermaid`
+  `add_shape` `add_text`）、C1 新增的 4 个创建类（`add_elbow` `add_freedraw` `add_line`
+  `add_polygon`）、X1 新增的 `export`（§7.4）、X2 新增的 `present` / `viewport`（§7.5）、
+  X3 触发 S4 迁入的 4 个会话/文件与选择命令（`list` `open` `save` `select`，§7.6）与
+  X3 新增的 2 个剪贴板命令（`copy` `paste`，§7.7）；
   合并后按名称字典序输出；`readOnlyHint` 只给只读工具，`destructiveHint` 只给 `delete`。
 - 工具 schema 必须与实际接受参数一致：`add_shape` 的 `inputSchema` 已声明实现接受的全部
   别名——`shape.enum = ["rectangle","rect","ellipse","circle","diamond"]`，
@@ -94,8 +96,9 @@
   静默丢弃（空串回包、不写协议帧）；版本错 / 缺现代 `_meta` 必填 / `id:null` 交回主路径回
   标准错误帧（`-32022` 带 `data`、`-32602`、`-32600`）；只有 `Precheck::Proceed` 的合法
   截图才入截图队列。headless 无渲染器，恒回结构化 `isError`。
-- `export`（X1，§7.4）不走截图两拍旁路：作为普通 ops 请求同步经 `handle_message` /
-  `GuiDoc::export_image` 执行（GUI 离屏渲染写文件）；headless 宿主返回结构化错误。
+- `export`（X1，§7.4）与 `copy` / `paste`（X3，§7.7）不走截图两拍旁路：作为普通 ops
+  请求同步经 `handle_message` / `dispatch` 执行；`export` 的 headless 宿主返回结构化错误，
+  `copy` / `paste` 在 headless 也可执行（使用文档宿主内存剪贴板缓冲）。
 - `viewport`（X2，§7.5）只改 `Session.viewport`（视图会话态，不入 undo、不改文档内容），
   两种模式都可执行；`present`（X2，§7.5）改 GUI 的 `AppMode`，经
   `RpcDoc::present_control` 交给 GUI 宿主，headless 返回结构化错误（与 `export` 同策略）。
@@ -190,12 +193,12 @@
   `SetTextStyle`、`EditTextContent`、`SetFreedrawStyle`、`SetPixmapStyle`、`SetChart`、
   `SetFrameNumber`、`SetFrameName`、`SetFrameSize`、`SetFrameFollowGlobal`、
   `ReorderItems`/`ReorderRelative`、`SetGroup` 装入一条 `MultiCommand`。
-- 仍明确未覆盖（后续批次见 `plan.md` §MCP 命令注册表迁移与操作补全）：Pixmap normalize
-  字段（V5）、端点绑定/边标签/容器绑定（V4）、视口/演示控制（X2）、Frame
-  `follow_global_ratio` 开关（V3 暂缓）。绘制类型的**创建**已由 C1 的 `add_line` /
-  `add_elbow` / `add_polygon` / `add_freedraw` 覆盖；`update` 仍不改 `points` 等内部几何，
-  创建参数与 `update` 字段表的全面对齐（样式/link）留给 C2。PNG/SVG 导出已由 §7.4 的
-  独立 `export` 工具覆盖（不进 `update`）。
+- 仍明确未覆盖（后续批次见 `plan.md` §MCP 命令注册表迁移与操作补全）：端点绑定/边标签/
+  容器绑定（V4）、Frame `follow_global_ratio` 开关（V3 暂缓）。绘制类型的**创建**已由 C1 的
+  `add_line` / `add_elbow` / `add_polygon` / `add_freedraw` 覆盖；`update` 仍不改 `points`
+  等内部几何，创建参数与 `update` 字段表的全面对齐（样式/link）留给 C2。Pixmap normalize、
+  PNG/SVG 导出与视口/演示控制分别由独立的 `normalize`（§7.2）、`export`（§7.4）、
+  `viewport` / `present`（§7.5）工具覆盖，不重复塞进 `update` 字段（V5 随 X3 闭环）。
 
 ## 7. 操作注册表 `ops` 与文档操作命令（S2，2026-12-29）
 
@@ -213,6 +216,9 @@ pub trait OpsHost {
     /// 导出选区/整画布为 PNG/SVG 文件（仅 `export` 需要；X1）。默认/headless 宿主报错，
     /// GUI 宿主经 `RpcDoc::export_image` 离屏渲染并写文件。
     fn export_image(&mut self, req: &ExportRequest) -> Result<ExportReply, String>;
+    // S4 / X3 起新增（均带默认实现，RpcDoc blanket impl 转发同名方法）：
+    // open_path / save_path -> Result<_, RpcError>（保留 document_busy 等 code）
+    // clipboard_items / set_clipboard_items -> Result<_, RpcError>（X3 copy/paste）
 }
 
 pub struct OpSpec {
@@ -221,11 +227,13 @@ pub struct OpSpec {
     pub input_schema: serde_json::Value,
     pub read_only: bool,
     pub destructive: bool,
-    pub execute: fn(&mut dyn OpsHost, &serde_json::Value) -> Result<serde_json::Value, String>,
+    // S4（X3）起错误类型由 String 改为 RpcError，以透传 document_busy / document_changed。
+    pub execute: fn(&mut dyn OpsHost, &serde_json::Value) -> Result<serde_json::Value, RpcError>,
 }
 // preferz_core::ops::{all, find, OpsHost}
-// rpc 层为所有 RpcDoc 提供 blanket impl（load_image / export_image 的 RpcError 取 message 文本），
-// CLI / GUI / 测试文档自动成为宿主；后续需要新宿主能力时给 trait 加带默认实现的方法。
+// rpc 层为所有 RpcDoc 提供 blanket impl（load_image / export_image 的 RpcError 取 message 文本；
+// open_path / save_path / clipboard_* 直接透传 RpcError），CLI / GUI / 测试文档自动成为宿主；
+// 后续需要新宿主能力时给 trait 加带默认实现的方法。
 // RpcDoc::export_image 带默认实现（返回 headless 结构化错误），GuiDoc 覆盖之。
 ```
 
@@ -255,9 +263,9 @@ pub struct OpSpec {
 | `frame_preset` | `ids?`、`preset` | `preset ∈ 16:9 / 16:10 / 4:3 / 3:2 / 1:1 / a4_portrait / a4_landscape`；仅作用于 Frame 目标（跳过其余；无 Frame 报错）。比例预设保持当前有效长边、中心锚定、scale 归 1；纸张预设固定像素（A4 按 96 DPI：794×1123 / 1123×794）；同时解除「跟随全局比例」（`follow_global=false`），与 GUI `apply_frame_preset` 同语义；整批 `SetFrameSize` + `SetFrameFollowGlobal` 一条 `MultiCommand`；无变化不入栈 | `{applied, preset}` |
 | `frame_renumber` | `ids?`、`number`（整数 ≥1，必填） | 目标必须恰好一个 Frame（否则报错）；与当前编号相同不入栈；否则走 `Scene::plan_frame_renumber` + `RenumberFrame`（编号冲突时其余画框顺移 +1，同 GUI 编号角标编辑） | `{renumbered, number, shifted}` |
 
-- 未在 S2 迁移：`delete`、创建类 `add_*`（S3/C1 已迁，见 §7.3）、会话/文件类
-  `open`/`save`/`list`/`select`（S4）、协议控制类 `undo`/`redo`/`ping`/`screenshot`
-  等（不迁移，见 `plan.md`）。
+- 未入注册表的其余工具：会话/文件类 `open`/`save`/`list`/`select` 已在 S4（X3）迁入
+  （见 §7.6）；`delete`、`new`、`stats` 与协议控制类 `undo`/`redo`/`ping`/`screenshot`
+  仍不迁移（见 `plan.md`）。
 - `update` 仍是多字段批量编辑的入口；独立 ops 是其对应能力的单一操作便捷入口（单参数、单条命令）。
 - Frame 参与 `rotate` / `scale`（几何缩放一致；成员归属不重算）。
 - 数值合法性：`angle`/`factor`/`dx`/`dy` 等非有限数报错；`factor <= 0` 报错。
@@ -371,7 +379,115 @@ pub struct OpSpec {
   PReferZ GUI first and call again through the proxy bridge`；GUI 的 `GuiDoc` 转发到
   `PReferZApp::present_control`（`present.rs`），与键盘 `F5` / PageUp/PageDown 同源。
 
-### 7.6 回归测试锚点（S2 / C1 / X1 / X2）
+### 7.6 S4：会话/文件与选择命令入表（X3 触发，含 V5 `select` 补全）
+
+> S4 把 `open` / `save` / `list` / `select` 从 `dispatch.rs` 手写分支与 `tools.rs` 手写
+> schema 迁入 `ops/session.rs`（`ops::all()` 24 → 28；手写工具 11 → 7，MCP 工具名集合
+> 在这一步不变）。为让 `save` 迁移后保留 `code: "document_busy"` / `"document_changed"`
+> 结构化错误码，`OpSpec::execute` 的错误类型由 `String` 统一改为 `crate::rpc::RpcError`
+> （`From<String>` / `From<&str>` 保证既有 op 内部 `Result<_, String>` 辅助函数用 `?`
+> 自动转换）；`dispatch` 命中 op 后直接透传该 `RpcError`，JSONL 失败响应与 MCP `isError`
+> 文本内容里的 `code` 字段均不丢失。
+
+- **宿主接口**：`OpsHost` 新增带默认实现的 `open_path` / `save_path`（返回
+  `Result<_, RpcError>`），`RpcDoc` blanket impl 直接转发 `RpcDoc::open_path` / `save_path`；
+  `open` / `save` 的执行委托宿主（GUI `GuiDoc` 与 headless `CliDoc` 的既有文件、写锁与
+  磁盘签名逻辑零改动），`list` / `select` 只读写 `Session` 直接执行。
+- **`open`**：参数 `path`（必填 string）；schema 与返回 `{path, items}` 不变，
+  `read_only: false`、`destructive: false`。
+- **`save`**：参数 `path`（可选 string；缺省/null 存当前文件，非 string 非 null 报错——
+  比旧手写 `opt_str` 静默忽略非字符串更严格）；返回 `{path}` 不变；写锁被占返回带
+  `code: "document_busy"` 的错误，磁盘被外部改动返回 `code: "document_changed"`。
+- **`list`**：参数 `ids?`、`full?`（默认 false），返回 `{items}`（z 降序；`ids` 含不存在的
+  id 报 `no item with id <uuid>`）不变；**`read_only: true`**（保留原 MCP `readOnlyHint`），
+  `destructive: false`。空参数 `{}` 是合法调用。
+- **`select`**（迁移 + 模式补全 + V5 `additive` 入 schema）：选区是会话态，**不入 undo、
+  不置脏**；`read_only: false`、`destructive: false`（与旧手写一致）。返回
+  `{"selected": <操作后的选区总数>}`（统一为 `scene.selection.len()`，与旧 `select_all`
+  一致；非 additive 路径与旧返回值完全相同）。
+  - `mode`（可选，大小写不敏感）：`replace`（默认；若未给 `mode` 而 `additive: true`
+    则等价 `add`）/ `add` / `toggle` / `remove` / `all` / `none`。
+  - `ids`：`replace` / `add` / `toggle` / `remove` **必填**数组（缺省/null 报
+    `missing 'ids' array`；非法 UUID 在改选区前整体报错）；`all` / `none` **不得给**
+    `ids`（非 null 的 `ids` 报错 `field 'ids' does not apply to mode '<mode>'`）。
+    显式列表里的**不存在 id 沿用旧 `select` 语义跳过**（不报错），只操作场景内存活项。
+  - 各模式语义：`replace` 先清空再选中 `ids`（`ids: []` = 全不选，向后兼容）；`add`
+    保留原选区追加；`toggle` 翻转各目标选中态；`remove` 从选区移除 `ids`；`all` 清空后
+    调 `Scene::select_all()`（**绑定文字不参与**，同 Ctrl+A）；`none` 清空选区。
+    不自动扩展编组成员（与旧 `select` 按 id 精确选一致）。
+  - `additive`（可选 bool）：V5 合并入 schema；非 bool 非 null 报错。若同时显式给了
+    `mode`（非 null）且 `additive: true` 与 `mode` 不为 `add` 冲突 → 报
+    `'additive' conflicts with 'mode'`；`additive: false` 仅作显式默认，不改 `mode`。
+- **JSONL 兼容**：`{"cmd":"select_all"}` 与 `{"cmd":"deselect"}` 保留在 `dispatch` 作
+  JSONL 便捷命令（返回 `{selected}`），仍**不**单独暴露为 MCP 工具（MCP 用
+  `select` 的 `mode: "all"` / `"none"`）。`tools.rs` 描述同步去掉「全选要先 list 再 select」
+  的旧绕行指引。
+- **注册表通用测试调整**：`ops/tests.rs` 的注册表契约测试允许 `read_only: true` 的 op
+  （当前仅 `list`），且 `list` 无参调用返回成功（其余 op 无参调用仍须报参数/目标错误）。
+
+### 7.7 `copy` / `paste`：画布元素剪贴板（X3，2026-12-29）
+
+> 目标：让 agent 能复制/粘贴画布上的已有元素（含跨 `.prz` 文档的粘贴：headless REPL 内、
+> 或同一 GUI 窗口打开新文件后）。两者都进 ops 注册表（`ops/clipboard.rs`，`ops::all()`
+> 28 → 30；MCP 工具总数 35 → **37**）。粘贴只针对**内部画布元素缓冲**（同步、确定性、
+> 一条 undo）；系统剪贴板的外部图片文件列表 / 位图后台导入 / 两列数值转图表弹窗仍属于
+> GUI 交互式 `Ctrl+V`，不在 MCP `paste` 内触发。
+
+- **缓冲归属与宿主接口**：内部缓冲是宿主级状态（GUI 用既有 `PReferZApp.clipboard_items`，
+  headless `CliDoc` 新增 `clipboard_items: Vec<Item>` 字段；跨 `open` / `new` 保留，
+  支持跨文档复制粘贴；不写入 `.prz`）。`OpsHost` 新增带默认实现的
+  `clipboard_items()` / `set_clipboard_items(items)`（返回 `Result<_, RpcError>`，默认报
+  `clipboard is not supported by this host`）；`RpcDoc` 同名默认方法 + blanket impl 转发。
+  `CliDoc` 与 core `TestDoc` 用内存 `Vec<Item>` 实现（headless 完整可用）；`GuiDoc`
+  写缓冲复用抽出的 `PReferZApp::store_copied_items(items)`（原 `copy_selected` 的写缓冲 +
+  单张 Pixmap 可见像素写系统剪贴板 + 采样 CB1 令牌 + flash 逻辑，`copy_selected` 改为
+  收集后调用它，GUI 快捷键行为不变），读缓冲克隆 `app.clipboard_items`。
+
+#### `copy`
+
+| 参数 | 类型/取值 | 语义 |
+|---|---|---|
+| `ids` | [uuid]（可选） | 目标 id；缺省/null 回退当前选区。解析规则同 §7.1 `targets`：显式 `[]` 或空选区报错；重复 id 去重；任一显式 id 不存在报 `no item with id <uuid>` |
+
+- 联动与排序：与 GUI `copy_selected` 一致做**容器 → 绑定文字**单向展开（复制封闭形状
+  连带其绑定文字；画框不连带成员），按原 `z` 升序（同 z 按 id）排序快照；快照保存原位置、
+  原 id 与原属性（`Item` 克隆共享 Pixmap 的 `texture_id` 资产引用，不复制像素字节）。
+- 写缓冲：调用 `host.set_clipboard_items(items)`。GUI 宿主在单张 Pixmap 时同时把可见
+  区域像素写入系统剪贴板（可粘到外部程序），并更新 `clipboard_token_at_copy`；headless
+  只写内存缓冲。**不改选区、不改文档、不入 undo**；`read_only: false`、`destructive: false`。
+- 返回 `{"copied": N}`（`N` = 实际入缓冲的快照数，含连带绑定文字）。
+- GUI 宿主写入后触发 `ctx.request_repaint()` 让 flash 及时显示（`copy` 本身不改画布内容）。
+
+#### `paste`
+
+| 参数 | 类型/取值 | 语义 |
+|---|---|---|
+| `x` / `y` | number（可选，须**成对给出**） | 目标锚点（画布坐标）：粘贴内容 AABB 并集中心对齐到 `(x, y)`；只给一个报 `fields 'x' and 'y' must be given together`；非有限数报错 |
+
+- 落位：省略 `x`/`y` 时偏移 `(10, 10)` 画布 px（与 GUI `paste_internal(None)` 无指针回退
+  一致），避免与原件完全重叠；给了 `x`/`y` 时按缓冲内容包围盒中心整体平移到该点。
+- 副本生成：临时 `Scene` 装缓冲快照后调 `Scene::duplicate_items` —— 分配**新 UUID**，
+  复制集内的 `Text.container_id`、连线 `start_binding`/`end_binding`、`group_id`（仅当
+  整组成员都在集内）重映射到副本 id，集外引用清空；`duplicate_items` 全部结果一次性
+  通过 `AddItems`（`preview_applied = false`，**不预先手动入场景**）经 `session.push`
+  提交，副本 `z` 按原相对顺序从当前 `scene.next_z` 起连续分配（置顶且不丢层序），
+  **一步 undo 撤掉整批、redo 恢复同一批副本**。
+- 选区：粘贴成功后清空选区并选中全部新副本（同 GUI 粘贴）。
+- 校验与空缓冲：先解析校验 `x`/`y` 并读取缓冲，缓冲为空报
+  `clipboard is empty (copy items first)` —— 任一失败不改场景、不改选区、不入 undo。
+- 返回 `{"pasted": N, "ids": ["<新uuid>", ...]}`；`read_only: false`、`destructive: false`。
+  Pixmap 副本沿用原 `texture_id`，保存时由现有 `live_textures` / 字节缓存机制正常写盘。
+
+### 7.8 GUI MCP 文档脏标记补齐（X3 顺带修复）
+
+`poll_mcp` 既有路径调用 `handle_message` 后直接回包，core 内 `session.push` 不经过
+`PReferZApp::push_cmd`，导致经 MCP 成功执行的文档写操作（含新 `paste`）未置 `app.dirty`
+与 autosave debounce。X3 在 `poll_mcp` 非截图分支前后对比 `undo_stack.undo_len()`：
+成功响应且 `undo_len_after > undo_len_before`，或命令为 `undo` / `redo` 且响应
+`performed: true` 时补调 `self.mark_dirty()`（`open` / `new` 清栈或重置会话不会误中）；
+`viewport` / `present` / `select` / `copy` / `export` / `list` / `stats` 不置脏。
+
+### 7.9 回归测试锚点（S2 / C1 / X1 / X2 / X3 / S4）
 
 - `ops` 单测：注册表名称唯一且字典序、每个 op 的 schema 为 object 且 `description` 非空、
   `dispatch` 能命中每个 op 名；各 op 行为（含 `ids` 回退选区、去重、缺失 id 报错、
@@ -391,6 +507,14 @@ pub struct OpSpec {
   `present_control_start_exit_navigate_and_status`（无画框报错、start/next/prev/goto/status
   页码语义、退出后视口还原）；集成 `tests/mcp.rs` 的 `viewport_tool_controls_session_view`
   与 `present_headless_reports_structured_error`。
+- X3 / S4 锚点：`ops/tests.rs` 的 `select_modes_additive_and_v5_schema`（六种 mode、
+  additive 兼容与冲突、all 跳过绑定文字、未知 id 跳过、非法参数不改选区、返回最终选区
+  总数、schema 声明 `mode`/`ids`/`additive`）与 `session_ops_migrated_and_save_error_code_preserved`
+  （open/save/list/select 命中 ops 表、list 只读与摘要、宿主 busy 错误经 `dispatch` 后
+  JSONL 响应保留 `code`）、`copy_paste_bound_text_placement_and_undo`（容器连带绑定文字、
+  成对 `x`/`y` 定位与默认 +10 偏移、新 id/组/端点绑定重映射、z 置顶、单条 undo 回滚与
+  redo、空缓冲与单边坐标错误不改文档）；schema↔实现断言 `ops` 30 个 + 手写 7 个 =
+  37 个工具，`list` 的 `readOnlyHint` 为 true；`select` schema 覆盖 `mode`/`ids`/`additive`。
 
 ## 8. 回归测试锚点
 
@@ -409,9 +533,11 @@ pub struct OpSpec {
   通知静默、版本错 `-32022` 带 data、缺 `clientCapabilities` `-32602`、`id:null` `-32600`、
   合法现代/旧栈截图入队）与 `screenshot_frames_are_valid_mcp_results`（截图帧 `_meta`）；
   `export_dialog.rs` 的导出图像单测（PNG 解码、SVG 文本、透明/主题底、失败不写文件）；
-  `mcp_serve.rs` 的 GuiDoc `export` 端到端（经 `tools/call` 写文件）。
+  `mcp_serve.rs` 的 GuiDoc `export` 端到端（经 `tools/call` 写文件）与 GuiDoc `copy`/`paste`
+  端到端、`poll_mcp` 文档写置脏而 `viewport`/`select` 不置脏。
 - 集成：`crates/preferz/tests/mcp.rs`（旧栈全流程、新栈 discover + `_meta` 校验、坏帧鲁棒、
   代理桥与降级、`update` 端到端、`update` Chart/Frame 字段端到端、`ops_registry_tools_end_to_end`、
   `creation_ops_end_to_end`、`export_headless_reports_structured_error`、`viewport_tool_controls_session_view`、
-  `present_headless_reports_structured_error`）。
+  `present_headless_reports_structured_error`、`clipboard_and_select_modes_end_to_end` 与
+  headless `save` 冲突错误码透传）。
 - 契约一旦变更，先改本文件再改代码与测试。
