@@ -4,7 +4,8 @@
 > 依据：MCP 官方规范 `2026-07-28`（schema / basic/index / basic/versioning /
 > basic/transports/stdio / server/discover / server/tools / server/utilities/caching）
 > 代码锚点：`crates/preferz-core/src/rpc/mcp.rs`（协议核心，宿主无关）、
-> `crates/preferz-core/src/rpc/tools.rs`（19 工具 schema）、
+> `crates/preferz-core/src/rpc/tools.rs`（手写工具表 + `ops` 注册表合并）、
+> `crates/preferz-core/src/ops/`（操作注册表：schema 与执行同源）、
 > `crates/preferz-core/src/rpc/update.rs`（通用属性更新命令）、
 > `crates/preferz/src/cli/mcp.rs`（headless stdio / 代理桥分帧）、
 > `crates/preferz/src/preferz_app/mcp_serve.rs`（GUI 侧连接与截图拦截）
@@ -39,7 +40,7 @@
 | 方法 | 适用栈 | 行为 |
 |---|---|---|
 | `server/discover` | 现代专属 | 必须实现。缺现代 `_meta` → `-32602`。结果字段：`resultType:"complete"`、`supportedVersions:["2026-07-28"]`、`capabilities:{tools:{}}`、`instructions`、`ttlMs`、`cacheScope`；**无顶层 `serverInfo`**，身份在 `result._meta["io.modelcontextprotocol/serverInfo"]`（见 §4） |
-| `tools/list` | 两栈 | 19 工具按**字典序**确定性排列；结果带 `resultType`、`ttlMs`、`cacheScope`，以及统一的 `_meta.serverInfo` |
+| `tools/list` | 两栈 | 32 工具按**字典序**确定性排列；结果带 `resultType`、`ttlMs`、`cacheScope`，以及统一的 `_meta.serverInfo` |
 | `tools/call` | 两栈 | 未知工具 → JSON-RPC `-32602`（协议错误示例：`Unknown tool: <name>`）；缺 `name`/`arguments` 非对象 → `-32602`；参数错误与领域失败 → `isError:true` 的 result（会话不死）；成功 result 带 `content`（序列化 JSON 的 text block）+ `resultType:"complete"` + `_meta.serverInfo`，**不带** `ttlMs`/`cacheScope` |
 | `initialize` | 仅旧栈 | 现代 `_meta` 调用 → `-32601`（现代栈无握手）。旧栈版本协商集合：`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`；客户端报其他版本（**含 `2026-07-28`**）一律协商到 `2025-11-25`。回 `protocolVersion` / `capabilities` / `serverInfo`（旧栈契约顶层字段）/ `instructions`，另附带结果 `_meta.serverInfo` |
 | `ping` | 仅旧栈 | 现代 → `-32601`（已移除）；旧栈 → `{}` 外加结果 `_meta.serverInfo` |
@@ -70,12 +71,13 @@
 
 ## 5. 工具表与 schema 约定
 
-- 28 个工具（S2 后）：17 个手写非注册表工具（`add_chart` `add_image` `add_item`
-  `add_mermaid` `add_shape` `add_text` `delete` `list` `new` `open` `redo` `save`
-  `screenshot` `select` `stats` `undo` `update`）+ 11 个 ops 注册表工具（`arrange`
-  `crop` `flip` `frame_preset` `frame_renumber` `group` `move` `normalize` `rotate`
-  `scale` `z_order`），合并后按名称字典序输出；`readOnlyHint` 只给只读工具，
-  `destructiveHint` 只给 `delete`。
+- 32 个工具（C1 / S3 后）：11 个手写非注册表工具（`delete` `list` `new` `open` `redo`
+  `save` `screenshot` `select` `stats` `undo` `update`）+ 21 个 ops 注册表工具——S2 的
+  11 个文档操作（`arrange` `crop` `flip` `frame_preset` `frame_renumber` `group` `move`
+  `normalize` `rotate` `scale` `z_order`）、S3 迁移的 6 个创建类（`add_chart`
+  `add_image` `add_item` `add_mermaid` `add_shape` `add_text`）与 C1 新增的 4 个创建类
+  （`add_elbow` `add_freedraw` `add_line` `add_polygon`）；合并后按名称字典序输出；
+  `readOnlyHint` 只给只读工具，`destructiveHint` 只给 `delete`。
 - 工具 schema 必须与实际接受参数一致：`add_shape` 的 `inputSchema` 已声明实现接受的全部
   别名——`shape.enum = ["rectangle","rect","ellipse","circle","diamond"]`，
   `width`/`height` 作为显式属性声明，`required: ["shape"]` + `anyOf` 要求
@@ -182,8 +184,10 @@
   `SetFrameNumber`、`SetFrameName`、`SetFrameSize`、`SetFrameFollowGlobal`、
   `ReorderItems`/`ReorderRelative`、`SetGroup` 装入一条 `MultiCommand`。
 - 仍明确未覆盖（后续批次见 `plan.md` §MCP 命令注册表迁移与操作补全）：Pixmap normalize
-  字段（V5）、端点绑定/边标签/容器绑定（V4）、新增绘制类型 line/elbow/polygon/freedraw（C1）、
-  PNG/SVG 导出与视口/演示控制（X1/X2）、Frame `follow_global_ratio` 开关（V3 暂缓）。
+  字段（V5）、端点绑定/边标签/容器绑定（V4）、PNG/SVG 导出与视口/演示控制（X1/X2）、
+  Frame `follow_global_ratio` 开关（V3 暂缓）。绘制类型的**创建**已由 C1 的 `add_line` /
+  `add_elbow` / `add_polygon` / `add_freedraw` 覆盖；`update` 仍不改 `points` 等内部几何，
+  创建参数与 `update` 字段表的全面对齐（样式/link）留给 C2。
 
 ## 7. 操作注册表 `ops` 与文档操作命令（S2，2026-12-29）
 
@@ -194,15 +198,23 @@
 > 核心 `Command` 仍是撤销原语；GUI 的拖拽预览/模态 UI 不进注册表。
 
 ```rust
+pub trait OpsHost {
+    fn session(&mut self) -> &mut Session;
+    /// 宿主解码图片资产（仅创建类 `add_image` 需要；headless/测试宿主各自实现）
+    fn load_image(&mut self, path: &std::path::Path) -> Result<RpcImage, String>;
+}
+
 pub struct OpSpec {
     pub name: &'static str,
     pub description: &'static str,
     pub input_schema: serde_json::Value,
     pub read_only: bool,
     pub destructive: bool,
-    pub execute: fn(&mut Session, &serde_json::Value) -> Result<serde_json::Value, String>,
+    pub execute: fn(&mut dyn OpsHost, &serde_json::Value) -> Result<serde_json::Value, String>,
 }
-// preferz_core::ops::{all, find}
+// preferz_core::ops::{all, find, OpsHost}
+// rpc 层为所有 RpcDoc 提供 blanket impl（load_image 的 RpcError 取 message 文本），
+// CLI / GUI / 测试文档自动成为宿主；后续需要新宿主能力时给 trait 加带默认实现的方法。
 ```
 
 ### 7.1 通用规则
@@ -231,20 +243,47 @@ pub struct OpSpec {
 | `frame_preset` | `ids?`、`preset` | `preset ∈ 16:9 / 16:10 / 4:3 / 3:2 / 1:1 / a4_portrait / a4_landscape`；仅作用于 Frame 目标（跳过其余；无 Frame 报错）。比例预设保持当前有效长边、中心锚定、scale 归 1；纸张预设固定像素（A4 按 96 DPI：794×1123 / 1123×794）；同时解除「跟随全局比例」（`follow_global=false`），与 GUI `apply_frame_preset` 同语义；整批 `SetFrameSize` + `SetFrameFollowGlobal` 一条 `MultiCommand`；无变化不入栈 | `{applied, preset}` |
 | `frame_renumber` | `ids?`、`number`（整数 ≥1，必填） | 目标必须恰好一个 Frame（否则报错）；与当前编号相同不入栈；否则走 `Scene::plan_frame_renumber` + `RenumberFrame`（编号冲突时其余画框顺移 +1，同 GUI 编号角标编辑） | `{renumbered, number, shifted}` |
 
-- 未在本批迁移：`delete`、创建类 `add_*`（S3/C1）、会话/文件类 `open`/`save`/`list`/`select`（S4）、协议控制类
-  `undo`/`redo`/`ping`/`screenshot` 等（不迁移，见 `plan.md`）。
+- 未在 S2 迁移：`delete`、创建类 `add_*`（S3/C1 已迁，见 §7.3）、会话/文件类
+  `open`/`save`/`list`/`select`（S4）、协议控制类 `undo`/`redo`/`ping`/`screenshot`
+  等（不迁移，见 `plan.md`）。
 - `update` 仍是多字段批量编辑的入口；独立 ops 是其对应能力的单一操作便捷入口（单参数、单条命令）。
 - Frame 参与 `rotate` / `scale`（几何缩放一致；成员归属不重算）。
 - 数值合法性：`angle`/`factor`/`dx`/`dy` 等非有限数报错；`factor <= 0` 报错。
 
-### 7.3 回归测试锚点（S2）
+### 7.3 创建类操作（C1 + S3，2026-12-29）
+
+> S3：旧手写创建命令 `add_shape` / `add_text` / `add_item` / `add_mermaid` / `add_chart` /
+> `add_image` 的 handler 与 schema 原样迁入 `ops/create.rs`（仍留在手写层只会造成
+> schema 与实现双写，M4 的 `rect`/`circle` 漂移即先例）；行为、参数与返回不变。
+> `add_image` 通过 `OpsHost::load_image` 调宿主解码（core 保持零 fileio 依赖）。
+> C1：新增 4 个创建类 op（共享参数校验/归一化辅助，点列均以**画布坐标**传入）。
+
+| op | 参数 | 语义 | 返回 |
+|---|---|---|---|
+| `add_line` | `points`（必填，≥2 组 `[x,y]`）、`closed?`（默认 false；true 需 ≥3 点）、`curve_type?`（`straight\|curved`）、`start_arrow?`/`end_arrow?`（`arrow\|triangle\|triangle_outline\|dot` 或 null；缺省无箭头）、`stroke?`、`stroke_width?`、`fill?`（仅 `closed=true` 可用） | 创建 `ShapeType::Polyline`：点归一化为 AABB 局部坐标、`transform.pos` = AABB 左上角、`base_size` = AABB 宽高（同 GUI 约定）；`fill` 显式给色 → `fill_follow_stroke=false`；开放线给 `fill` 报错、闭合线箭头按状保留但无视觉意义 | `{id}` |
+| `add_polygon` | `points`（必填，≥3 组）、`curve_type?`、`stroke?`、`stroke_width?`、`fill?` | 闭合多边形（`ShapeType::Polyline` + `closed=true`），归一化/样式同 `add_line`；不接受箭头参数 | `{id}` |
+| `add_elbow` | `points`（必填，恰好 2 组）、`start_arrow?`、`end_arrow?`（缺省 `"arrow"`，null 移除）、`stroke?`、`stroke_width?`、`roundness?`（0..1） | 正交连接器 `ShapeType::Elbow`（点归一化同上；路由由 `elbow_route` 从端点推导）；默认终点箭头与 GUI 箭头工具一致 | `{id}` |
+| `add_freedraw` | `points`（必填，≥2 组）、`pressures?`（与 `points` 等长，每项 ∈ (0,1]）、`stroke_width?`（>0，默认 4.0）、`color?` | 徒手墨迹 `ItemKind::Freedraw`：`points` 为画布坐标（同 `Item::new_freedraw` 归一化）；`pressures` 缺省全 1.0；不做额外 Catmull-Rom 重采样（输入点列即中心线） | `{id}` |
+
+- 通用校验：`points` 必须是 `[x, y]` 有限数字对；全点重合报错 `'points' must not all be
+  identical`；`stroke`/`color`/`fill` 走 `props::parse_color`；`stroke_width` 非正/非有限
+  报错；先全部校验再 `AddItem`（单条 undo），失败不改文档。
+- 本批不接受的字段（`sloppiness` / `fill_style` / `link` 等）留给 C2「创建参数与 `update`
+  字段对齐」；与既有创建命令一致，未识别键被忽略。
+- 工具数：28 → **32**（手写 17 → 11，ops 11 → 21）。
+
+### 7.4 回归测试锚点（S2 / C1）
 
 - `ops` 单测：注册表名称唯一且字典序、每个 op 的 schema 为 object 且 `description` 非空、
   `dispatch` 能命中每个 op 名；各 op 行为（含 `ids` 回退选区、去重、缺失 id 报错、
-  混选跳过、全不适用报错、单条 undo 回滚、无变化不入栈、错误不改文档）。
+  混选跳过、全不适用报错、单条 undo 回滚、无变化不入栈、错误不改文档）；
+  `add_shape` / `add_text` / `add_item` / `add_mermaid` / `add_chart` / `add_image` 迁移后
+  行为不变；`add_line` / `add_polygon` / `add_elbow` / `add_freedraw` 的点列归一化、
+  样式与参数校验（点数下限、闭合线 `fill`、箭头枚举、`pressures` 长度/范围）。
 - schema↔实现一致性：`tools.rs` 遍历 ops 生成工具，断言 `tools/list` 含全部注册表 op 且
-  与 `ops::all()` 一一对应。
-- 集成 `crates/preferz/tests/mcp.rs`：新 op 经 `tools/call` 端到端（至少 `rotate`/`crop`/`z_order`）。
+  与 `ops::all()` 一一对应；`add_shape` schema 枚举/别名与实现一致。
+- 集成 `crates/preferz/tests/mcp.rs`：新 op 经 `tools/call` 端到端（至少 `rotate`/`crop`/`z_order`，
+  以及创建类 `add_line`/`add_freedraw` 等）。
 
 ## 8. 回归测试锚点
 
