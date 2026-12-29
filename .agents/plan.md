@@ -295,6 +295,36 @@
 
 ---
 
+## MCP 协议合规修复（M 批次，2026-12-29 复审立项）
+
+> 背景：`fc80f4b` 补齐了 `server/discover` 的 `DiscoverResult` 必填字段（rmcp 3.2.0 /
+> 豆包桌面连接器可反序列化）。随后对照 MCP **2026-07-28** 官方 schema 与
+> basic/versioning、stdio、server/tools、server/discover、server/utilities/caching
+> 逐条复审，仍有下列不兼容/缺口。**规范契约落 [`specs/mcp-protocol.md`](specs/mcp-protocol.md)**；
+> 本批不再新增 ADR（仅对齐外部标准，无内部架构分叉；ADR 与 specs 职责不同不合并目录：
+> ADR 记「为何这样选 + 备选否决」，specs 记「现行契约」）。
+
+| # | 级别 | 问题与证据 | 修复（倾向） |
+|---|---|---|---|
+| M1a | P1 | `-32022` 缺必填 `error.data {supported, requested}`：`rpc/mcp.rs` 版本校验分支 + `error_response` 只写 code/message | `-32022` 带 `data: {supported: ["2026-07-28"], requested: "<客户端版本>"}`；单测/集成断言 data |
+| M1b | P1 | 未知工具回 `isError:true` result（`tools_call` 全量转 isError），规范归协议错误 `-32602`（Tools → Error Handling） | `tools_call` 先按 `tools()` 表校验工具名，未知 → `-32602`；参数/领域错误维持 `isError`；更新 `tools_list` 相关断言 |
+| M1c | P2 | 现代请求 `_meta` 必填字段不校验：只查 `protocolVersion`，缺 `clientCapabilities` 仍放行；`_meta` 只有 `clientInfo`/`clientCapabilities` 而无 `protocolVersion` 静默落旧栈；`server/discover` 收 `params:{}` 也放行 | 按 `specs/mcp-protocol.md` §2 判定表实现：现代栈缺 `clientCapabilities`（或非对象）→ `-32602`；半现代 `_meta`（含 `io.modelcontextprotocol/*` 却无版本）→ `-32602`；`server/discover` 必须带现代 `_meta`；完全无 `_meta` 仍走旧栈兼容；`id: null` → `-32600` |
+| M1d | P3 | `LEGACY_KNOWN_VERSIONS` 含 `2026-07-28`，旧 `initialize` 会回显现代版本；`initialize` 带现代 `_meta` 仍按握手应答 | 旧栈协商集合去掉 `2026-07-28`（回落 `2025-11-25`）；现代 `_meta` 的 `initialize` → `-32601` |
+| M2 | P2 | `serverInfo` 位置不合规：discover 放顶层（非 `DiscoverResult` 字段）；所有结果 `_meta["io.modelcontextprotocol/serverInfo"]` 缺失（SHOULD） | 统一给结果附 `_meta.serverInfo`；discover 的顶层 `serverInfo` 先核实 rmcp 3.2.0 是否依赖再迁移/移除；截图帧同步 |
+| M3 | P2 | GUI screenshot 拦截（`mcp_serve.rs::parse_screenshot_intent`/`poll_mcp`）绕过现代 `_meta` 版本校验与通知判断：错误版本仍成功、无 `id` 的 `tools/call screenshot` 会回 `id:null` 帧 | 拦截前复用 `_meta` 校验（版本错回 `-32022` 带 data）；无 `id`/通知直接交回 `handle_message` 静默丢弃 |
+| M4 | P3 | 工具 schema 一致性：`add_shape` 的 `inputSchema.enum` 只有 rectangle/ellipse/diamond，但描述/实现/测试都用 `rect`/`circle` 别名，描述还提未声明的 `width`/`height` | 别名进 `inputSchema`（`enum` 补别名、属性补 `width`/`height` 或在描述收敛），统一测试用词 |
+
+### 分批实施（每批独立 commit，文档 commit 先行）
+
+- [ ] **M1 协议核心修复**（`fix(mcp)`）：M1a `-32022` data + M1b 未知工具 `-32602` + M1c 现代 `_meta` 校验/`discover` 必带/`id:null` + M1d 旧栈协商集合与 `initialize` 分流；同步 `rpc/mcp.rs` 单测与 `tests/mcp.rs` 集成测试（新栈请求补 `clientCapabilities`）。
+- [ ] **M2 结果元信息**（`fix(mcp)`）：`_meta.serverInfo` 统一附加 + discover `serverInfo` 迁移评估。
+- [ ] **M3 GUI 截图拦截校验**（`fix(mcp)`）：版本校验前移 + 通知跳过；补 GUI 侧单测。
+- [ ] **M4 工具 schema 一致性**（`fix(mcp)`）：`add_shape` schema 与描述/实现对齐。
+
+验收：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；M1 无 GUI 改动，以单测/集成测试为准（可选 rmcp/豆包连接器冒烟）。
+
+---
+
 ## 远期 / 未决
 
 > 详细记录在本地 `.issues/issues.md`（gitignore 排除、不入库）。
