@@ -379,6 +379,7 @@
 | 属性语义收口 | ✅ | `febfea0`：GUI 属性栏接入 `props` 共享规则（可填充判定 / 显式填色与文字色 / 描边色联动）；保留预览直改框架 |
 | S1 字段补全 + GUI 接入（V1 + S1-G） | ✅ | `4610157`（spec）+ `e055602`（core 字段）+ `febfea0`（GUI）：`update` 字段 23 → 29，验证 603 passed, 2 ignored |
 | S2 ops 注册表骨架 | ✅ | `b175820`（spec）+ `eee5376`（实现）：`preferz-core/src/ops/` 11 个操作，MCP 工具 19 → 28（622 passed, 2 ignored） |
+| V2 / V3 属性补全：Chart 数据样式 + Frame 名称尺寸 | ✅ | `04ad138`（spec）+ `b01f161`（实现）：`update` 字段 29 → 35（627 passed, 2 ignored） |
 
 ### S 批次：注册表迁移节奏（判断标准：该命令族马上要改 + 参数为平铺 JSON/无交互态/对应一条 undo + 已有三层测试兜底）
 
@@ -397,8 +398,8 @@ GUI 拖拽预览/缩放等瞬时交互；模态 UI（设置、导出对话框、
 | 子批 | 字段 / 能力 | 依赖 | 状态 |
 |---|---|---|---|
 | **V1** | `x` `y`（未旋转外框左上角，Excalidraw 语义）、`rotation`（绝对角度，度，绕视觉中心）、`flip_h` `flip_v`（绝对布尔，Text 不适用）；Pixmap `crop`（原图像素坐标 `{x,y,width,height}` \| null，越界报错，保持裁剪区原位） | 复用 `TransformItem`（`preview_applied=false`）与 `CropItems`（crop + transform 合并一条命令）；`Item` 新增 `canvas_center` / `unrotated_top_left` / `transform_with_rotation` / `transform_with_top_left`；绑定文字（`Scene::is_bound_text`）不参与几何字段；`list` 摘要 `x`/`y` 同义并新增 `rotation` 度 | ✅ `4610157` / `e055602` |
-| **V2** | Chart：`chart_type` / `labels` / `values` / 颜色 / 描边 / 抖动 | 新增 `SetChart` 类命令（图表目前建后不可改，GUI 也无属性面板） | ⏳ |
-| **V3** | Frame：`name` / `width` / `height`；`follow_global_ratio` 暂缓 | 新增 `SetFrameName`（`Item::set_frame_name` 已有）、`SetFrameSize`（需定锚点语义：左上或中心；GUI 预设为中心锚定）；`follow_global_ratio` 需 `RpcDoc` 暴露全局比例 | ⏳ |
+| **V2** | Chart：`chart_type` / `labels` / `values` / 颜色 / 描边 / 抖动 | 新增 `SetChart` 类命令（图表目前建后不可改，GUI 也无属性面板） | ✅ `04ad138` / `b01f161`：字段落地 + `color`/`stroke_width`/`sloppiness` 扩至 Chart；`SetChart` 快照（不动 `seed`）；最终数据等长 ≥1 校验 |
+| **V3** | Frame：`name` / `width` / `height`；`follow_global_ratio` 暂缓 | 新增 `SetFrameName`（`Item::set_frame_name` 已有）、`SetFrameSize`（锚定定为**左上角**，同 `x`/`y` 口径；`width`/`height` 写有效尺寸、scale 归 1 并解除跟随全局）；`follow_global_ratio` 仍暂缓（需 `RpcDoc` 暴露全局比例） | ✅ `04ad138` / `b01f161` |
 | **V4** | Shape `label`（边标签）；端点绑定 `start_binding` / `end_binding`；`container_id` | 新增 `SetShapeLabel`；绑定类锚点语义复杂，单独设计 | ⏳ |
 | **V5** | Pixmap `normalize`；`select` 的 `additive` schema 暴露 | 先核对 GUI 语义 | ⏳ |
 
@@ -424,9 +425,10 @@ GUI 拖拽预览/缩放等瞬时交互；模态 UI（设置、导出对话框、
 每批独立 commit（文档 commit 先行，文档/实现分开），`cargo fmt --all --check`、
 `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；
 契约变更先改 `specs/mcp-protocol.md`。推进顺序：**~~S1（V1 字段 + GUI 接入）~~ →
-~~S2（ops 注册表骨架）~~ → V2 / V3 → C1（含 S3 创建类迁移）→ X**。S1 已交付（2026-12-29，
-`4610157` / `e055602` / `febfea0`，603 passed, 2 ignored）；S2 已交付（2026-12-29，
-`b175820` / `eee5376`，11 个 ops / 28 个工具，622 passed, 2 ignored）。
+~~S2（ops 注册表骨架）~~ → ~~V2 / V3（Chart 与 Frame 字段）~~ → C1（含 S3 创建类迁移）→ X**。
+S1 已交付（2026-12-29，`4610157` / `e055602` / `febfea0`，603 passed, 2 ignored）；
+S2 已交付（2026-12-29，`b175820` / `eee5376`，11 个 ops / 28 个工具，622 passed, 2 ignored）；
+V2 / V3 已交付（2026-12-29，`04ad138` / `b01f161`，`update` 字段 29 → 35，627 passed, 2 ignored）。
 
 ---
 
