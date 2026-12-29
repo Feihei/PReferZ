@@ -20,7 +20,9 @@ mod tools;
 
 pub use dispatch::dispatch;
 pub use doc::{RpcDoc, RpcError, RpcImage, ScreenshotReply};
-pub use mcp::{attach_server_info, handle_message, META_SERVER_INFO_KEY, PROTOCOL_VERSION};
+pub use mcp::{
+    attach_server_info, handle_message, precheck, Precheck, META_SERVER_INFO_KEY, PROTOCOL_VERSION,
+};
 pub use protocol::{ERR_DOCUMENT_BUSY, ERR_DOCUMENT_CHANGED};
 pub use tools::tools_list_result;
 

@@ -40,7 +40,8 @@ use std::time::{Duration, Instant};
 
 use egui::{ColorImage, Context};
 use preferz_core::rpc::{
-    attach_server_info, handle_message, RpcDoc, RpcError, RpcImage, ScreenshotReply,
+    attach_server_info, handle_message, precheck, Precheck, RpcDoc, RpcError, RpcImage,
+    ScreenshotReply,
 };
 use preferz_fileio::{PrzFile, ViewportMeta};
 use serde_json::{json, Value};
@@ -834,8 +835,11 @@ enum ScreenshotIntent {
     Reject { req_id: Value, message: String },
 }
 
-/// 识别一行是否为 `tools/call screenshot` 并校验参数。坏帧（非 JSON 等）
-/// 返回 [`ScreenshotIntent::None`] 原样透传给 `handle_message` 报协议错误。
+/// 识别一行是否为 `tools/call screenshot` 并校验参数。坏帧（非 JSON 等）、
+/// 通知（无 `id`）与未过协议预检的请求（错误版本 / 缺现代 `_meta` 必填项）
+/// 一律返回 [`ScreenshotIntent::None`] 交回 `handle_message`：通知被静默丢弃
+/// （空串回包，不写帧），协议错误按标准错误帧返回（如 `-32022` 带 `error.data`）。
+/// 旁路只在真正合法的截图请求上截获。
 fn parse_screenshot_intent(line: &str) -> ScreenshotIntent {
     let Ok(req) = serde_json::from_str::<Value>(line) else {
         return ScreenshotIntent::None;
@@ -849,6 +853,11 @@ fn parse_screenshot_intent(line: &str) -> ScreenshotIntent {
         .and_then(Value::as_str)
         != Some("screenshot")
     {
+        return ScreenshotIntent::None;
+    }
+    // 旁路拦截必须先过与主路径同源的协议预检：批次/缺 method/通知/id 类型/
+    // 现代 `_meta`（版本 + clientCapabilities）判定全部复用 [precheck]。
+    if !matches!(precheck(&req), Precheck::Proceed { .. }) {
         return ScreenshotIntent::None;
     }
     let req_id = req.get("id").cloned().unwrap_or(Value::Null);
@@ -1624,6 +1633,117 @@ mod tests {
             parse_screenshot_intent("not json"),
             ScreenshotIntent::None
         ));
+
+        // 现代 _meta 合法（版本 + clientCapabilities）→ Capture
+        let line = r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"screenshot","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        assert!(matches!(
+            parse_screenshot_intent(line),
+            ScreenshotIntent::Capture { .. }
+        ));
+        // 现代版本不匹配 / 缺 clientCapabilities / 半现代 _meta → None（交回
+        // handle_message 产出标准错误帧，旁路不得截获）
+        for line in [
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"screenshot","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25"}}}"#,
+            r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"screenshot","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+            r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"screenshot","arguments":{},"_meta":{"io.modelcontextprotocol/clientInfo":{"name":"x","version":"1"}}}}"#,
+        ] {
+            assert!(
+                matches!(parse_screenshot_intent(line), ScreenshotIntent::None),
+                "{line}"
+            );
+        }
+        // 无 id 通知 / id:null → None（通知静默丢弃；id:null 由主路径回 -32600）
+        let line = r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"screenshot","arguments":{}}}"#;
+        assert!(matches!(
+            parse_screenshot_intent(line),
+            ScreenshotIntent::None
+        ));
+        let line = r#"{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"screenshot","arguments":{}}}"#;
+        assert!(matches!(
+            parse_screenshot_intent(line),
+            ScreenshotIntent::None
+        ));
+    }
+
+    /// GUI 截图拦截（`poll_mcp`）与主路径共用协议预检：通知静默丢弃、
+    /// 现代 `_meta` 校验失败回标准错误帧且不截获、合法请求才入截图队列。
+    #[test]
+    fn gui_poll_mcp_screenshot_interception_shares_protocol_validation() {
+        let (tx, rx) = mpsc::channel();
+        let (dir, path) = temp_endpoint_dir("poll-mcp");
+        let mut serve = test_serve(path.clone());
+        serve.rx = rx;
+        let mut app = PReferZApp::new();
+        app.mcp = Some(serve);
+        let ctx = Context::default();
+        let send = |line: &str| -> Receiver<String> {
+            let (reply, reply_rx) = mpsc::channel();
+            tx.send(McpRequest {
+                line: line.to_string(),
+                reply,
+            })
+            .unwrap();
+            reply_rx
+        };
+
+        // 1) 无 id 的 screenshot 通知：静默丢弃（空串回包 = 不写协议帧）
+        let reply = send(
+            r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"screenshot","arguments":{}}}"#,
+        );
+        app.poll_mcp(&ctx);
+        assert_eq!(reply.try_recv().unwrap(), "");
+        assert!(app.mcp_pending_shots.is_empty());
+
+        // 2) 现代 _meta 版本不匹配：-32022（带 error.data），不截获
+        let reply = send(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"screenshot","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25"}}}"#,
+        );
+        app.poll_mcp(&ctx);
+        let frame: Value = serde_json::from_str(&reply.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["error"]["code"], -32022, "{frame}");
+        assert_eq!(
+            frame["error"]["data"],
+            json!({"supported": ["2026-07-28"], "requested": "2025-11-25"})
+        );
+        assert!(app.mcp_pending_shots.is_empty());
+
+        // 3) 现代 _meta 缺 clientCapabilities / id:null → 标准错误，不截获
+        let reply = send(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"screenshot","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+        );
+        app.poll_mcp(&ctx);
+        let frame: Value = serde_json::from_str(&reply.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["error"]["code"], -32602, "{frame}");
+        assert!(app.mcp_pending_shots.is_empty());
+        let reply = send(
+            r#"{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"screenshot","arguments":{}}}"#,
+        );
+        app.poll_mcp(&ctx);
+        let frame: Value = serde_json::from_str(&reply.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["error"]["code"], -32600, "{frame}");
+        assert!(app.mcp_pending_shots.is_empty());
+
+        // 4) 合法现代 _meta：截获入队（不立即回包，等渲染回调）
+        let reply = send(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"screenshot","arguments":{"max_width":800},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        );
+        app.poll_mcp(&ctx);
+        assert!(
+            reply.try_recv().is_err(),
+            "intercepted request must wait for the render callback"
+        );
+        assert_eq!(app.mcp_pending_shots.len(), 1);
+
+        // 5) 旧栈（无 _meta）合法截图：同样截获
+        let reply = send(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"screenshot","arguments":{}}}"#,
+        );
+        app.poll_mcp(&ctx);
+        assert!(reply.try_recv().is_err());
+        assert_eq!(app.mcp_pending_shots.len(), 2);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

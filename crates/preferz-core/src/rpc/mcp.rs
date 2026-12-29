@@ -46,6 +46,101 @@ pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
 pub(crate) const INVALID_PARAMS: i64 = -32602;
 pub(crate) const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
+/// 请求级协议预检结果（解析 JSON 后、方法分发前）。
+/// GUI 的旁路拦截（如 screenshot，见 `preferz_app/mcp_serve.rs`）必须先调用
+/// [`precheck`]：与主路径共享同一套批处理拒绝 / 通知判定 / 现代 `_meta` 校验，
+/// 避免旁路绕过协议规则。
+#[derive(Debug)]
+pub enum Precheck {
+    /// 预检通过：按 method 分发（`new_style` 表示请求带合法现代 `_meta`）。
+    Proceed { new_style: bool },
+    /// 通知（`notifications/*` 方法或无 `id` 字段）：静默丢弃，不回包。
+    Drop,
+    /// 协议错误：直接把该错误帧写回（已含 `id`）。
+    Error(Value),
+}
+
+/// 请求级协议预检（纯函数，`req` 为已解析的 JSON 值）。
+pub fn precheck(req: &Value) -> Precheck {
+    // 2026-07-28 spec 移除 JSON-RPC 批处理；旧栈客户端也几乎不用 → 一律拒绝。
+    if req.is_array() {
+        return Precheck::Error(error_response(
+            Value::Null,
+            INVALID_REQUEST,
+            "batch requests are not supported",
+        ));
+    }
+    if !req.is_object() {
+        return Precheck::Error(error_response(
+            Value::Null,
+            INVALID_REQUEST,
+            "request must be a JSON object",
+        ));
+    }
+    let raw_id = req.get("id");
+    let id = raw_id.cloned().unwrap_or(Value::Null);
+    let Some(method) = req.get("method").and_then(Value::as_str) else {
+        return Precheck::Error(error_response(id, INVALID_REQUEST, "missing 'method'"));
+    };
+    // 通知（无 id 字段）与通知方法一律不回包——协议版本不匹配的通知同样静默
+    // 丢弃（服务器无从向通知方协商）。JSON-RPC 2.0 无 id 请求按通知处理。
+    if method.starts_with("notifications/") || raw_id.is_none() {
+        return Precheck::Drop;
+    }
+    // MCP 要求请求 id 为 string 或 integer，MUST NOT 为 null。
+    if !id.is_string() && !id.is_number() {
+        return Precheck::Error(error_response(
+            Value::Null,
+            INVALID_REQUEST,
+            "request 'id' must be a string or a number",
+        ));
+    }
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // 双栈判定（顺序固定）：版本值校验 → 现代必填字段 → 半现代 _meta 拒绝 → 旧栈兼容。
+    // 带了 protocolVersion 即视为新栈客户端。
+    let meta = params.get("_meta");
+    let meta_version = meta
+        .and_then(|m| m.get(META_VERSION_KEY))
+        .and_then(Value::as_str);
+    let new_style = if let Some(v) = meta_version {
+        if v != PROTOCOL_VERSION {
+            return Precheck::Error(error_response_with_data(
+                id,
+                UNSUPPORTED_PROTOCOL_VERSION,
+                &format!("unsupported protocol version '{v}' (server speaks '{PROTOCOL_VERSION}')"),
+                json!({ "supported": [PROTOCOL_VERSION], "requested": v }),
+            ));
+        }
+        let caps_ok = meta
+            .and_then(|m| m.get(META_CLIENT_CAPABILITIES_KEY))
+            .is_some_and(Value::is_object);
+        if !caps_ok {
+            return Precheck::Error(error_response(
+                id,
+                INVALID_PARAMS,
+                "missing or invalid 'params._meta[\"io.modelcontextprotocol/clientCapabilities\"]'",
+            ));
+        }
+        true
+    } else {
+        // 没有 protocolVersion：若 _meta 仍出现 io.modelcontextprotocol/* 键，是畸形现代请求
+        // （缺必填协议版本）→ -32602；否则（无 _meta 或仅 progressToken 等旧栈键）走旧栈兼容。
+        let partial_modern = meta
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.keys().any(|k| k.starts_with(META_RESERVED_PREFIX)));
+        if partial_modern {
+            return Precheck::Error(error_response(
+                id,
+                INVALID_PARAMS,
+                "missing 'params._meta[\"io.modelcontextprotocol/protocolVersion\"]'",
+            ));
+        }
+        false
+    };
+    Precheck::Proceed { new_style }
+}
+
 /// 处理一行输入，返回需要写回的响应帧；通知 / 空行返回 `None`（不回包）。
 /// 纯函数（相对传输层），宿主的 IO 循环与单测都直接驱动它。
 pub fn handle_message(doc: &mut impl RpcDoc, line: &str) -> Option<Value> {
@@ -63,82 +158,17 @@ pub fn handle_message(doc: &mut impl RpcDoc, line: &str) -> Option<Value> {
             ))
         }
     };
-    // 2026-07-28 spec 移除 JSON-RPC 批处理；旧栈客户端也几乎不用 → 一律拒绝。
-    if req.is_array() {
-        return Some(error_response(
-            Value::Null,
-            INVALID_REQUEST,
-            "batch requests are not supported",
-        ));
-    }
-    if !req.is_object() {
-        return Some(error_response(
-            Value::Null,
-            INVALID_REQUEST,
-            "request must be a JSON object",
-        ));
-    }
-    let raw_id = req.get("id");
-    let id = raw_id.cloned().unwrap_or(Value::Null);
-    let Some(method) = req.get("method").and_then(Value::as_str) else {
-        return Some(error_response(id, INVALID_REQUEST, "missing 'method'"));
+    let new_style = match precheck(&req) {
+        Precheck::Proceed { new_style } => new_style,
+        Precheck::Drop => return None,
+        Precheck::Error(frame) => return Some(frame),
     };
-    // 通知（无 id 字段）与通知方法一律不回包——协议版本不匹配的通知同样静默
-    // 丢弃（服务器无从向通知方协商）。JSON-RPC 2.0 无 id 请求按通知处理。
-    if method.starts_with("notifications/") || raw_id.is_none() {
-        return None;
-    }
-    // MCP 要求请求 id 为 string 或 integer，MUST NOT 为 null。
-    if !id.is_string() && !id.is_number() {
-        return Some(error_response(
-            Value::Null,
-            INVALID_REQUEST,
-            "request 'id' must be a string or a number",
-        ));
-    }
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-
-    // 双栈判定（顺序固定）：版本值校验 → 现代必填字段 → 半现代 _meta 拒绝 → 旧栈兼容。
-    // 带了 protocolVersion 即视为新栈客户端。
-    let meta = params.get("_meta");
-    let meta_version = meta
-        .and_then(|m| m.get(META_VERSION_KEY))
-        .and_then(Value::as_str);
-    let new_style = if let Some(v) = meta_version {
-        if v != PROTOCOL_VERSION {
-            return Some(error_response_with_data(
-                id,
-                UNSUPPORTED_PROTOCOL_VERSION,
-                &format!("unsupported protocol version '{v}' (server speaks '{PROTOCOL_VERSION}')"),
-                json!({ "supported": [PROTOCOL_VERSION], "requested": v }),
-            ));
-        }
-        let caps_ok = meta
-            .and_then(|m| m.get(META_CLIENT_CAPABILITIES_KEY))
-            .is_some_and(Value::is_object);
-        if !caps_ok {
-            return Some(error_response(
-                id,
-                INVALID_PARAMS,
-                "missing or invalid 'params._meta[\"io.modelcontextprotocol/clientCapabilities\"]'",
-            ));
-        }
-        true
-    } else {
-        // 没有 protocolVersion：若 _meta 仍出现 io.modelcontextprotocol/* 键，是畸形现代请求
-        // （缺必填协议版本）→ -32602；否则（无 _meta 或仅 progressToken 等旧栈键）走旧栈兼容。
-        let partial_modern = meta
-            .and_then(Value::as_object)
-            .is_some_and(|m| m.keys().any(|k| k.starts_with(META_RESERVED_PREFIX)));
-        if partial_modern {
-            return Some(error_response(
-                id,
-                INVALID_PARAMS,
-                "missing 'params._meta[\"io.modelcontextprotocol/protocolVersion\"]'",
-            ));
-        }
-        false
-    };
 
     let result = match method {
         // 旧栈握手。现代栈无 initialize：带现代 _meta 调用按未知方法处理（-32601）。
@@ -595,5 +625,35 @@ mod tests {
         assert_eq!(error_code_of(&resp), INVALID_REQUEST);
         // 空行不回包
         assert!(handle_message(&mut doc, "   ").is_none());
+    }
+
+    /// `precheck` 是主路径与 GUI 旁路拦截共用的协议预检：分类与错误帧必须一致。
+    #[test]
+    fn precheck_classifies_requests() {
+        let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        assert!(matches!(
+            precheck(&parse(r#"{"jsonrpc":"2.0","method":"tools/call"}"#)),
+            Precheck::Drop
+        ));
+        assert!(matches!(
+            precheck(&parse(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)),
+            Precheck::Proceed { new_style: false }
+        ));
+        assert!(matches!(
+            precheck(&parse(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+            )),
+            Precheck::Proceed { new_style: true }
+        ));
+        match precheck(&parse(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25"}}}"#,
+        )) {
+            Precheck::Error(frame) => {
+                assert_eq!(error_code_of(&frame), UNSUPPORTED_PROTOCOL_VERSION);
+                assert_eq!(frame["error"]["data"]["requested"], "2025-11-25");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert!(matches!(precheck(&parse("[]")), Precheck::Error(_)));
     }
 }
