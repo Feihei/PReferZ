@@ -122,12 +122,12 @@
 | `rotation` | number（度） | 非绑定文字 | 绝对旋转角（度，屏幕坐标顺时针为正）；绕当前视觉中心旋转并补偿 `pos`（同 GUI），不改变 `x`/`y` |
 | `flip_h` / `flip_v` | bool | 非 Text | 绝对镜像开关；文字无镜像语义（Text 跳过，全为 Text 则不适用） |
 | `crop` | `{x,y,width,height}` \| null | Pixmap | 原图像素坐标裁剪区域（同 `.prz` 的 `crop`）；`x`/`y` ≥ 0、`width`/`height` > 0 且不得越出原图边界（容差 1e-3）；null 移除裁剪恢复全图；整图矩形归一为 null（不产生状态变更）。裁剪保持可见区域在原画布位置（`Item::transform_after_crop` 同步调整 `scale`/`pos`） |
-| `color` | color | Shape / Text / Freedraw | Shape=描边色（联动跟随填充与跟随文字的 RGB，同 GUI）；Text=文字色且 `follow_stroke=false`；Freedraw=墨迹色 |
-| `stroke_width` | number > 0 | Shape / Freedraw | Shape 描边宽 / Freedraw 基准笔宽 |
+| `color` | color | Shape / Text / Freedraw / Chart | Shape=描边色（联动跟随填充与跟随文字的 RGB，同 GUI）；Text=文字色且 `follow_stroke=false`；Freedraw=墨迹色；Chart=系列色（柱/折线/数据点） |
+| `stroke_width` | number > 0 | Shape / Freedraw / Chart | Shape 描边宽 / Freedraw 基准笔宽 / Chart 折线宽（Line）或柱描边宽（Bar） |
 | `dash` | `"solid"\|"dashed"\|"dotted"` | Shape | 描边线型 |
 | `fill` | color \| null | fillable Shape | 显式颜色 → `fill=Some` 且 `fill_follow_stroke=false`；null → 无填充并复位 `fill_style=solid` |
 | `fill_style` | `"solid"\|"hachure"\|"crosshatch"\|"zigzag"\|"dots"` | fillable Shape 且有填充 | 仅最终 `fill` 非空时适用（旧态已有填充或同请求给 `fill`），否则不适用（`crosshatch` 与 `.prz` 内 serde 字面量同源） |
-| `sloppiness` | `"off"\|"architect"\|"artist"\|"cartoonist"` | Shape | 手绘抖动档 |
+| `sloppiness` | `"off"\|"architect"\|"artist"\|"cartoonist"` | Shape / Chart | 手绘抖动档（Chart 仅切抖动档，不改 `seed`） |
 | `roundness` | number 0..1 | Rectangle / Elbow | 圆角比例（同 GUI 过滤） |
 | `closed` | bool | Polyline | 闭合开关 |
 | `curve_type` | `"straight"\|"curved"` | Polyline | 曲线模式 |
@@ -141,6 +141,11 @@
 | `opacity` | number 0..1 | Pixmap | 不透明度 |
 | `grayscale` | bool | Pixmap | 灰度显示 |
 | `number` | integer ≥ 1 | Frame | 画框编号（不做重排/去冲突，保留 `RenumberFrame` 语义） |
+| `name` | string \| null | Frame | 画框名称；首尾空白裁剪，空串或 null 清除名称（与 `Item::set_frame_name` 同源） |
+| `width` / `height` | number > 0 | Frame | 画框有效尺寸（画布 px = `base_size × scale`）；**左上角锚定**（`x`/`y` 语义的不旋转外框左上角保持不动，改右/下边界），单独给一轴时另一轴保持当前有效尺寸；写入 `base_size` 并把 `scale` 归一到 1，同时解除 `follow_global_ratio`（显式尺寸覆盖全局，同 GUI 套用预设） |
+| `chart_type` | `"bar"\|"line"` | Chart | 图表类型 |
+| `labels` | string[] | Chart | 类别标签（与 `values` 一一对应）；最终 `labels` 与 `values` 必须等长且至少 1 项；只改一侧时长度须与另一侧现状一致，要改数据点数需同请求同时给 `labels` 与 `values` |
+| `values` | number[]（有限数，可负） | Chart | 单系列数值；约束同 `labels` |
 
 - fillable Shape = Rectangle / Ellipse / Diamond，或 `closed=true` 的 Polyline；Elbow 与开放
   Polyline 不可填。同请求 `{closed: true, fill: ...}` 按**最终**闭合态判定适用。
@@ -160,13 +165,25 @@
   显式 `fill` 优先（不走跟随、且 `fill_follow_stroke=false`）。联动命中整批并入同一 undo。
 - 文本 `color` 明确手选色 → 置 `follow_stroke=false`（同 GUI）；`background` 不暴露
   follow 开关。
+- Chart 数据不变量在 `props::plan` 按**最终状态**校验（旧值 + 本次字段合并后）：
+  `labels.len() == values.len()` 且 ≥ 1（错误 `chart needs at least one data point` /
+  `labels (N) and values (M) lengths differ`），`values` 每项必须有限；某图表目标已写入的
+  数据校验失败 → 整次调用报错且不改任何目标。Chart 样式（`color`/`stroke_width`/
+  `sloppiness`）与数据同批写回一条 `SetChart` 快照命令。
+- Frame `width`/`height` 锚定与归约：最终尺寸 = 请求值或当前 `base_size × scale`，将
+  `base_size` 置为新尺寸、`scale=(1,1)`，再以 `transform_with_top_left` 保持原
+  `unrotated_top_left`（等价于 `x`/`y` 字段口径，旋转画框同样不漂移）；若该画框原本
+  `follow_global_ratio=true`，同批把其置 `false`。命令组合：`SetFrameSize` +
+  `SetFrameFollowGlobal`（如有）+ `SetFrameName`（如有变化）装入同一条 `MultiCommand`；
+  无变化不入栈。
 - 多字段同请求按「每类命令一次批量快照」合成：`SetLink`、`SetStrokeStyle`、`SetShapeFill`、
   `SetSloppiness`、`SetRoundness`、`SetClosed`、`SetCurveType`、`SetArrowHeads`、
-  `SetTextStyle`、`EditTextContent`、`SetFreedrawStyle`、`SetPixmapStyle`、`SetFrameNumber`、
+  `SetTextStyle`、`EditTextContent`、`SetFreedrawStyle`、`SetPixmapStyle`、`SetChart`、
+  `SetFrameNumber`、`SetFrameName`、`SetFrameSize`、`SetFrameFollowGlobal`、
   `ReorderItems`/`ReorderRelative`、`SetGroup` 装入一条 `MultiCommand`。
-- 仍明确未覆盖（后续批次见 `plan.md` §MCP 命令注册表迁移与操作补全）：Chart 属性（颜色/数据，V2）、
-  Pixmap normalize（V5）、Frame 名称/尺寸/比例（V3）、端点绑定/边标签/容器绑定（V4）、
-  新增绘制类型 line/elbow/polygon/freedraw（C1）、PNG/SVG 导出与视口/演示控制（X1/X2）。
+- 仍明确未覆盖（后续批次见 `plan.md` §MCP 命令注册表迁移与操作补全）：Pixmap normalize
+  字段（V5）、端点绑定/边标签/容器绑定（V4）、新增绘制类型 line/elbow/polygon/freedraw（C1）、
+  PNG/SVG 导出与视口/演示控制（X1/X2）、Frame `follow_global_ratio` 开关（V3 暂缓）。
 
 ## 7. 操作注册表 `ops` 与文档操作命令（S2，2026-12-29）
 
@@ -236,7 +253,8 @@ pub struct OpSpec {
   `every_success_result_carries_server_info_meta`、`tools/list` 排序与缓存字段、
   `tools/call` 往返/isError/未知工具）；`tools.rs` 的
   `add_shape_schema_matches_implementation` 与 `update` schema 字段覆盖测试；
-  `update.rs` 的 update 全字段/副作用/错误策略单测（含几何 `geometry_*` 与 `pixmap_crop_*`）；
+  `update.rs` 的 update 全字段/副作用/错误策略单测（含几何 `geometry_*`、`pixmap_crop_*`、
+  `chart_*`、`frame_*`）；
   `props.rs` 的 `field_specs_are_unique_and_described`、`shared_rule_helpers_match_rpc_and_gui_semantics`；
   `dispatch.rs` 的
   `add_shape_accepts_documented_aliases_and_canonical_names`。
@@ -245,5 +263,5 @@ pub struct OpSpec {
   通知静默、版本错 `-32022` 带 data、缺 `clientCapabilities` `-32602`、`id:null` `-32600`、
   合法现代/旧栈截图入队）与 `screenshot_frames_are_valid_mcp_results`（截图帧 `_meta`）。
 - 集成：`crates/preferz/tests/mcp.rs`（旧栈全流程、新栈 discover + `_meta` 校验、坏帧鲁棒、
-  代理桥与降级、`update` 端到端）。
+  代理桥与降级、`update` 端到端、`update` Chart/Frame 字段端到端）。
 - 契约一旦变更，先改本文件再改代码与测试。
