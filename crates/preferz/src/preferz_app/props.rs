@@ -1,5 +1,6 @@
 //! props — 从 preferz_app 拆出的方法段（架构整固 Step 3c-ii）。逐字搬迁，`use super::*;` 够到 mod.rs 词汇/私有项。
 use super::*;
+use preferz_core::props as core_props;
 
 /// 单端箭头样式选择器：五个小图标（无 / 箭头 / 三角 / 空心三角 / 圆点），
 /// 悬停显示样式名。点击且与当前值不同时返回 `Some(新值)`；`None` 是合法值（无箭头）。
@@ -429,10 +430,7 @@ impl PReferZApp {
                         color,
                         follow_stroke,
                         ..
-                    } => {
-                        *color = new;
-                        *follow_stroke = false;
-                    }
+                    } => core_props::explicit_text_color(color, follow_stroke, new),
                     _ => {}
                 }
             }
@@ -971,12 +969,11 @@ impl PReferZApp {
             .iter()
             .copied()
             .filter(|id| {
-                matches!(self.session.scene.get_item(id), Some(item) if match &item.kind {
-                    ItemKind::Shape { shape_type, closed, .. } => {
-                        !matches!(shape_type, ShapeType::Polyline | ShapeType::Elbow) || *closed
-                    }
-                    _ => false,
-                })
+                matches!(self.session.scene.get_item(id), Some(item) if matches!(
+                    &item.kind,
+                    ItemKind::Shape { shape_type, closed, .. }
+                        if core_props::shape_fillable(*shape_type, *closed)
+                ))
             })
             .collect();
         if let Some(p) = prop(&self.session.scene, &fill_ids, |it| match &it.kind {
@@ -1058,8 +1055,7 @@ impl PReferZApp {
                                 ..
                             } = k
                             {
-                                *fill = Some(new);
-                                *fill_follow_stroke = false;
+                                core_props::explicit_fill(fill, fill_follow_stroke, new);
                             }
                         });
                     }
@@ -1996,8 +1992,7 @@ impl PReferZApp {
                     ..
                 } = k
                 {
-                    *color = new;
-                    *follow_stroke = false;
+                    core_props::explicit_text_color(color, follow_stroke, new);
                 }
             },
         );
@@ -2071,95 +2066,48 @@ impl PReferZApp {
 
     /// 描边色联动同步（改描边色时调用）：填充色跟随（保留 alpha）、绑定文字色跟随。
     ///
-    /// 直接改 kind 作预览，并把联动目标的旧值快照追加进当前 Stroke 待合并编辑
-    /// ——`prop_cmd` 会把混合快照分流成三条批量命令并打包为一条 [`MultiCommand`]，
-    /// 撤销时整体回到改色前。按 id 去重：pending 已有的条目是首次快照，不覆盖
-    /// （与 [`Self::ensure_prop_edit`] 的"整段拖动只取一处 old 值"语义一致）。
+    /// 联动规则与 RPC `update` 共用 [`preferz_core::props::stroke_color_side_effects`]；
+    /// 本方法只负责把结果直接写进 item 作预览，并把联动目标的旧值快照追加进当前
+    /// Stroke 待合并编辑——`prop_cmd` 会把混合快照分流成批量命令并打包为一条
+    /// [`MultiCommand`]。按 id 去重：pending 已有的条目是首次快照，不覆盖（与
+    /// [`Self::ensure_prop_edit`] 的「整段拖动只取一处 old 值」语义一致）。
     pub(crate) fn sync_stroke_color_side_effects(&mut self, ids: &[ItemId], color: [u8; 4]) {
-        let mut extra: Vec<(ItemId, PropValue)> = Vec::new();
-        for id in ids {
-            // 一次性提取不可变数据后立即释放借用（后续预览阶段要可变借 scene）
-            let (is_shape, fill_target) = match self.session.scene.get_item(id).map(|it| &it.kind) {
-                Some(ItemKind::Shape {
-                    fill,
-                    fill_style,
-                    fill_follow_stroke,
-                    ..
-                }) => (true, fill.map(|f| (f, *fill_style, *fill_follow_stroke))),
-                Some(_) => (false, None),
-                None => continue,
-            };
-            if !is_shape {
-                continue;
-            }
-            // 该图形的绑定文字：old = 当前整份 TextStyle，new = 仅换 color
-            let text_ids: Vec<ItemId> = self
-                .session
-                .scene
-                .items
-                .iter()
-                .filter_map(|t| match &t.kind {
-                    ItemKind::Text {
-                        container_id: Some(cid),
-                        ..
-                    } if cid == id => Some(t.id),
-                    _ => None,
-                })
-                .collect();
-            for tid in text_ids {
-                let Some(t) = self.session.scene.get_item(&tid) else {
-                    continue;
-                };
-                let Some(old_style) = t.kind.text_style() else {
-                    continue;
-                };
-                // 仅"跟随边框"中的文字随描边变色；用户手选过独立色的文字保持不动。
-                if !old_style.follow_stroke {
-                    continue;
-                }
-                if old_style.color != color {
-                    extra.push((tid, PropValue::Text(old_style)));
-                }
-                // 预览：直接改文字颜色
-                if let Some(t) = self.session.scene.get_item_mut(&tid) {
-                    if let ItemKind::Text { color: c, .. } = &mut t.kind {
-                        *c = color;
-                    }
-                }
-            }
-            // 填充：old = 当前 FillState，new = 换 color 保 alpha；无填充不联动
-            if let Some((fill, fill_style, fill_follow)) = fill_target {
-                // 仅"跟随形状"的填充随描边变色；已独立设色的填充保持不动。
-                if fill_follow {
-                    if fill[0] != color[0] || fill[1] != color[1] || fill[2] != color[2] {
-                        extra.push((
-                            *id,
-                            PropValue::Fill(FillState {
-                                color: Some(fill),
-                                style: fill_style,
-                                follow_stroke: fill_follow,
-                            }),
-                        ));
-                    }
-                    // 预览：直接改填充颜色（保留 alpha）
-                    if let Some(it) = self.session.scene.get_item_mut(id) {
-                        if let ItemKind::Shape { fill: Some(f), .. } = &mut it.kind {
-                            f[0] = color[0];
-                            f[1] = color[1];
-                            f[2] = color[2];
-                        }
+        let updates: Vec<(ItemId, [u8; 4])> = ids.iter().map(|id| (*id, color)).collect();
+        let fx = core_props::stroke_color_side_effects(&self.session.scene, &updates);
+        if fx.fills.is_empty() && fx.texts.is_empty() {
+            return;
+        }
+        // 预览：填充 RGB 跟随（helper 保留 alpha）/ 绑定文字颜色跟随
+        for (id, _old, new) in &fx.fills {
+            if let Some(item) = self.session.scene.get_item_mut(id) {
+                if let ItemKind::Shape { fill: Some(f), .. } = &mut item.kind {
+                    if let Some(c) = new.color {
+                        *f = c;
                     }
                 }
             }
         }
-        // 追加快照（按 id 去重，保留首次快照）
-        if !extra.is_empty() {
-            if let Some(p) = self.prop_edit_pending.as_mut() {
-                if p.kind == PropKind::Stroke {
-                    for (id, v) in extra {
-                        if !p.items.iter().any(|(eid, _)| *eid == id) {
-                            p.items.push((id, v));
-                        }
+        for (tid, _old, new) in &fx.texts {
+            if let Some(item) = self.session.scene.get_item_mut(tid) {
+                if let ItemKind::Text { color: c, .. } = &mut item.kind {
+                    *c = new.color;
+                }
+            }
+        }
+        // 快照并入当前 Stroke pending（按 id 去重，保留首次快照）
+        let mut extra: Vec<(ItemId, PropValue)> =
+            Vec::with_capacity(fx.fills.len() + fx.texts.len());
+        for (id, old, _new) in &fx.fills {
+            extra.push((*id, PropValue::Fill(*old)));
+        }
+        for (tid, old, _new) in &fx.texts {
+            extra.push((*tid, PropValue::Text(*old)));
+        }
+        if let Some(p) = self.prop_edit_pending.as_mut() {
+            if p.kind == PropKind::Stroke {
+                for (id, v) in extra {
+                    if !p.items.iter().any(|(eid, _)| *eid == id) {
+                        p.items.push((id, v));
                     }
                 }
             }
