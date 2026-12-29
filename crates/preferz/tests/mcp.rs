@@ -979,3 +979,148 @@ fn ops_registry_tools_end_to_end() {
     let _ = std::fs::remove_file(&png_path);
     let _ = std::fs::remove_dir(dir);
 }
+
+/// `update` 的 Chart / Frame 字段端到端（V2/V3）：经 `tools/call` 改图表数据与样式、
+/// 改画框名称与尺寸（左上角锚定 + 解除跟随全局），undo 回滚，校验失败会话不死。
+#[test]
+fn update_chart_and_frame_end_to_end() {
+    let mut p = McpProc::spawn(&["--mcp"]);
+    p.send(&rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["protocolVersion"], "2025-06-18");
+    p.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let call = |p: &mut McpProc, id: i64, name: &str, args: Value| -> Value {
+        p.send(&rpc(
+            id,
+            "tools/call",
+            json!({ "name": name, "arguments": args }),
+        ));
+        let resp = p.read();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+            .expect("inner JSONL response")
+    };
+
+    // 建图表（add_chart）与画框（add_item 原始 ItemKind）
+    let inner = call(
+        &mut p,
+        2,
+        "add_chart",
+        json!({"labels": ["a", "b"], "values": [1, 2]}),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    let chart = inner["id"].as_str().unwrap().to_string();
+    let inner = call(
+        &mut p,
+        3,
+        "add_item",
+        json!({
+            "kind": {
+                "Frame": {
+                    "base_size": [200.0, 100.0],
+                    "number": 1,
+                    "name": null,
+                    "follow_global_ratio": true
+                }
+            },
+            "x": 0.0,
+            "y": 0.0
+        }),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    let frame = inner["id"].as_str().unwrap().to_string();
+
+    // 图表：类型 + 数据（改点数）+ 样式，一条 undo
+    let inner = call(
+        &mut p,
+        4,
+        "update",
+        json!({
+            "ids": [chart],
+            "chart_type": "line",
+            "labels": ["x", "y", "z"],
+            "values": [3.0, -1.5, 4.0],
+            "color": "#ff0000",
+            "stroke_width": 4.0,
+            "sloppiness": "artist"
+        }),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    assert_eq!(inner["updated"], 1);
+    assert_eq!(inner["changed"], true);
+    let full = call(&mut p, 5, "list", json!({"ids": [chart], "full": true}));
+    let chart_kind = &full["items"][0]["kind"]["Chart"];
+    assert_eq!(chart_kind["chart_type"], "Line", "{full}");
+    assert_eq!(chart_kind["labels"], json!(["x", "y", "z"]));
+    assert_eq!(chart_kind["values"], json!([3.0, -1.5, 4.0]));
+    assert_eq!(chart_kind["color"], json!([255, 0, 0, 255]));
+    assert_eq!(chart_kind["stroke_width"], 4.0);
+    assert_eq!(chart_kind["sloppiness"], "artist");
+
+    // 画框：名称 + 宽高（左上角保持、scale 归 1、follow_global_ratio 解除）
+    let inner = call(
+        &mut p,
+        6,
+        "update",
+        json!({"ids": [frame], "name": " Intro ", "width": 400.0, "height": 300.0}),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    assert_eq!(inner["updated"], 1);
+    let summary = call(&mut p, 7, "list", json!({"ids": [frame]}));
+    assert_eq!(summary["items"][0]["name"], "Intro", "{summary}");
+    assert_eq!(summary["items"][0]["w"], 400.0);
+    assert_eq!(summary["items"][0]["h"], 300.0);
+    let full = call(&mut p, 8, "list", json!({"ids": [frame], "full": true}));
+    let frame_item = &full["items"][0];
+    assert_eq!(frame_item["kind"]["Frame"]["follow_global_ratio"], false);
+    assert_eq!(frame_item["transform"]["scale"], json!([1.0, 1.0]));
+    assert_eq!(frame_item["transform"]["pos"], json!([0.0, 0.0]));
+
+    // 一条 undo 只回滚本次画框更新（图表更新仍在）
+    let inner = call(&mut p, 9, "undo", json!({}));
+    assert_eq!(inner["performed"], true, "{inner}");
+    let summary = call(&mut p, 10, "list", json!({"ids": [frame]}));
+    assert!(summary["items"][0]["name"].is_null(), "{summary}");
+    assert_eq!(summary["items"][0]["w"], 200.0);
+    assert_eq!(summary["items"][0]["h"], 100.0);
+    let full = call(&mut p, 11, "list", json!({"ids": [frame], "full": true}));
+    assert_eq!(
+        full["items"][0]["kind"]["Frame"]["follow_global_ratio"],
+        true
+    );
+    let full = call(&mut p, 12, "list", json!({"ids": [chart], "full": true}));
+    assert_eq!(
+        full["items"][0]["kind"]["Chart"]["chart_type"], "Line",
+        "图表更新不应被画框 undo 回滚"
+    );
+
+    // 图表数据不变量失败 → isError，会话不死、文档不变
+    p.send(&rpc(
+        13,
+        "tools/call",
+        json!({
+            "name": "update",
+            "arguments": {"ids": [chart], "labels": ["only"]}
+        }),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    let inner: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(inner["ok"], false);
+    assert!(inner["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("lengths differ"));
+    let stats = call(&mut p, 14, "stats", json!({}));
+    assert_eq!(stats["items"], 2, "{stats}");
+
+    p.close_stdin();
+    let status = p.child.wait().expect("wait after EOF");
+    assert!(status.success());
+}

@@ -1,4 +1,4 @@
-use crate::item::{CropRect, EndpointBinding, ItemId, ItemKind};
+use crate::item::{ChartType, CropRect, EndpointBinding, ItemId, ItemKind};
 use crate::scene::{RenumberPlan, Scene};
 use crate::shape::{
     ArrowHeadStyle, CurveType, ElbowAxis, FillStyle, PixmapStyle, ShapeType, Sloppiness,
@@ -1100,6 +1100,78 @@ impl Command for SetPixmapStyle {
     }
 }
 
+// ─────────────────────────── Set chart ───────────────────────────
+
+/// 图表快照（数据 + 样式）：[`SetChart`] 的 old/new 载荷。
+///
+/// 不含 `base_size`（几何走 transform 规则）与 `seed`（抖动种子不随属性更新改变）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartState {
+    pub chart_type: ChartType,
+    pub labels: Vec<String>,
+    pub values: Vec<f32>,
+    pub color: [u8; 4],
+    pub stroke_width: f32,
+    pub sloppiness: Sloppiness,
+}
+
+/// 批量设置图表数据与样式（V2）。每项自带 old/new 快照，整批一条 undo。
+pub struct SetChart {
+    items: Vec<(ItemId, ChartState, ChartState)>,
+}
+
+impl SetChart {
+    pub fn new(item_id: ItemId, old: ChartState, new: ChartState) -> Self {
+        Self {
+            items: vec![(item_id, old, new)],
+        }
+    }
+
+    /// 批量构造：`(item_id, old, new)` 三元组列表。
+    pub fn new_batch(items: Vec<(ItemId, ChartState, ChartState)>) -> Self {
+        Self { items }
+    }
+
+    fn apply(scene: &mut Scene, items: &[(ItemId, ChartState, ChartState)], new: bool) {
+        for (id, old, new_state) in items {
+            let value = if new { new_state } else { old };
+            if let Some(item) = scene.get_item_mut(id) {
+                if let ItemKind::Chart {
+                    chart_type,
+                    labels,
+                    values,
+                    color,
+                    stroke_width,
+                    sloppiness,
+                    ..
+                } = &mut item.kind
+                {
+                    *chart_type = value.chart_type;
+                    *labels = value.labels.clone();
+                    *values = value.values.clone();
+                    *color = value.color;
+                    *stroke_width = value.stroke_width;
+                    *sloppiness = value.sloppiness;
+                }
+            }
+        }
+    }
+}
+
+impl Command for SetChart {
+    fn redo(&mut self, scene: &mut Scene) {
+        let items = std::mem::take(&mut self.items);
+        Self::apply(scene, &items, true);
+        self.items = items;
+    }
+
+    fn undo(&mut self, scene: &mut Scene) {
+        let items = std::mem::take(&mut self.items);
+        Self::apply(scene, &items, false);
+        self.items = items;
+    }
+}
+
 // ─────────────────────────── Set frame number ───────────────────────────
 
 /// 批量设置画框编号（Phase H）。
@@ -1160,6 +1232,49 @@ impl Command for SetFrameNumber {
 
     fn skip_first_redo(&self) -> bool {
         self.preview_already_applied
+    }
+}
+
+// ─────────────────────────── Set frame name ───────────────────────────
+
+/// 批量设置画框名称（V3）。每项 `(id, old, new)` 快照，整批一条 undo。
+pub struct SetFrameName {
+    items: Vec<(ItemId, Option<String>, Option<String>)>,
+}
+
+impl SetFrameName {
+    pub fn new(item_id: ItemId, old_name: Option<String>, new_name: Option<String>) -> Self {
+        Self {
+            items: vec![(item_id, old_name, new_name)],
+        }
+    }
+
+    /// 批量构造：`(item_id, old, new)` 三元组列表。
+    pub fn new_batch(items: Vec<(ItemId, Option<String>, Option<String>)>) -> Self {
+        Self { items }
+    }
+
+    fn apply(scene: &mut Scene, items: &[(ItemId, Option<String>, Option<String>)], new: bool) {
+        for (id, old, new_name) in items {
+            let value = if new { new_name } else { old };
+            if let Some(item) = scene.get_item_mut(id) {
+                item.set_frame_name(value.clone());
+            }
+        }
+    }
+}
+
+impl Command for SetFrameName {
+    fn redo(&mut self, scene: &mut Scene) {
+        let items = std::mem::take(&mut self.items);
+        Self::apply(scene, &items, true);
+        self.items = items;
+    }
+
+    fn undo(&mut self, scene: &mut Scene) {
+        let items = std::mem::take(&mut self.items);
+        Self::apply(scene, &items, false);
+        self.items = items;
     }
 }
 

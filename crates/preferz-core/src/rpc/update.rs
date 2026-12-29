@@ -1176,4 +1176,399 @@ mod tests {
             .unwrap_or_default()
             .contains("does not apply"));
     }
+
+    #[test]
+    fn chart_data_type_and_style_fields() {
+        use crate::item::{ChartType, CHART_DEFAULT_COLOR};
+        let mut doc = TestDoc::new();
+        let chart = Item::new_chart(
+            ChartType::Bar,
+            vec!["a".to_string(), "b".to_string()],
+            vec![1.0, 2.0],
+            10.0,
+            20.0,
+        );
+        let chart_id = push_item(&mut doc, chart);
+        let chart_str = chart_id.to_string();
+        let before = undo_len(&mut doc);
+
+        // 全字段更新：数据点数改变（labels+values 同给）+ 类型 + 样式，一条 undo
+        let resp = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update",
+                "ids": [chart_str],
+                "chart_type": "line",
+                "labels": ["x", "y", "z"],
+                "values": [3.0, -1.5, 4.0],
+                "color": "#ff0000",
+                "stroke_width": 4.5,
+                "sloppiness": "artist"
+            }),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["updated"], 1);
+        assert_eq!(resp["changed"], true);
+        assert_eq!(undo_len(&mut doc), before + 1, "多字段合成一条 undo");
+        let ItemKind::Chart {
+            chart_type,
+            labels,
+            values,
+            color,
+            stroke_width,
+            sloppiness,
+            ..
+        } = &doc.session.scene.get_item(&chart_id).unwrap().kind
+        else {
+            panic!("chart expected");
+        };
+        assert_eq!(*chart_type, ChartType::Line);
+        assert_eq!(
+            labels,
+            &vec!["x".to_string(), "y".to_string(), "z".to_string()]
+        );
+        assert_eq!(values, &vec![3.0, -1.5, 4.0]);
+        assert_eq!(*color, [255, 0, 0, 255]);
+        assert_eq!(*stroke_width, 4.5);
+        assert_eq!(*sloppiness, Sloppiness::Artist);
+
+        // 一条 undo 还原类型/数据/样式
+        assert_eq!(
+            dispatch(&mut doc, &json!({"cmd": "undo"}))["performed"],
+            true
+        );
+        let ItemKind::Chart {
+            chart_type,
+            labels,
+            values,
+            color,
+            stroke_width,
+            sloppiness,
+            ..
+        } = &doc.session.scene.get_item(&chart_id).unwrap().kind
+        else {
+            panic!("chart expected");
+        };
+        assert_eq!(*chart_type, ChartType::Bar);
+        assert_eq!(labels, &vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(values, &vec![1.0, 2.0]);
+        assert_eq!(*color, CHART_DEFAULT_COLOR);
+        assert_eq!(*stroke_width, 2.0);
+        assert_eq!(*sloppiness, Sloppiness::Architect);
+
+        // 只改 labels 但长度与现有 values 不符 → 整次报错、不改任何字段、不入栈
+        let before = undo_len(&mut doc);
+        let resp = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update",
+                "ids": [chart_str],
+                "labels": ["only"],
+                "color": "#00ff00"
+            }),
+        );
+        assert_eq!(resp["ok"], false);
+        assert!(resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("lengths differ"));
+        let ItemKind::Chart { color, labels, .. } =
+            &doc.session.scene.get_item(&chart_id).unwrap().kind
+        else {
+            panic!("chart expected");
+        };
+        assert_eq!(*color, CHART_DEFAULT_COLOR, "校验失败不得写入同批字段");
+        assert_eq!(labels.len(), 2);
+        assert_eq!(undo_len(&mut doc), before);
+
+        // 只改 values：等长 OK；空数组报错
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [chart_str], "values": [-2.0, 5.0]}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [chart_str], "labels": [], "values": []}),
+        );
+        assert_eq!(resp["ok"], false);
+        assert!(resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("at least one data point"));
+        assert_eq!(
+            dispatch(&mut doc, &json!({"cmd": "undo"}))["performed"],
+            true
+        );
+        let ItemKind::Chart { values, .. } = &doc.session.scene.get_item(&chart_id).unwrap().kind
+        else {
+            panic!("chart expected");
+        };
+        assert_eq!(values, &vec![1.0, 2.0]);
+
+        // 类型/枚举校验
+        let before = undo_len(&mut doc);
+        for bad in [
+            json!({"labels": "a,b"}),
+            json!({"labels": [1, 2]}),
+            json!({"values": [1.0, "x"]}),
+            json!({"chart_type": "pie"}),
+        ] {
+            let mut req = json!({"cmd": "update", "ids": [chart_str]});
+            for (k, v) in bad.as_object().unwrap() {
+                req[k.as_str()] = v.clone();
+            }
+            let resp = dispatch(&mut doc, &req);
+            assert_eq!(resp["ok"], false, "should reject {bad}");
+        }
+        assert_eq!(undo_len(&mut doc), before);
+
+        // 混选 shape + chart：color / stroke_width / sloppiness 都适用，
+        // chart_type 跳过 shape（不报错）；chart 专属字段给 shape 报 does not apply
+        let shape_id = add_shape(&mut doc, "rectangle", 10.0, 10.0);
+        let resp = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update",
+                "ids": [shape_id.to_string(), chart_str],
+                "color": "#112233",
+                "stroke_width": 6.0,
+                "sloppiness": "cartoonist",
+                "chart_type": "bar"
+            }),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["updated"], 2);
+        let ItemKind::Shape { stroke, .. } = &doc.session.scene.get_item(&shape_id).unwrap().kind
+        else {
+            panic!("shape");
+        };
+        assert_eq!(stroke.color, [17, 34, 51, 255]);
+        assert_eq!(stroke.width, 6.0);
+        let ItemKind::Chart {
+            chart_type,
+            color,
+            stroke_width,
+            sloppiness,
+            ..
+        } = &doc.session.scene.get_item(&chart_id).unwrap().kind
+        else {
+            panic!("chart");
+        };
+        assert_eq!(*chart_type, ChartType::Bar);
+        assert_eq!(*color, [17, 34, 51, 255]);
+        assert_eq!(*stroke_width, 6.0);
+        assert_eq!(*sloppiness, Sloppiness::Cartoonist);
+
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [shape_id.to_string()], "chart_type": "bar"}),
+        );
+        assert_eq!(resp["ok"], false);
+        assert!(resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not apply"));
+    }
+
+    #[test]
+    fn frame_name_width_height_and_follow_fields() {
+        let mut doc = TestDoc::new();
+        let mut frame = Item::new_frame(1, (200.0, 100.0), 10.0, 20.0, None);
+        frame.transform.scale.x = 2.0;
+        frame.transform.scale.y = 2.0;
+        let id = push_item(&mut doc, frame);
+        let id_str = id.to_string();
+        assert!(doc
+            .session
+            .scene
+            .get_item(&id)
+            .unwrap()
+            .frame_follows_global_ratio());
+        let before = undo_len(&mut doc);
+
+        // name + width：左上角保持 (10,20)，有效宽 300、高保持 200，scale 归一，follow 解除
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [id_str], "name": "  Intro  ", "width": 300.0}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["updated"], 1);
+        assert_eq!(resp["changed"], true);
+        assert_eq!(undo_len(&mut doc), before + 1);
+        let item = doc.session.scene.get_item(&id).unwrap();
+        assert_eq!(item.frame_name(), Some("Intro"));
+        assert!(!item.frame_follows_global_ratio());
+        let ItemKind::Frame { base_size, .. } = &item.kind else {
+            panic!("frame");
+        };
+        assert_eq!(*base_size, (300.0, 200.0));
+        assert!(approx(item.transform.scale.x, 1.0) && approx(item.transform.scale.y, 1.0));
+        assert!(approx(item.transform.pos.x, 10.0) && approx(item.transform.pos.y, 20.0));
+        assert!(approx(item.unrotated_top_left().x, 10.0));
+        assert!(approx(item.unrotated_top_left().y, 20.0));
+
+        // 一条 undo 还原名称、尺寸、scale、位置与 follow 状态
+        assert_eq!(
+            dispatch(&mut doc, &json!({"cmd": "undo"}))["performed"],
+            true
+        );
+        let item = doc.session.scene.get_item(&id).unwrap();
+        assert_eq!(item.frame_name(), None);
+        assert!(item.frame_follows_global_ratio());
+        let ItemKind::Frame { base_size, .. } = &item.kind else {
+            panic!("frame");
+        };
+        assert_eq!(*base_size, (200.0, 100.0));
+        assert!(approx(item.transform.scale.x, 2.0) && approx(item.transform.scale.y, 2.0));
+        assert!(approx(item.transform.pos.x, 10.0) && approx(item.transform.pos.y, 20.0));
+
+        // 只给 height：有效高 50、宽保持 400（200×2），scale 归一，follow 解除
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [id_str], "height": 50.0}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let item = doc.session.scene.get_item(&id).unwrap();
+        let ItemKind::Frame { base_size, .. } = &item.kind else {
+            panic!("frame");
+        };
+        assert_eq!(*base_size, (400.0, 50.0));
+        assert!(approx(item.transform.scale.x, 1.0) && approx(item.transform.scale.y, 1.0));
+        assert!(!item.frame_follows_global_ratio());
+        assert!(approx(item.unrotated_top_left().x, 10.0));
+        assert!(approx(item.unrotated_top_left().y, 20.0));
+        assert_eq!(
+            dispatch(&mut doc, &json!({"cmd": "undo"}))["performed"],
+            true
+        );
+
+        // 与 x/y 同批：左上角落在 (100,200)，尺寸同时生效（先定位后定尺寸）
+        let resp = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update",
+                "ids": [id_str],
+                "x": 100.0,
+                "y": 200.0,
+                "width": 300.0,
+                "height": 150.0
+            }),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let item = doc.session.scene.get_item(&id).unwrap();
+        let ItemKind::Frame { base_size, .. } = &item.kind else {
+            panic!("frame");
+        };
+        assert_eq!(*base_size, (300.0, 150.0));
+        assert!(approx(item.transform.scale.x, 1.0) && approx(item.transform.scale.y, 1.0));
+        assert!(approx(item.unrotated_top_left().x, 100.0));
+        assert!(approx(item.unrotated_top_left().y, 200.0));
+        assert_eq!(
+            dispatch(&mut doc, &json!({"cmd": "undo"}))["performed"],
+            true
+        );
+
+        // 名称清空：空白串与 null 等价清除
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [id_str], "name": "A"}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [id_str], "name": "   "}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(doc.session.scene.get_item(&id).unwrap().frame_name(), None);
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [id_str], "name": "B"}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [id_str], "name": null}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(doc.session.scene.get_item(&id).unwrap().frame_name(), None);
+
+        // 同值幂等：scale 已 1、follow 已关、尺寸相同 → changed=false 不入栈
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [id_str], "width": 300.0, "height": 150.0}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let before = undo_len(&mut doc);
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [id_str], "width": 300.0, "height": 150.0, "name": null}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["changed"], false);
+        assert_eq!(resp["updated"], 0);
+        assert_eq!(undo_len(&mut doc), before);
+
+        // 非法取值先报错，不改文档、不入栈
+        for bad in [
+            json!({"width": 0.0}),
+            json!({"width": -5.0}),
+            json!({"width": "wide"}),
+            json!({"height": 0.0}),
+            json!({"height": -1.0}),
+            json!({"name": 123}),
+        ] {
+            let mut req = json!({"cmd": "update", "ids": [id_str]});
+            for (k, v) in bad.as_object().unwrap() {
+                req[k.as_str()] = v.clone();
+            }
+            let resp = dispatch(&mut doc, &req);
+            assert_eq!(resp["ok"], false, "should reject {bad}");
+        }
+        assert_eq!(undo_len(&mut doc), before);
+
+        // 非 Frame 不接受 name / width / height
+        let shape_id = add_shape(&mut doc, "rectangle", 10.0, 10.0);
+        for field in [
+            json!({"name": "x"}),
+            json!({"width": 10.0}),
+            json!({"height": 10.0}),
+        ] {
+            let mut req = json!({"cmd": "update", "ids": [shape_id.to_string()]});
+            for (k, v) in field.as_object().unwrap() {
+                req[k.as_str()] = v.clone();
+            }
+            let resp = dispatch(&mut doc, &req);
+            assert_eq!(resp["ok"], false, "shape must reject {field}");
+            assert!(resp["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("does not apply"));
+        }
+
+        // 旋转画框改尺寸：左上角（x/y 语义）仍保持不动
+        let mut rotated = Item::new_frame(2, (200.0, 100.0), 0.0, 0.0, None);
+        rotated.transform.rotation = 45f32.to_radians();
+        rotated.transform.pos = crate::spaces::CanvasVector::new(-10.0, 30.0);
+        let rot_id = push_item(&mut doc, rotated);
+        let tl_before = doc
+            .session
+            .scene
+            .get_item(&rot_id)
+            .unwrap()
+            .unrotated_top_left();
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [rot_id.to_string()], "width": 300.0}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let item = doc.session.scene.get_item(&rot_id).unwrap();
+        let tl_after = item.unrotated_top_left();
+        assert!(approx(tl_after.x, tl_before.x) && approx(tl_after.y, tl_before.y));
+        assert!(approx(item.transform.rotation.to_degrees(), 45.0));
+        let ItemKind::Frame { base_size, .. } = &item.kind else {
+            panic!("frame");
+        };
+        assert_eq!(*base_size, (300.0, 100.0));
+    }
 }

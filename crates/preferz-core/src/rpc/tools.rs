@@ -323,14 +323,15 @@ depth, next z and viewport state.",
         ToolDef {
             name: "update",
             description: "Update properties of existing items (position, rotation, flip, \
-z-order, grouping, link, colors, shapes, text, pixmap crop/opacity/grayscale, frame number). \
+z-order, grouping, link, colors, shapes, text, pixmap crop/opacity/grayscale, frame \
+name/number/size, chart type/data/style). \
 Give 'ids' or omit to use the current selection, plus at least one field. Fields apply only \
-to compatible kinds (shape/text/freedraw/pixmap/frame); bound text follows its container so \
+to compatible kinds (shape/text/freedraw/pixmap/frame/chart); bound text follows its container so \
 geometry fields skip it and flip skips text; if none of the targets support a requested field \
 the call fails. All fields are validated before any change; the whole update is one undo step \
 (including color-follow side effects). Values already equal to the current state do not create \
-an undo entry (changed:false). Returns {updated, changed}. Unsupported in v1: chart styling, \
-pixmap normalize, scale, frame name/size/ratio, connector bindings, new drawing kinds, export.",
+an undo entry (changed:false). Returns {updated, changed}. Unsupported in v1: pixmap normalize, \
+scale, connector bindings, new drawing kinds, export.",
             input_schema: update_schema(),
             read_only: false,
             destructive: false,
@@ -489,6 +490,12 @@ mod tests {
             "opacity",
             "grayscale",
             "number",
+            "name",
+            "width",
+            "height",
+            "chart_type",
+            "labels",
+            "values",
         ]
         .into_iter()
         .map(str::to_string)

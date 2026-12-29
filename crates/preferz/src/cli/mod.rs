@@ -77,7 +77,8 @@ NOTES:
     - list: {\"ids\": [..]} filters, \"full\": true returns full item JSON
       (replaces the old get command).
     - update: {\"ids\": [..], <fields...>} edits existing items (link, z_order,
-      group, colors/styles, text, pixmap opacity/grayscale, frame number);
+      group, colors/styles, text, pixmap crop/opacity/grayscale, frame
+      name/number/width/height, chart type/labels/values/style);
       omit ids to use the selection. One undo step per call; unknown or
       inapplicable fields fail before any change. See the MCP tool schema /
       .agents/specs/mcp-protocol.md §6 for the full field list.

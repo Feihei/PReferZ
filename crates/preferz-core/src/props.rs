@@ -17,12 +17,13 @@ use std::sync::LazyLock;
 use serde_json::{json, Value};
 
 use crate::commands::{
-    ArrowHeads, Command, CropItems, EditTextContent, FillState, FreedrawStyle, ReorderItems,
-    ReorderRelative, SetArrowHeads, SetClosed, SetCurveType, SetFrameNumber, SetFreedrawStyle,
-    SetGroup, SetLink, SetPixmapStyle, SetRoundness, SetShapeFill, SetSloppiness, SetStrokeStyle,
+    ArrowHeads, ChartState, Command, CropItems, EditTextContent, FillState, FrameGeom,
+    FreedrawStyle, ReorderItems, ReorderRelative, SetArrowHeads, SetChart, SetClosed, SetCurveType,
+    SetFrameFollowGlobal, SetFrameName, SetFrameNumber, SetFrameSize, SetFreedrawStyle, SetGroup,
+    SetLink, SetPixmapStyle, SetRoundness, SetShapeFill, SetSloppiness, SetStrokeStyle,
     SetTextStyle, TransformItem,
 };
-use crate::item::{sanitize_link, CropRect, Item, ItemId, ItemKind};
+use crate::item::{sanitize_link, ChartType, CropRect, Item, ItemId, ItemKind};
 use crate::scene::Scene;
 use crate::shape::{
     ArrowHeadStyle, CurveType, DashStyle, FillStyle, FontFamily, PixmapStyle, ShapeType,
@@ -179,7 +180,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                         {"type": "string"},
                         {"type": "array", "items": {"type": "number"}}
                     ],
-                    "description": "Shape stroke color / text color / freedraw ink color; \"#rrggbb\" or [r,g,b,a]"
+                    "description": "Shape stroke color / text color / freedraw ink color / chart series color; \"#rrggbb\" or [r,g,b,a]"
                 }),
             },
             FieldSpec {
@@ -187,7 +188,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 schema: json!({
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "Shape stroke width or freedraw base width in canvas px"
+                    "description": "Shape stroke width / freedraw base width / chart line or bar stroke width in canvas px"
                 }),
             },
             FieldSpec {
@@ -222,7 +223,31 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 schema: json!({
                     "type": "string",
                     "enum": ["off", "architect", "artist", "cartoonist"],
-                    "description": "Shape hand-drawn roughness level"
+                    "description": "Shape or chart hand-drawn roughness level"
+                }),
+            },
+            FieldSpec {
+                name: "chart_type",
+                schema: json!({
+                    "type": "string",
+                    "enum": ["bar", "line"],
+                    "description": "Chart type"
+                }),
+            },
+            FieldSpec {
+                name: "labels",
+                schema: json!({
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Chart category labels (final labels and values must have the same length >= 1; to change the point count pass both 'labels' and 'values')"
+                }),
+            },
+            FieldSpec {
+                name: "values",
+                schema: json!({
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "description": "Chart numeric values (finite numbers, negatives allowed; final labels and values must have the same length >= 1)"
                 }),
             },
             FieldSpec {
@@ -338,6 +363,29 @@ pub fn field_specs() -> &'static [FieldSpec] {
                     "type": "integer",
                     "minimum": 1,
                     "description": "Frame number"
+                }),
+            },
+            FieldSpec {
+                name: "name",
+                schema: json!({
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "description": "Frame name; leading/trailing whitespace is trimmed and blank or null clears it"
+                }),
+            },
+            FieldSpec {
+                name: "width",
+                schema: json!({
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Frame effective width in canvas px (top-left anchored, keeps the unrotated box top-left; base_size is written and scale reset to 1; turns off follow-global-ratio)"
+                }),
+            },
+            FieldSpec {
+                name: "height",
+                schema: json!({
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Frame effective height in canvas px (top-left anchored, keeps the unrotated box top-left; base_size is written and scale reset to 1; turns off follow-global-ratio)"
                 }),
             },
         ]
@@ -471,6 +519,13 @@ pub struct PropPatch {
     opacity: Option<f32>,
     grayscale: Option<bool>,
     number: Option<u32>,
+    /// 外层 Some 表示字段出现；内层 None = 显式 null/空白（清除名称）。
+    frame_name: Option<Option<String>>,
+    width: Option<f32>,
+    height: Option<f32>,
+    chart_type: Option<ChartType>,
+    labels: Option<Vec<String>>,
+    values: Option<Vec<f32>>,
 }
 
 impl PropPatch {
@@ -706,6 +761,77 @@ impl PropPatch {
                 return Err("field 'number' must be a positive integer".to_string());
             }
             f.number = Some(n as u32);
+        }
+        if let Some(v) = req.get("name") {
+            f.present.push("name");
+            f.frame_name = Some(match v {
+                Value::Null => None,
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                _ => return Err("field 'name' must be a string or null".to_string()),
+            });
+        }
+        if let Some(v) = req.get("width") {
+            f.present.push("width");
+            let w = parse_number(v, "width")?;
+            if w <= 0.0 {
+                return Err("width must be a positive finite number".to_string());
+            }
+            f.width = Some(w);
+        }
+        if let Some(v) = req.get("height") {
+            f.present.push("height");
+            let h = parse_number(v, "height")?;
+            if h <= 0.0 {
+                return Err("height must be a positive finite number".to_string());
+            }
+            f.height = Some(h);
+        }
+        if let Some(v) = req.get("chart_type") {
+            f.present.push("chart_type");
+            f.chart_type = Some(parse_enum(
+                v,
+                "chart_type",
+                &[("bar", ChartType::Bar), ("line", ChartType::Line)],
+            )?);
+        }
+        if let Some(v) = req.get("labels") {
+            f.present.push("labels");
+            let arr = v
+                .as_array()
+                .ok_or_else(|| "field 'labels' must be an array of strings".to_string())?;
+            let mut labels = Vec::with_capacity(arr.len());
+            for entry in arr {
+                let s = entry
+                    .as_str()
+                    .ok_or_else(|| "every entry of 'labels' must be a string".to_string())?;
+                labels.push(s.to_string());
+            }
+            f.labels = Some(labels);
+        }
+        if let Some(v) = req.get("values") {
+            f.present.push("values");
+            let arr = v
+                .as_array()
+                .ok_or_else(|| "field 'values' must be an array of numbers".to_string())?;
+            let mut values = Vec::with_capacity(arr.len());
+            for entry in arr {
+                let n = entry
+                    .as_f64()
+                    .ok_or_else(|| "every entry of 'values' must be a number".to_string())?;
+                let val = n as f32;
+                if !val.is_finite() {
+                    return Err("every entry of 'values' must be a finite number".to_string());
+                }
+                values.push(val);
+            }
+            f.values = Some(values);
         }
         Ok(f)
     }
@@ -1042,7 +1168,11 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
     let mut text_contents: Vec<(ItemId, String, String)> = Vec::new();
     let mut freedraw_styles: Vec<(ItemId, FreedrawStyle, FreedrawStyle)> = Vec::new();
     let mut pixmap_styles: Vec<(ItemId, PixmapStyle, PixmapStyle)> = Vec::new();
+    let mut chart_states: Vec<(ItemId, ChartState, ChartState)> = Vec::new();
     let mut frame_numbers: Vec<(ItemId, u32, u32)> = Vec::new();
+    let mut frame_names: Vec<(ItemId, Option<String>, Option<String>)> = Vec::new();
+    let mut frame_sizes: Vec<(ItemId, FrameGeom, FrameGeom)> = Vec::new();
+    let mut frame_follows: Vec<(ItemId, bool, bool)> = Vec::new();
     let mut links: Vec<(ItemId, Option<String>, Option<String>)> = Vec::new();
     let mut transforms: Vec<(ItemId, Transform, Transform)> = Vec::new();
     let mut crops: Vec<CropChange> = Vec::new();
@@ -1366,7 +1496,12 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
                     changed_ids.insert(id);
                 }
             }
-            ItemKind::Frame { number, .. } => {
+            ItemKind::Frame {
+                base_size,
+                number,
+                name,
+                follow_global_ratio,
+            } => {
                 if let Some(n) = patch.number {
                     supported.insert("number");
                     if n != *number {
@@ -1374,8 +1509,112 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
                         changed_ids.insert(id);
                     }
                 }
+                if let Some(new_name) = &patch.frame_name {
+                    supported.insert("name");
+                    if name != new_name {
+                        frame_names.push((id, name.clone(), new_name.clone()));
+                        changed_ids.insert(id);
+                    }
+                }
+                // width/height：有效尺寸（base×scale），左上角锚定（同 x/y 语义）、scale 归 1；
+                // 以几何字段处理后的 `probe` 为基准，保留旋转/翻转，按左上角反推最终 pos。
+                if patch.width.is_some() || patch.height.is_some() {
+                    if patch.width.is_some() {
+                        supported.insert("width");
+                    }
+                    if patch.height.is_some() {
+                        supported.insert("height");
+                    }
+                    let (sx, sy) = (item.transform.scale.x, item.transform.scale.y);
+                    let new_w = patch.width.unwrap_or(base_size.0 * sx);
+                    let new_h = patch.height.unwrap_or(base_size.1 * sy);
+                    let old = FrameGeom {
+                        pos: (item.transform.pos.x, item.transform.pos.y),
+                        base: *base_size,
+                        scale: (sx, sy),
+                    };
+                    let anchor = probe.unrotated_top_left();
+                    let mut shaped = probe.clone();
+                    if let ItemKind::Frame { base_size: pb, .. } = &mut shaped.kind {
+                        *pb = (new_w, new_h);
+                    }
+                    shaped.transform.scale.x = 1.0;
+                    shaped.transform.scale.y = 1.0;
+                    let tf = shaped.transform_with_top_left(Some(anchor.x), Some(anchor.y));
+                    let new = FrameGeom {
+                        pos: (tf.pos.x, tf.pos.y),
+                        base: (new_w, new_h),
+                        scale: (tf.scale.x, tf.scale.y),
+                    };
+                    if new != old {
+                        frame_sizes.push((id, old, new));
+                        changed_ids.insert(id);
+                    }
+                    if *follow_global_ratio {
+                        frame_follows.push((id, true, false));
+                        changed_ids.insert(id);
+                    }
+                }
             }
-            ItemKind::Chart { .. } => {}
+            ItemKind::Chart {
+                chart_type,
+                labels,
+                values,
+                color,
+                stroke_width,
+                sloppiness,
+                ..
+            } => {
+                let old = ChartState {
+                    chart_type: *chart_type,
+                    labels: labels.clone(),
+                    values: values.clone(),
+                    color: *color,
+                    stroke_width: *stroke_width,
+                    sloppiness: *sloppiness,
+                };
+                let mut new_state = old.clone();
+                if let Some(ct) = patch.chart_type {
+                    supported.insert("chart_type");
+                    new_state.chart_type = ct;
+                }
+                if let Some(new_labels) = &patch.labels {
+                    supported.insert("labels");
+                    new_state.labels = new_labels.clone();
+                }
+                if let Some(new_values) = &patch.values {
+                    supported.insert("values");
+                    new_state.values = new_values.clone();
+                }
+                if let Some(c) = patch.color {
+                    supported.insert("color");
+                    new_state.color = c;
+                }
+                if let Some(w) = patch.stroke_width {
+                    supported.insert("stroke_width");
+                    new_state.stroke_width = w;
+                }
+                if let Some(s) = patch.sloppiness {
+                    supported.insert("sloppiness");
+                    new_state.sloppiness = s;
+                }
+                if patch.chart_type.is_some() || patch.labels.is_some() || patch.values.is_some() {
+                    if new_state.labels.is_empty() {
+                        return Err("chart needs at least one data point".to_string());
+                    }
+                    if new_state.labels.len() != new_state.values.len() {
+                        return Err(format!(
+                            "labels ({}) and values ({}) lengths differ",
+                            new_state.labels.len(),
+                            new_state.values.len()
+                        ));
+                    }
+                }
+                if new_state != old {
+                    chart_states.push((id, old, new_state));
+                    changed_ids.insert(id);
+                }
+            }
         }
     }
 
@@ -1469,8 +1708,20 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
     if !pixmap_styles.is_empty() {
         cmds.push(Box::new(SetPixmapStyle::new_batch(pixmap_styles)));
     }
+    if !chart_states.is_empty() {
+        cmds.push(Box::new(SetChart::new_batch(chart_states)));
+    }
     if !frame_numbers.is_empty() {
         cmds.push(Box::new(SetFrameNumber::new_batch(frame_numbers)));
+    }
+    if !frame_names.is_empty() {
+        cmds.push(Box::new(SetFrameName::new_batch(frame_names)));
+    }
+    if !frame_sizes.is_empty() {
+        cmds.push(Box::new(SetFrameSize::new_batch(frame_sizes)));
+    }
+    if !frame_follows.is_empty() {
+        cmds.push(Box::new(SetFrameFollowGlobal::new_batch(frame_follows)));
     }
     if !links.is_empty() {
         cmds.push(Box::new(SetLink::new_batch(links)));
@@ -1529,7 +1780,20 @@ mod tests {
         }
         assert!(!field_specs().is_empty());
         assert!(supported_fields().contains("link"));
-        for expected in ["x", "y", "rotation", "flip_h", "flip_v", "crop"] {
+        for expected in [
+            "x",
+            "y",
+            "rotation",
+            "flip_h",
+            "flip_v",
+            "crop",
+            "chart_type",
+            "labels",
+            "values",
+            "name",
+            "width",
+            "height",
+        ] {
             assert!(supported_fields().contains(expected), "缺少字段 {expected}");
         }
     }
