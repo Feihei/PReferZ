@@ -3,7 +3,8 @@
 > 状态：现行契约（2026-12-29 复审立稿，M1–M4 已全部落地；同日增补 §6 通用 `update` 工具、
 > §7 操作注册表、§7.4 X1 `export` 导出工具、§7.5 X2 `viewport` / `present` 视口与演示控制、
 > §7.6 S4 会话/文件命令入表与 `select` 补全（含 V5 `additive`）、§7.7 X3 `copy` / `paste` 剪贴板工具；
-> §6.3 V4 绑定字段：`label` / `start_binding` / `end_binding` / `container_id`）
+> §6.3 V4 绑定字段：`label` / `start_binding` / `end_binding` / `container_id`；
+> §7.10 C2 创建参数与 `update` 字段表对齐：`link` / 样式 / 绑定等共享字段同源复用）
 > 依据：MCP 官方规范 `2026-07-28`（schema / basic/index / basic/versioning /
 > basic/transports/stdio / server/discover / server/tools / server/utilities/caching）
 > 代码锚点：`crates/preferz-core/src/rpc/mcp.rs`（协议核心，宿主无关）、
@@ -201,9 +202,10 @@
 - 仍明确未覆盖（后续批次见 `plan.md` §MCP 命令注册表迁移与操作补全）：Frame
   `follow_global_ratio` 开关（V3 暂缓，不实现）。绘制类型的**创建**已由 C1 的
   `add_line` / `add_elbow` / `add_polygon` / `add_freedraw` 覆盖；`update` 仍不改 `points`
-  等内部几何，创建参数与 `update` 字段表的全面对齐（样式/link）留给 C2。Pixmap normalize、
-  PNG/SVG 导出与视口/演示控制分别由独立的 `normalize`（§7.2）、`export`（§7.4）、
-  `viewport` / `present`（§7.5）工具覆盖，不重复塞进 `update` 字段（V5 随 X3 闭环）。
+  等内部几何，创建参数与 `update` 字段表的对齐（样式/link 等）已由 C2 在适用创建 op 上
+  落地（见 §7.10）。Pixmap normalize、PNG/SVG 导出与视口/演示控制分别由独立的
+  `normalize`（§7.2）、`export`（§7.4）、`viewport` / `present`（§7.5）工具覆盖，
+  不重复塞进 `update` 字段（V5 随 X3 闭环）。
 
 ### 6.3 V4 绑定字段细则（2026-12-29）
 
@@ -359,8 +361,9 @@ pub struct OpSpec {
 - 通用校验：`points` 必须是 `[x, y]` 有限数字对；全点重合报错 `'points' must not all be
   identical`；`stroke`/`color`/`fill` 走 `props::parse_color`；`stroke_width` 非正/非有限
   报错；先全部校验再 `AddItem`（单条 undo），失败不改文档。
-- 本批不接受的字段（`sloppiness` / `fill_style` / `link` 等）留给 C2「创建参数与 `update`
-  字段对齐」；与既有创建命令一致，未识别键被忽略。
+- 本批未接受的字段（`sloppiness` / `fill_style` / `link` 等）已由 C2「创建参数与 `update`
+  字段对齐」在各适用创建 op 上补齐（见 §7.10）；与既有创建命令一致，未识别或不在该 op
+  共享白名单内的键被忽略。
 - 工具数：28 → **32**（手写 17 → 11，ops 11 → 21）。
 
 ### 7.4 `export`：PNG / SVG 导出（X1，2026-12-29）
@@ -589,6 +592,101 @@ pub struct OpSpec {
   redo、空缓冲与单边坐标错误不改文档）；schema↔实现断言 `ops` 30 个 + 手写 7 个 =
   37 个工具，`list` 的 `readOnlyHint` 为 true；`select` schema 覆盖 `mode`/`ids`/`additive`。
 
+### 7.10 C2 创建参数与 `update` 字段表对齐（2026-12-29）
+
+> 目标：创建时可直接带 `link` 与样式（及适用线类的 `label` / 端点绑定、线类的 `color`
+> 对齐字段），创建后复用**同一份 `props::PropPatch` + `props::plan` 字段引擎**，不再为
+> 创建另写一套会与 `update` 漂移的样式校验/联动逻辑。工具总数不变（37 = 手写 7 + ops 30），
+> 不新增工具名；所有既有参数、默认值、返回结构与报错文案保持不变。
+
+- **同源预演机制（core L1 纯计算 + 单条 `AddItem`）**：
+  1. 各创建 op 先用既有代码解析基础参数并构造 `item`（此时仍只使用既有基础参数，未带共享
+     字段时行为逐字节不变）；从请求 JSON 中筛出该 op **C2 共享字段白名单**内的键组成
+     子对象，非空则交 `props::PropPatch::parse` 解析（复用全部 `update` 类型/范围/颜色/
+     枚举校验），为空则直接走原路径、零额外开销。
+  2. 以 `scene.clone()` 建临时 `Scene`（含当前场景真实元素，供 `start_binding` /
+     `end_binding` 的目标存在性与轮廓查找）并把构造出的 `item` 加入其中；调用
+     `props::plan(&tmp, &[item.id], &patch)` 取得命令序列并在 `tmp` 上依次执行
+     `cmd.redo(&mut tmp)`，从 `tmp` 回读 `item.id` 的最终快照（包含 `link`、样式副作用、
+     `label` 与绑定后固化的端点 `points` / `base_size` / `transform`）。
+  3. **只回读新 item 自身**，不把临时场景里对其他元素的任何副作用带回真实场景；真实
+     `Session` 只 push **一条 `AddItem::new(final_item)`**（`skip_first_redo = false`）。
+     因此创建（含全部共享字段样式）只占一步 undo：一次 `undo` 移除整个新元素，`redo`
+     恢复完整样式快照，不需要 `MultiCommand` 叠加入栈。
+- **错误原子性**：所有共享字段解析、适用性检查（`props::plan` 的 `supported` 检查）与
+  绑定目标校验都在 push 之前完成；任一失败直接返回 `Err(String)`，真实场景、选区与
+  undo 栈完全不变、不产生残留 item。共享字段「不适用」报错沿用 `props::plan` 原消息
+  `field '<name>' does not apply to the target items (kinds: ...)`（例如椭圆给 `roundness`、
+  无填充色只给 `fill_style`）。既有 base 参数校验仍最先执行并保留原文案（例如开放
+  `add_line` 给 `fill` 仍报 `'fill' requires a closed line (set 'closed': true)`）。
+- **base 已处理参数不进 `PropPatch`**：避免与构造器重复设置或误触 `update` 特殊语义。
+  统一**不传给 `PropPatch`** 的键：
+  - 所有 op：`x` / `y`（保留创建左上角 / 点列 AABB 语义，防止二次平移）、`width` / `height`
+    （`add_shape` 中它们是 `w` / `h` 的既有别名，`update` 中则专属于 Frame）、
+    `rotation` / `flip_h` / `flip_v`（几何变换，创建后用 `update` / `rotate` / `flip`）、
+    `z_order` / `group`（创建后用 `z_order` / `group` 操作）。
+  - 各 op 的既有构造参数（下表「已由 base 处理（排除）」列）。`color` 在 `add_text` 与
+    `add_freedraw` 上既是 base 参数又与 `update` 同名同义，直接走 base，不进 patch。
+
+#### 各创建 op 的 C2 共享字段白名单
+
+下表白名单字段的 JSON Schema **直接 clone 自 `props::field_specs()` 对应字段**（enum、
+范围、颜色 `anyOf` 等自动与 `update` 同步；`color` 在允许 `stroke` 的 op 上于 description
+末尾追加别名互斥提示）；各 op `description` 同步列出新增的共享字段名。
+
+| op | C2 共享字段白名单（传给 `PropPatch`） | 已由 base 处理（排除） | 不纳入 / 边界 |
+|---|---|---|---|
+| `add_shape` | `link`、`color`（描边色 `stroke` 的 `update` 对齐名）、`dash`、`fill_style`、`sloppiness`、`roundness`（仅矩形适用，椭圆/菱形报错） | `stroke`、`stroke_width`、`fill`、`width`/`height`（`w`/`h` 别名） | `sloppiness` 取值与 `update` 一致（`off\|architect\|artist\|cartoonist`）；`dash`/`fill_style` 等同理 |
+| `add_text` | `link`、`background`、`font_family`、`align_h`、`align_v` | `text`、`color`、`font_size` | 不含 `container_id`：绑定到已有容器若触发容器既有文字重排，其他绑定文字的位置副作用无法随单条 `AddItem` 提交；需绑定容器时先创建再 `update` `container_id` |
+| `add_line` | `link`、`color`、`dash`、`fill_style`、`sloppiness`、`label`、`start_binding`、`end_binding` | `closed`、`curve_type`、`start_arrow`、`end_arrow`、`stroke`、`stroke_width`、`fill` | 不给 `roundness`（`update` 对 Polyline 亦不支持） |
+| `add_polygon` | `link`、`color`、`dash`、`fill_style`、`sloppiness`、`label` | `curve_type`、`stroke`、`stroke_width`、`fill` | 闭合多边形按形状处理，不开 `start_binding`/`end_binding` |
+| `add_elbow` | `link`、`color`、`dash`、`sloppiness`、`label`、`start_binding`、`end_binding` | `start_arrow`、`end_arrow`、`stroke`、`stroke_width`、`roundness` | `roundness` 沿用 base（0..1，默认 0） |
+| `add_freedraw` | `link` | `color`、`stroke_width` | `color`/`stroke_width` 已与 `update` 同名同义，无需再经 patch |
+| `add_chart` | `link`、`color`（系列色）、`stroke_width`、`sloppiness` | `chart_type`、`labels`、`values`（`data`/`labels`/`values` 源解析保持原样） | 仍只支持 `bar`/`line` 两种图表类型；`color`/`stroke_width`/`sloppiness` 是本批新增的 chart 样式入口 |
+| `add_image` | `link`、`opacity`、`grayscale`、`crop` | `path`、`w`、`h` | `w`/`h` 等比换算与返回 `{id, width, height, w, h}` 不变；`crop` 用 `plan` 内 `plan_crop_change` 对原始像素尺寸求值 |
+| `add_item`（不纳入） | — | 全部 | 裸 `ItemKind` JSON 逃生舱，样式应直接写进 `kind`，避免两套来源歧义 |
+| `add_mermaid`（不纳入） | — | 全部（含既有 `stroke`/`stroke_width`） | 一次生成节点 Shape + 绑定 Text + Elbow 边的多类型批次，单一样式白名单无法区分作用对象；需样式时创建后用返回 `ids` 配合 `update` |
+
+- **`stroke` 与 `color` 互斥规则**：在 `add_shape` / `add_line` / `add_polygon` /
+  `add_elbow` 上，若请求同时包含**非 null** 的 `stroke` 与**非 null** 的 `color`，报错
+  `fields 'stroke' and 'color' are aliases here; pass only one`，且不进入 patch 解析、
+  不改场景。只给 `stroke`（显式 null 走 base 原有颜色解析报错）或只给 `color` 均合法；
+  只给 `color` 时 base 用默认 `StrokeStyle` 构造，patch 再在 `tmp` 上设置 `stroke.color`
+  并执行 `props::plan` 自带的描边联动逻辑（base 已显式给 `fill` 时 `fill_follow_stroke`
+  已为 false，填充不随 `color` 改变）。
+- **GUI 桥接主题默认注入防冲突（`mcp_serve.rs::inject_theme_defaults`）**：既有逻辑对
+  `add_shape` / `add_mermaid` 在未给 `stroke`（或 `stroke: null`）时自动注入主题默认
+  `stroke` 与 `stroke_width`。C2 后调用 `add_shape` 只传 `color` 时不得被注入的 `stroke`
+  触发互斥报错：当 `add_shape` 的 `args` 含非 null 的 `color` 时，跳过向 `stroke` 注入
+  主题色（`stroke_width` 缺省注入保持不变）；`stroke` 与 `color` 都缺省时照旧注入主题
+  `stroke`。`add_mermaid` 与 `add_text` 的注入行为不变。
+- **未识别键与未知共享字段**：未列进该 op 白名单的键（含其他 kind 的 `update` 字段、拼错
+  的键）继续按既有创建契约忽略；白名单内字段一旦出现（含 `null`，语义同 `update`，
+  如 `link: null` 即无链接、`start_binding: null` 即不绑定）即交给 `PropPatch` / `plan`
+  按其规则校验与处理，不做静默丢弃。
+- **测试锚点**：
+  - core 单测（`ops/tests.rs`）：
+    - `c2_create_shared_fields_match_update_and_single_undo`：对 8 个纳入 op 验证
+      「base 创建 + 一次 `update` 带共享字段」与「创建时直接带共享字段」产物的 `link`
+      与 `kind` 快照一致（比较前剔除随机 `seed` 与文本测量缓存 `measured_size` 字段）；
+      对 `add_line` / `add_elbow` 额外验证 `start_binding`/`end_binding` 引用 id 与端点
+      绑定锚点已固化；每次带共享字段的创建只让 undo 栈深 +1，一次 `undo` 移除新 item、
+      一次 `redo` 恢复全部样式与 `link`；不给任何共享字段时既有创建行为与默认样式不变。
+    - `c2_create_shared_fields_validation_atomic_and_schema`：`stroke`+`color` 同时非
+      null 报互斥错误文案；椭圆 `roundness`、无填充只给 `fill_style`、非法 `color`/`link`/
+      `sloppiness`/`opacity`、不存在的 `start_binding` 目标均报错，且每次失败后 `scene`
+      item 数、undo 栈深与选区均不变；断言 8 个 op 的 `input_schema.properties` 含全部
+      白名单字段且对应 schema 与 `props::field_specs()` 一致（`color` 除追加说明外 enum/
+      anyOf 一致），`add_item`/`add_mermaid` schema 不含这些新增字段。
+  - GUI 单测（`mcp_serve.rs`）：`theme_defaults_skip_stroke_when_color_given` 验证
+    `add_shape` 只给 `color` 时注入后 `args` 无 `stroke`（`stroke_width` 仍注入），无
+    `color` 时照旧注入 `stroke`，再经 `create::specs()` 对应 handler 或直接 JSON 驱动
+    确认无互斥冲突。
+  - 集成（`tests/mcp.rs`）：`c2_creation_style_fields_end_to_end` 经 `tools/call` 验证
+    `add_shape` 带 `color`/`dash`/`fill_style`/`sloppiness`/`link` 一步创建并 `list` 回读、
+    一次 `undo` 即移除、`add_chart` 带 `color`/`sloppiness` 生效、`stroke`+`color` 冲突
+    返回 `isError: true` 且不产生残留元素、会话继续可用。
+
 ## 8. 回归测试锚点
 
 - 单测（core）：`preferz-core/src/rpc/mcp.rs` tests（版本协商、通知静默、ping 分栈、
@@ -622,4 +720,9 @@ pub struct OpSpec {
   跟随）；`props.rs` / `tools.rs` schema 集合含 4 个新字段；`list` 摘要回读绑定与标签；集成
   `tests/mcp.rs` 的 `v4_binding_fields_end_to_end` 覆盖 `tools/call` 建矩形与连线、绑定与 `list` 摘要/
   full 回读、文字绑定 `container_id` 与一步 undo 解绑。
+- C2 创建参数对齐锚点（详见 §7.10 测试锚点清单）：`ops/tests.rs` 的
+  `c2_create_shared_fields_match_update_and_single_undo` 与
+  `c2_create_shared_fields_validation_atomic_and_schema`、`mcp_serve.rs` 的
+  `theme_defaults_skip_stroke_when_color_given`、集成 `tests/mcp.rs` 的
+  `c2_creation_style_fields_end_to_end`。
 - 契约一旦变更，先改本文件再改代码与测试。
