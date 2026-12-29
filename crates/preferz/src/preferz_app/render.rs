@@ -812,8 +812,8 @@ impl PReferZApp {
 
             // 元素超链接 badge（plan #6，Excalidraw 同款）：有链接且未选中时
             // 画在屏幕 AABB 右上角（选中态让位给 ne 缩放手柄），屏幕恒定尺寸，
-            // 可点击打开。文本用内嵌字体自带的 ↗（U+2197，cmap 已核验）。
-            if item.link.is_some() && !is_selected {
+            // 可点击打开，悬停显示链接内容。文本用内嵌字体自带的 ↗（U+2197，cmap 已核验）。
+            if let Some(link) = item.link.as_deref().filter(|_| !is_selected) {
                 const BADGE_FONT: f32 = 10.0;
                 let galley = ui.painter().layout_no_wrap(
                     "\u{2197}".to_string(),
@@ -840,11 +840,12 @@ impl PReferZApp {
                 );
                 self.link_badge_rects.push((item.id, badge_rect));
                 // 点击 badge → 登记待打开（ui() 输入段统一执行，press 已被守卫让开拖拽）
+                // 悬停 → tooltip 显示链接内容（URL / 本地路径）
                 let badge_id = egui::Id::unique(("link_badge", item.id));
-                if ui
+                let badge_resp = ui
                     .interact(badge_rect, badge_id, egui::Sense::click())
-                    .clicked()
-                {
+                    .on_hover_text(link);
+                if badge_resp.clicked() {
                     self.pending_link_open = Some(item.id);
                 }
             }

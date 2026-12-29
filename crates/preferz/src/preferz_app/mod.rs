@@ -4981,7 +4981,7 @@ mod tests {
         ctx: &egui::Context,
         events: Vec<egui::Event>,
         time: f64,
-    ) {
+    ) -> Vec<egui::Shape> {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -4997,6 +4997,17 @@ mod tests {
         );
         // 无渲染器：字体图集等纹理增量无法上 GPU，显式清掉避免 Drop panic
         out.textures_delta.clear();
+        fn flatten(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(v) => v.into_iter().for_each(|s| flatten(s, out)),
+                other => out.push(other),
+            }
+        }
+        let mut shapes = Vec::new();
+        for clipped in out.shapes {
+            flatten(clipped.shape, &mut shapes);
+        }
+        shapes
     }
 
     fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
@@ -5217,6 +5228,53 @@ mod tests {
         assert!(!app.link_input_focused, "下一帧守卫应复位");
         run_ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Enter, true)], t);
         assert!(app.editing_text.is_some(), "后续 Enter 应仍可编辑绑定文字");
+    }
+
+    /// 鼠标悬停在元素右上角链接箭头 ↗ 上时，tooltip 应显示链接内容。
+    #[test]
+    fn ui_level_link_badge_hover_shows_link() {
+        use preferz_core::item::Item;
+        use preferz_core::shape::{ShapeType, StrokeStyle};
+
+        let mut app = PReferZApp::new();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::app_font_definitions());
+        let mut t = 0.0f64;
+        let url = "https://example.com/path";
+
+        let mut shape = Item::new_shape(
+            ShapeType::Rectangle,
+            (200.0, 100.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        shape.link = Some(url.to_string());
+        app.session.scene.add_item(shape);
+
+        run_ui_frame(&mut app, &ctx, vec![], t);
+        t += 0.016;
+        let badge_center = app
+            .link_badge_rects
+            .first()
+            .expect("有链接且未选中的元素应渲染 badge")
+            .1
+            .center();
+
+        // 一次移入后保持静止超过 tooltip_delay（egui 要求指针静止，不能每帧重发移动）
+        let mut shapes = run_ui_frame(&mut app, &ctx, vec![pointer_moved(badge_center)], t);
+        t += 0.016;
+        for _ in 0..45 {
+            shapes = run_ui_frame(&mut app, &ctx, vec![], t);
+            t += 0.016;
+        }
+        assert!(
+            shapes
+                .iter()
+                .any(|s| matches!(s, egui::Shape::Text(sh) if sh.galley.text().contains(url))),
+            "悬停链接箭头应显示链接内容"
+        );
     }
 
     // ───────── 多边形工具（Phase I） ─────────
