@@ -1,6 +1,7 @@
 # MCP 服务端协议契约（2026-07-28 双栈）
 
-> 状态：现行契约（2026-12-29 复审立稿，M1–M4 已全部落地；同日增补 §6 通用 `update` 工具）
+> 状态：现行契约（2026-12-29 复审立稿，M1–M4 已全部落地；同日增补 §6 通用 `update` 工具、
+> §7 操作注册表与 §7.4 X1 `export` 导出工具）
 > 依据：MCP 官方规范 `2026-07-28`（schema / basic/index / basic/versioning /
 > basic/transports/stdio / server/discover / server/tools / server/utilities/caching）
 > 代码锚点：`crates/preferz-core/src/rpc/mcp.rs`（协议核心，宿主无关）、
@@ -8,7 +9,7 @@
 > `crates/preferz-core/src/ops/`（操作注册表：schema 与执行同源）、
 > `crates/preferz-core/src/rpc/update.rs`（通用属性更新命令）、
 > `crates/preferz/src/cli/mcp.rs`（headless stdio / 代理桥分帧）、
-> `crates/preferz/src/preferz_app/mcp_serve.rs`（GUI 侧连接与截图拦截）
+> `crates/preferz/src/preferz_app/mcp_serve.rs`（GUI 侧连接、截图拦截与导出宿主实现）
 > 实施批次记录见 [`../plan.md`](../plan.md) §MCP 协议合规修复（M 批次）。
 
 ## 1. 传输与分帧
@@ -40,7 +41,7 @@
 | 方法 | 适用栈 | 行为 |
 |---|---|---|
 | `server/discover` | 现代专属 | 必须实现。缺现代 `_meta` → `-32602`。结果字段：`resultType:"complete"`、`supportedVersions:["2026-07-28"]`、`capabilities:{tools:{}}`、`instructions`、`ttlMs`、`cacheScope`；**无顶层 `serverInfo`**，身份在 `result._meta["io.modelcontextprotocol/serverInfo"]`（见 §4） |
-| `tools/list` | 两栈 | 32 工具按**字典序**确定性排列；结果带 `resultType`、`ttlMs`、`cacheScope`，以及统一的 `_meta.serverInfo` |
+| `tools/list` | 两栈 | 33 工具按**字典序**确定性排列；结果带 `resultType`、`ttlMs`、`cacheScope`，以及统一的 `_meta.serverInfo` |
 | `tools/call` | 两栈 | 未知工具 → JSON-RPC `-32602`（协议错误示例：`Unknown tool: <name>`）；缺 `name`/`arguments` 非对象 → `-32602`；参数错误与领域失败 → `isError:true` 的 result（会话不死）；成功 result 带 `content`（序列化 JSON 的 text block）+ `resultType:"complete"` + `_meta.serverInfo`，**不带** `ttlMs`/`cacheScope` |
 | `initialize` | 仅旧栈 | 现代 `_meta` 调用 → `-32601`（现代栈无握手）。旧栈版本协商集合：`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`；客户端报其他版本（**含 `2026-07-28`**）一律协商到 `2025-11-25`。回 `protocolVersion` / `capabilities` / `serverInfo`（旧栈契约顶层字段）/ `instructions`，另附带结果 `_meta.serverInfo` |
 | `ping` | 仅旧栈 | 现代 → `-32601`（已移除）；旧栈 → `{}` 外加结果 `_meta.serverInfo` |
@@ -71,13 +72,13 @@
 
 ## 5. 工具表与 schema 约定
 
-- 32 个工具（C1 / S3 后）：11 个手写非注册表工具（`delete` `list` `new` `open` `redo`
-  `save` `screenshot` `select` `stats` `undo` `update`）+ 21 个 ops 注册表工具——S2 的
+- 33 个工具（X1 后）：11 个手写非注册表工具（`delete` `list` `new` `open` `redo`
+  `save` `screenshot` `select` `stats` `undo` `update`）+ 22 个 ops 注册表工具——S2 的
   11 个文档操作（`arrange` `crop` `flip` `frame_preset` `frame_renumber` `group` `move`
   `normalize` `rotate` `scale` `z_order`）、S3 迁移的 6 个创建类（`add_chart`
-  `add_image` `add_item` `add_mermaid` `add_shape` `add_text`）与 C1 新增的 4 个创建类
-  （`add_elbow` `add_freedraw` `add_line` `add_polygon`）；合并后按名称字典序输出；
-  `readOnlyHint` 只给只读工具，`destructiveHint` 只给 `delete`。
+  `add_image` `add_item` `add_mermaid` `add_shape` `add_text`）、C1 新增的 4 个创建类
+  （`add_elbow` `add_freedraw` `add_line` `add_polygon`）与 X1 新增的 `export`（§7.4）；
+  合并后按名称字典序输出；`readOnlyHint` 只给只读工具，`destructiveHint` 只给 `delete`。
 - 工具 schema 必须与实际接受参数一致：`add_shape` 的 `inputSchema` 已声明实现接受的全部
   别名——`shape.enum = ["rectangle","rect","ellipse","circle","diamond"]`，
   `width`/`height` 作为显式属性声明，`required: ["shape"]` + `anyOf` 要求
@@ -92,6 +93,8 @@
   静默丢弃（空串回包、不写协议帧）；版本错 / 缺现代 `_meta` 必填 / `id:null` 交回主路径回
   标准错误帧（`-32022` 带 `data`、`-32602`、`-32600`）；只有 `Precheck::Proceed` 的合法
   截图才入截图队列。headless 无渲染器，恒回结构化 `isError`。
+- `export`（X1，§7.4）不走截图两拍旁路：作为普通 ops 请求同步经 `handle_message` /
+  `GuiDoc::export_image` 执行（GUI 离屏渲染写文件）；headless 宿主返回结构化错误。
 
 ## 6. 通用 `update` 工具（2026-12-29 U 批次）
 
@@ -184,10 +187,11 @@
   `SetFrameNumber`、`SetFrameName`、`SetFrameSize`、`SetFrameFollowGlobal`、
   `ReorderItems`/`ReorderRelative`、`SetGroup` 装入一条 `MultiCommand`。
 - 仍明确未覆盖（后续批次见 `plan.md` §MCP 命令注册表迁移与操作补全）：Pixmap normalize
-  字段（V5）、端点绑定/边标签/容器绑定（V4）、PNG/SVG 导出与视口/演示控制（X1/X2）、
-  Frame `follow_global_ratio` 开关（V3 暂缓）。绘制类型的**创建**已由 C1 的 `add_line` /
+  字段（V5）、端点绑定/边标签/容器绑定（V4）、视口/演示控制（X2）、Frame
+  `follow_global_ratio` 开关（V3 暂缓）。绘制类型的**创建**已由 C1 的 `add_line` /
   `add_elbow` / `add_polygon` / `add_freedraw` 覆盖；`update` 仍不改 `points` 等内部几何，
-  创建参数与 `update` 字段表的全面对齐（样式/link）留给 C2。
+  创建参数与 `update` 字段表的全面对齐（样式/link）留给 C2。PNG/SVG 导出已由 §7.4 的
+  独立 `export` 工具覆盖（不进 `update`）。
 
 ## 7. 操作注册表 `ops` 与文档操作命令（S2，2026-12-29）
 
@@ -202,6 +206,9 @@ pub trait OpsHost {
     fn session(&mut self) -> &mut Session;
     /// 宿主解码图片资产（仅创建类 `add_image` 需要；headless/测试宿主各自实现）
     fn load_image(&mut self, path: &std::path::Path) -> Result<RpcImage, String>;
+    /// 导出选区/整画布为 PNG/SVG 文件（仅 `export` 需要；X1）。默认/headless 宿主报错，
+    /// GUI 宿主经 `RpcDoc::export_image` 离屏渲染并写文件。
+    fn export_image(&mut self, req: &ExportRequest) -> Result<ExportReply, String>;
 }
 
 pub struct OpSpec {
@@ -213,8 +220,9 @@ pub struct OpSpec {
     pub execute: fn(&mut dyn OpsHost, &serde_json::Value) -> Result<serde_json::Value, String>,
 }
 // preferz_core::ops::{all, find, OpsHost}
-// rpc 层为所有 RpcDoc 提供 blanket impl（load_image 的 RpcError 取 message 文本），
+// rpc 层为所有 RpcDoc 提供 blanket impl（load_image / export_image 的 RpcError 取 message 文本），
 // CLI / GUI / 测试文档自动成为宿主；后续需要新宿主能力时给 trait 加带默认实现的方法。
+// RpcDoc::export_image 带默认实现（返回 headless 结构化错误），GuiDoc 覆盖之。
 ```
 
 ### 7.1 通用规则
@@ -272,7 +280,42 @@ pub struct OpSpec {
   字段对齐」；与既有创建命令一致，未识别键被忽略。
 - 工具数：28 → **32**（手写 17 → 11，ops 11 → 21）。
 
-### 7.4 回归测试锚点（S2 / C1）
+### 7.4 `export`：PNG / SVG 导出（X1，2026-12-29）
+
+> `export` 是注册表内唯一 app-op（不改文档、不入 undo）：目标解析、导出区域与像素上限
+> 校验在 core L1（`scene::export_region` / `Scene::expand_export_ids` /
+> `scene::MAX_EXPORT_PIXELS`），渲染与写文件在宿主。`RpcDoc::export_image` 默认实现返回
+> headless 结构化错误；GUI 的 `GuiDoc` 覆盖为离屏收集 + 软件光栅化（PNG）/ 矢量生成
+> （SVG），与 GUI 导出对话框共用离屏管线与 `theme.canvas_bg` 当前主题底色。工具数
+> 32 → **33**（手写 11 + ops 21 → 22）。
+
+| 参数 | 类型/取值 | 语义 |
+|---|---|---|
+| `format` | `"png"\|"svg"`（必填，大小写不敏感） | `png` = 离屏 tessellate + 软件光栅化编码；`svg` = 矢量生成（形状真矢量、Pixmap base64 内嵌、文字 `<text>` 近似、Frame 跳过，同 GUI 对话框） |
+| `path` | string（必填，非空白） | 输出文件路径（原样写，不自动改扩展名、不创建父目录；相对路径按服务器进程工作目录解析）；写失败 → 错误 |
+| `ids` | [uuid]（可选） | 目标 item；缺省/null：选区非空 → 选区，选区为空 → **整画布**（全部 item）；显式 `[]` → 错误 `'ids' must not be empty`；任一 id 不存在 → `no item with id <uuid>`。与 GUI 选区导出一致做**绑定文字双向联动**展开（容器 ↔ 绑定文本），去重排序 |
+| `scale` | number（可选，PNG 专用） | PNG 输出倍率（输出像素 = `ceil(region × scale)`），默认 2，合法范围 `(0, 8]`；SVG 给非空 `scale` → 错误 `'scale' only applies to 'format': 'png'`（SVG 恒 1 画布 px = 1 SVG 单位） |
+| `transparent` | bool（可选，默认 false） | `true` = 透明底（PNG alpha=0 / SVG 无底色矩形）；`false` = 当前主题画布底色（`theme.canvas_bg`，与 GUI 对话框默认一致） |
+
+- 导出区域：目标 item 的 `bounding_rect()` 并集向外扩 `EXPORT_REGION_PADDING = 8`
+  画布 px，宽高夹到至少 1px（与 GUI 选区导出共用 `preferz_core::scene::export_region`）。
+- 尺寸保护：PNG 输出像素数（`ceil(w×scale) × ceil(h×scale)`）超过
+  `MAX_EXPORT_PIXELS = 16_000_000` → 写文件前拒绝（`export size WxH exceeds the 16000000
+  pixel limit; lower 'scale' or export fewer items`）；GUI 光栅化器保留同上限兜底。
+- 返回：`{"path":"<原样>","format":"png"|"svg","width":W,"height":H,"bytes":N}`（外加
+  `ok`/`cmd`）；PNG 的 W/H 为输出像素，SVG 的 W/H 为 viewBox 尺寸（`ceil(region)`），
+  N 为文件字节数。
+- 宿主与错误：不修改文档、不产生 undo、不依赖选区/undo 状态；GUI 模式经代理桥或进程内
+  MCP 同步执行（UI 线程，阻塞至写文件完成）；headless 宿主（`CliDoc` 与测试宿主默认）
+  返回结构化错误 `export requires a running GUI instance (headless mode has no renderer);
+  open the PReferZ GUI first and call again through the proxy bridge`。参数/目标/像素上限
+  校验失败在调用宿主前返回，宿主不被调用。
+- 回归锚点：`ops::tests` 的 `export_*`（目标解析与选区/整画布回退、绑定文字展开、区域、
+  参数透传、校验与像素上限、宿主错误透传）；GUI 单测 `export_image_to_file`（PNG 解码
+  回读尺寸与像素、SVG 文本含 `<svg>` 与尺寸、透明/主题底）；`mcp_serve.rs` 的 GuiDoc 端到端；
+  `tests/mcp.rs` 的 headless 结构化 isError。
+
+### 7.5 回归测试锚点（S2 / C1 / X1）
 
 - `ops` 单测：注册表名称唯一且字典序、每个 op 的 schema 为 object 且 `description` 非空、
   `dispatch` 能命中每个 op 名；各 op 行为（含 `ids` 回退选区、去重、缺失 id 报错、
@@ -283,7 +326,8 @@ pub struct OpSpec {
 - schema↔实现一致性：`tools.rs` 遍历 ops 生成工具，断言 `tools/list` 含全部注册表 op 且
   与 `ops::all()` 一一对应；`add_shape` schema 枚举/别名与实现一致。
 - 集成 `crates/preferz/tests/mcp.rs`：新 op 经 `tools/call` 端到端（至少 `rotate`/`crop`/`z_order`，
-  以及创建类 `add_line`/`add_freedraw` 等）。
+  以及创建类 `add_line`/`add_freedraw` 等）；`export` headless 返回结构化 `isError`
+  （空画布报 `nothing to export`，有 item 报 GUI 指引），会话存活。
 
 ## 8. 回归测试锚点
 
@@ -293,15 +337,17 @@ pub struct OpSpec {
   `tools/call` 往返/isError/未知工具）；`tools.rs` 的
   `add_shape_schema_matches_implementation` 与 `update` schema 字段覆盖测试；
   `update.rs` 的 update 全字段/副作用/错误策略单测（含几何 `geometry_*`、`pixmap_crop_*`、
-  `chart_*`、`frame_*`）；
+  `chart_*`、`frame_*`）；`ops/tests.rs` 的注册表契约与各 op 行为（含 `export_*`）；
   `props.rs` 的 `field_specs_are_unique_and_described`、`shared_rule_helpers_match_rpc_and_gui_semantics`；
   `dispatch.rs` 的
   `add_shape_accepts_documented_aliases_and_canonical_names`。
 - 单测（GUI）：`preferz_app/mcp_serve.rs` 的
   `gui_poll_mcp_screenshot_interception_shares_protocol_validation`（直接驱动 `poll_mcp`：
   通知静默、版本错 `-32022` 带 data、缺 `clientCapabilities` `-32602`、`id:null` `-32600`、
-  合法现代/旧栈截图入队）与 `screenshot_frames_are_valid_mcp_results`（截图帧 `_meta`）。
+  合法现代/旧栈截图入队）与 `screenshot_frames_are_valid_mcp_results`（截图帧 `_meta`）；
+  `export_dialog.rs` 的导出图像单测（PNG 解码、SVG 文本、透明/主题底、失败不写文件）；
+  `mcp_serve.rs` 的 GuiDoc `export` 端到端（经 `tools/call` 写文件）。
 - 集成：`crates/preferz/tests/mcp.rs`（旧栈全流程、新栈 discover + `_meta` 校验、坏帧鲁棒、
   代理桥与降级、`update` 端到端、`update` Chart/Frame 字段端到端、`ops_registry_tools_end_to_end`、
-  `creation_ops_end_to_end`）。
+  `creation_ops_end_to_end`、`export_headless_reports_structured_error`）。
 - 契约一旦变更，先改本文件再改代码与测试。
