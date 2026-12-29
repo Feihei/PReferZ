@@ -115,7 +115,7 @@
 | `stroke_width` | number > 0 | Shape / Freedraw | Shape 描边宽 / Freedraw 基准笔宽 |
 | `dash` | `"solid"\|"dashed"\|"dotted"` | Shape | 描边线型 |
 | `fill` | color \| null | fillable Shape | 显式颜色 → `fill=Some` 且 `fill_follow_stroke=false`；null → 无填充并复位 `fill_style=solid` |
-| `fill_style` | `"solid"\|"hachure"\|"cross_hatch"\|"zigzag"\|"dots"` | fillable Shape 且有填充 | 仅最终 `fill` 非空时适用（旧态已有填充或同请求给 `fill`），否则不适用 |
+| `fill_style` | `"solid"\|"hachure"\|"crosshatch"\|"zigzag"\|"dots"` | fillable Shape 且有填充 | 仅最终 `fill` 非空时适用（旧态已有填充或同请求给 `fill`），否则不适用（`crosshatch` 与 `.prz` 内 serde 字面量同源） |
 | `sloppiness` | `"off"\|"architect"\|"artist"\|"cartoonist"` | Shape | 手绘抖动档 |
 | `roundness` | number 0..1 | Rectangle / Elbow | 圆角比例（同 GUI 过滤） |
 | `closed` | bool | Polyline | 闭合开关 |

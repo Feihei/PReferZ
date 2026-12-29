@@ -348,11 +348,13 @@
 ### 分批实施（每批独立 commit，文档 commit 先行）
 
 - [x] **U1 契约文档**（`docs(mcp)`）：`specs/mcp-protocol.md` §6 字段表/错误策略/未覆盖清单；plan 本批次。
-- [ ] **U2 实现**（`feat(mcp)`）：新增 `preferz-core/src/rpc/update.rs`（`update` 命令）接入 `dispatch`；
+- [x] **U2 实现**（`feat(mcp)`，`772c0c9`）：新增 `preferz-core/src/rpc/update.rs`（`update` 命令）接入 `dispatch`；
   `tools.rs` 增第 19 个工具 `update`（schema 全量字段 + 字典序）；同步工具计数注释/断言。
-- [ ] **U3 测试与归档**（`test(mcp)` / `docs(mcp)`）：update 单测（每字段语义、颜色联动副作用、
-  混选适用性、未知字段/空更新/错误不改文档、单 undo 回滚、group/z_order）；MCP 工具 schema↔
-  实现一致性与端到端 `tools/call update`；README/help 计数；CHANGELOG；全量门禁。
+- [x] **U3 测试与归档**（`test(mcp)` / `docs(mcp)`）：update 单测 9 项（`update.rs` tests：link/多字段+undo/
+  颜色联动+绑定文字/文本颜色/折线与肘线/Pixmap+Frame/混选与校验/z_order+group/fill 清空与 fill_style 前提）；
+  `tools.rs` `update_schema_matches_implementation_fields`；`tests/mcp.rs` `update_tool_end_to_end`；
+  README/help 计数 19；CHANGELOG；全量门禁 fmt/clippy/test 全绿（598 passed, 2 ignored）。
+  收尾 `docs(mcp)`：spec `crosshatch` 字面量修正 + README 19 工具计数 + plan/CHANGELOG 归档。
 
 验收：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
 `cargo test --workspace` 全绿。
