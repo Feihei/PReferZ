@@ -2673,3 +2673,49 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **工具计数与文案**：MCP 工具 **32 → 33**（手写 11 + ops 22）；`rpc/tools.rs` 断言改名 `has_thirty_three_tools_unique_and_sorted`，`rpc/mcp.rs` 计数断言 3 处同步；README（中英）、CLI `--help COMMANDS`/NOTES、`rpc/mod.rs` 文档、`ops/mod.rs` 模块文档与 `gen_help_doc.rs` 同步，重新生成 `assets/help.prz` / `help-en.prz`。
 - **测试与门禁**：`ops/tests.rs` 注册表计数 21 → 22 并新增 `export_resolves_selection_whole_canvas_and_bound_text`（空画布先报 nothing to export 且不调宿主；整画布 region 外扩 8 与 ids 含绑定文字；选区 SVG；显式 ids 去重；大写格式归一）与 `export_validates_before_calling_host_and_enforces_pixel_cap`（11 种参数错误均不调宿主；@2x 触 16000000 上限；SVG 不受限；宿主错误透传）；GUI `export_dialog.rs` 新增 `export_image_to_file_writes_png_and_svg`（2x 透明 PNG 解码校验、1x 主题底色角像素、SVG 底色有无、写失败报错与文件未建）；`mcp_serve.rs` 新增 `gui_doc_export_tool_writes_png_and_svg`（真实 `tools/call` 走 GuiDoc 写 PNG/SVG、空 path isError）；`tests/mcp.rs` 新增 `export_headless_reports_structured_error`（空画布校验错误 → add_shape → headless 结构化错误 → 会话存活）。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**638 passed, 2 ignored**）。
 - **边界**：仅同步写文件（不走 GUI 对话框异步两拍）；仅支持 PNG/SVG（JPG/WebP/批量导出目录仍属 GUI 对话框）；`export` 直接进 ops 注册表 + `OpsHost`，未触发 S4。
+
+### MCP app-op：`viewport` / `present` 视口与演示控制（X2，2026-12-29，`2c4998b` / `9a8451b`）
+
+> 承接 X1 的首个 app-op，落地 X 批次第二项：把 GUI 的**会话态**（视口、演示模式）交给 agent。
+> 契约先行 `2c4998b`（`specs/mcp-protocol.md` §3 / §5 / §7.5 + 工具计数 / §7.6 锚点），实现 `9a8451b`；未 push。
+
+- **新增 `viewport` op（`preferz-core/src/ops/app.rs`，注册表第 23 个 op）**：唯一在 core 内直接完成、
+  不需宿主能力的会话态 op——只写 `Session.viewport`，**不入 undo、不置脏、不改 items/sqlar**。
+  `action`：`zoom`（绝对倍率，`set_zoom_centered` 钳到交互范围 0.1–10，返回生效值）/ `center`
+  （`x`/`y` 改为视口中心画布坐标）/ `fit`（复用 `ViewportState::fit_to_content`，90% 填充、不钳
+  min/max，`target` 缺省「给了 `ids` 即 `ids`，否则 `all`」，支持 `all`/`selection`/`ids`）/
+  `reset`（100% + 原点）。返回 `{action, zoom, pan_x, pan_y}`，与 `stats.viewport` 同口径。
+  先校验后写入：空场景 / 空选区 / 空 `ids` / 不存在 id / `ids` 与 `target` 冲突（`field 'ids' only
+  applies to 'target': 'ids'`）/ 非正 `zoom` 全部在赋值前报错，视口不动。
+- **新增 `present` op（同文件，第 24 个 op）**：`action` = `start` / `exit` / `next` / `prev` /
+  `goto` / `status`，返回 `{active, index, count}`（`index` 1 基页码、未激活为 0，`count` 未激活时
+  也给出可用页数）。页码语义与右下角 `1 / N` 一致；`goto` 缺 `index` / `< 1` / 非整数在 core 拒绝，
+  越界由宿主按实际页数报 `'index' must be between 1 and N`；首尾页 `next` / `prev` 是 no-op；
+  `start` / `exit` 都幂等；未激活时翻页报 `presentation is not active ...`。
+- **宿主接口**：`RpcDoc::present_control(action) -> Result<PresentReply, RpcError>` 带默认实现返回
+  结构化错误 `presentation requires a running GUI instance (headless mode has no window); open the
+  PReferZ GUI first and call again through the proxy bridge`（`CliDoc` 零改动）；`OpsHost` 同名默认
+  方法 + blanket impl 转发。新类型 `PresentAction` / `PresentReply` 在 `rpc/doc.rs` 定义、
+  `rpc/mod.rs` re-export。
+- **GUI 侧（`preferz_app/present.rs`）**：抽出 `present_slide_ids()`（编号升序 + 宽高 ≥ 10 画布 px，
+  进入演示与状态查询共用同一判定）与 `present_status()`；新增 `PReferZApp::present_control(ctx, action)`
+  与键盘 `F5` / PageUp/PageDown 同源（`start` = `enter_present`、`exit` = `exit_present`、
+  翻页 = `present_goto`，全屏切换与逐帧过渡动画不变）；`enter_present` 改为复用 `present_slide_ids`，
+  行为不变。`GuiDoc::present_control` 一行转发（`mcp_serve.rs`）。
+- **工具计数与文案**：MCP 工具 **33 → 35**（手写 11 + ops 24）；`rpc/tools.rs` 断言改名
+  `has_thirty_five_tools_unique_and_sorted`，`rpc/mcp.rs` 计数断言 3 处、`ops/tests.rs` 注册表计数
+  22 → 24 同步；README（中英）、CLI `--help COMMANDS`/NOTES（含 §7.5 指引）、`rpc/mod.rs` /
+  `ops/mod.rs` 模块文档与 `gen_help_doc.rs` 同步，重新生成 `assets/help.prz` / `help-en.prz`。
+- **测试与门禁**：`ops/tests.rs` 新增 `viewport_zoom_center_fit_reset_and_validation`（zoom 钳制与
+  返回、center 改 pan、fit all/selection/ids 的目标并集与 90% 公式、reset、11 种错误均不改视口）与
+  `present_actions_route_to_host_and_validate`（动作大小写归一、goto 1 基页码透传、6 种参数错误不调
+  宿主、宿主错误透传）；GUI `present.rs` 新增 `present_control_start_exit_navigate_and_status`
+  （无合格画框报错、5×5 画框被忽略、start 幂等、末页/首页 no-op、goto 越界、exit 还原进入前视口）；
+  `tests/mcp.rs` 工具列表补 `viewport` / `present` 并新增 `viewport_tool_controls_session_view`
+  （headless 亦可改视口、与 `stats.viewport` 同口径、view state 不入 undo、空画布 fit 与非法 action isError）
+  与 `present_headless_reports_structured_error`（headless 结构化错误 + 参数错误更早拒绝 + 会话存活）。
+  非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` /
+  `cargo test --workspace` 全绿（**643 passed, 2 ignored**）。
+- **边界**：`viewport` 是会话态——演示模式激活期间视口由当前幻灯片驱动，改动要退出演示后才可见；
+  `present` 不改文档、不刷新页序（幻灯片快照与 GUI 一致，进入时固化）；两者都未触发 S4
+  （会话/文件类 `open`/`save`/`list`/`select` 仍未入注册表）；X3（剪贴板 / `select` 模式补全）为 X 批次剩余项。
