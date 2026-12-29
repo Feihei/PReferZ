@@ -361,6 +361,72 @@
 
 ---
 
+## MCP 命令注册表迁移与操作补全（R 批次，2026-12-29 立项）
+
+> 借 artcraft「操作注册表」思路：把可序列化的文档操作收进 core L1 的单一描述表
+> （名字、参数与字段 schema、校验、适用 kind、算出的变更批次），RPC `dispatch` / JSONL /
+> MCP 工具（含 `inputSchema`）/ GUI 属性栏共用同一语义来源；不引入动态插件/反射，
+> 交互拖拽与模态 UI 不进注册表。核心 `Command` 仍是撤销原语，注册表是它上面的可调用层。
+> 两条线：**迁移 MCP 到命令注册表（S 批次）** + **补全 MCP 操作（V / C / X 批次）**。
+
+### 本轮进度（2026-12-29 会话）
+
+| 项 | 状态 | 提交 / 说明 |
+|---|---|---|
+| M 批次：MCP 2026-07-28 合规修复（M1–M4） | ✅ 已归档 | `5f1a028` / `0b40577` / `bbd806c` / `abde3dc` |
+| U 批次：通用 `update` 工具（23 字段，第 19 个工具） | ✅ 已归档 | 契约 `10c947d`、实现 `772c0c9`、归档 `42464f2` |
+| S1 前置：属性引擎抽取（行为不变） | ✅ | `ed873ac`：新增 `preferz-core/src/props.rs`（`field_specs` / `PropPatch` / `plan` / `parse_color`）；`rpc/update.rs` 变薄适配层；MCP `update` schema 由字段表生成（599 passed, 2 ignored） |
+| 属性语义收口 | 🔶 | 引擎已就位，但调用方只有 RPC；GUI 属性栏尚未接入（S1-G） |
+| S1 字段补全 + GUI 接入（V1 + S1-G） | ⏳ | **下一步** |
+
+### S 批次：注册表迁移节奏（判断标准：该命令族马上要改 + 参数为平铺 JSON/无交互态/对应一条 undo + 已有三层测试兜底）
+
+| 阶段 | 内容 | 触发时机 | 状态 |
+|---|---|---|---|
+| **S1** | 属性引擎落地：`props` 补 V1 字段（几何变换、Pixmap crop），`update` 与 MCP schema 自动跟随；GUI `preferz_app/props.rs` 属性栏接入 `props`（先接 `color` / `stroke_width` / `fill` / `dash` / `text` / `background` 等与 `update` 重复的字段，删掉重复的联动实现） | 现在 | ⏳ |
+| **S2** | 搭 `ops` 注册表骨架（`OpSpec{name, params, execute}`），迁移无交互状态的文档操作：`move` / `rotate` / `scale` / `flip` / `crop` / `normalize` / `arrange` / frame preset 与重编号；`group` / `z_order` 的独立命令并入同一入口 | S1 落地后 / 做变换类命令前 | ⏳ |
+| **S3** | 创建类 `add_shape` / `add_text` / `add_image` / `add_chart` / `add_mermaid` / `add_item` 迁入注册表，schema 由注册表生成；**与 C 批次（创建类型补全）同一批进行**——旧创建命令随新增创建类型一起迁移（M4 的 `rect`/`circle` schema 漂移即手工双写所致） | 做 C 批次时 | ⏳ |
+| **S4** | 会话/文件命令 `open` / `save` / `list` / `select` 与 `RpcDoc` 一起迁移；之后新增 app-ops（导出 / 视口 / 演示 / 剪贴板），只暴露 headless 可执行或 GUI 侧拦截的那部分 | 做 X 批次时 | ⏳ |
+
+不迁移：`undo` / `redo` / `ping` / `server/discover` / `screenshot`（协议控制或依赖 egui 上下文）；
+GUI 拖拽预览/缩放等瞬时交互；模态 UI（设置、导出对话框、取色器）。
+
+### V 批次：属性补全（`update` 字段）
+
+| 子批 | 字段 / 能力 | 依赖 | 状态 |
+|---|---|---|---|
+| **V1** | `x` `y`（绝对画布位置）、`rotation`（绝对角度，度）、`flip_h` `flip_v`（绝对布尔）；Pixmap `crop`（原图像素坐标，`SetPixmapProps::with_crop`、`CropRect::clamp_to`） | 复用现有 core 命令（`MoveItems` / `TransformItem` / `SetPixmapProps` 等）；实施前核实 Text、绑定文字、成组移动与 GUI `apply_transform` 规则，写入 spec §6 | ⏳（与 S1 同批） |
+| **V2** | Chart：`chart_type` / `labels` / `values` / 颜色 / 描边 / 抖动 | 新增 `SetChart` 类命令（图表目前建后不可改，GUI 也无属性面板） | ⏳ |
+| **V3** | Frame：`name` / `width` / `height`；`follow_global_ratio` 暂缓 | 新增 `SetFrameName`（`Item::set_frame_name` 已有）、`SetFrameSize`（需定锚点语义：左上或中心；GUI 预设为中心锚定）；`follow_global_ratio` 需 `RpcDoc` 暴露全局比例 | ⏳ |
+| **V4** | Shape `label`（边标签）；端点绑定 `start_binding` / `end_binding`；`container_id` | 新增 `SetShapeLabel`；绑定类锚点语义复杂，单独设计 | ⏳ |
+| **V5** | Pixmap `normalize`；`select` 的 `additive` schema 暴露 | 先核对 GUI 语义 | ⏳ |
+
+暂缓不入 `update`：`fixed_segments` / `points`（内部几何数据）、绑定内部缓存字段。
+
+### C 批次：创建类型补全（与 S3 同批迁移旧 `add_*`）
+
+| 子批 | 内容 | 状态 |
+|---|---|---|
+| C1 | 补齐 `line` / `elbow` / `polygon` / `freedraw` 的 MCP 创建入口（参数化点列、闭合/曲线/箭头等与 `add_shape` 对齐）；同时把 `add_shape` / `add_text` / `add_image` / `add_chart` / `add_mermaid` / `add_item` 迁入 ops 注册表并让 schema 自动生成 | ⏳ |
+| C2 | 创建参数与 update 字段表对齐（创建时可直接带 link / 样式），创建后同一字段表复用 | ⏳ |
+
+### X 批次：导出、视口、演示、剪贴板
+
+| 子批 | 内容 | 约束 | 状态 |
+|---|---|---|---|
+| X1 | PNG / SVG 导出工具（选区或整画布） | 渲染依赖 binary 层 egui Context：GUI 模式可用（走代理），headless 返回结构化错误 | ⏳ |
+| X2 | 视口控制（缩放 / 平移 / fit）、演示模式切换与翻页 | GUI 会话态，走 app-ops，不改文档 | ⏳ |
+| X3 | 剪贴板复制 / 粘贴、`select` 模式补全 | `select` additive 与 V5 合并 | ⏳ |
+
+### 验收与顺序
+
+每批独立 commit（文档 commit 先行，文档/实现分开），`cargo fmt --all --check`、
+`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；
+契约变更先改 `specs/mcp-protocol.md`。推进顺序：**S1（V1 字段 + GUI 接入）→ S2 →
+V2 / V3 → C1（含 S3 创建类迁移）→ X**。
+
+---
+
 ## 远期 / 未决
 
 > 详细记录在本地 `.issues/issues.md`（gitignore 排除、不入库）。

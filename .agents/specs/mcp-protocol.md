@@ -89,8 +89,10 @@
 ## 6. 通用 `update` 工具（2026-12-29 U 批次）
 
 > 目标：补齐「新建后无法改属性」的空白（链接、样式、文本、z-order、编组等），
-> 一个工具覆盖跨类型通用属性与按 kind 适用属性；实现落在 `rpc/update.rs`，
-> 经同一 undo 通道原子提交（单条 `MultiCommand` = 一条 undo 记录）。
+> 一个工具覆盖跨类型通用属性与按 kind 适用属性；属性语义在 `preferz-core/src/props.rs`
+> （字段表 / 解析校验 / 适用性与变更规划，L1 egui-free），`rpc/update.rs` 为 RPC 薄适配层；
+> MCP `update.inputSchema` 由 `props::field_specs()` 生成；经同一 undo 通道原子提交
+> （单条 `MultiCommand` = 一条 undo 记录）。
 
 ### 6.1 请求形态与错误策略
 
@@ -104,7 +106,7 @@
 | 空更新 | 无字段 → 错误；有字段但值全与现状相同 → 不入 undo，返回 `changed:false, updated:0` |
 | 响应 | `{"updated": <实际变化的目标数>, "changed": <是否入栈>}`；整次调用一条 undo，`undo` 一步回滚（含颜色联动副作用） |
 
-### 6.2 字段表（`update` = JSONL 命令 = MCP 工具，schema 全量声明）
+### 6.2 字段表（`update` = JSONL 命令 = MCP 工具；字段表 [`props::field_specs`] 为单一事实源，schema 自动生成）
 
 | 字段 | 类型/取值 | 适用 kind | 语义 |
 |---|---|---|---|
@@ -142,9 +144,9 @@
   `SetSloppiness`、`SetRoundness`、`SetClosed`、`SetCurveType`、`SetArrowHeads`、
   `SetTextStyle`、`EditTextContent`、`SetFreedrawStyle`、`SetPixmapStyle`、`SetFrameNumber`、
   `ReorderItems`/`ReorderRelative`、`SetGroup` 装入一条 `MultiCommand`。
-- v1 明确未覆盖（留待后续批次，见 `plan.md` U 批次后续）：Chart 属性（颜色/数据）、Pixmap
-  crop/normalize、旋转/缩放/翻转/绝对定位、Frame 名称/尺寸/比例、端点绑定/边标签/容器绑定
-  创建、新增绘制类型（line/elbow/polygon/freedraw）、PNG/SVG 导出、视口/演示控制。
+- v1 明确未覆盖（后续批次见 `plan.md` §MCP 命令注册表迁移与操作补全）：Chart 属性（颜色/数据，V2）、
+  Pixmap crop/normalize 与绝对定位/旋转/翻转（V1/V5）、Frame 名称/尺寸/比例（V3）、端点绑定/边标签/
+  容器绑定（V4）、新增绘制类型 line/elbow/polygon/freedraw（C1）、PNG/SVG 导出与视口/演示控制（X1/X2）。
 
 ## 7. 回归测试锚点
 
@@ -153,7 +155,8 @@
   `every_success_result_carries_server_info_meta`、`tools/list` 排序与缓存字段、
   `tools/call` 往返/isError/未知工具）；`tools.rs` 的
   `add_shape_schema_matches_implementation` 与 `update` schema 字段覆盖测试；
-  `update.rs` 的 update 全字段/副作用/错误策略单测；`dispatch.rs` 的
+  `update.rs` 的 update 全字段/副作用/错误策略单测；`props.rs` 的
+  `field_specs_are_unique_and_described`；`dispatch.rs` 的
   `add_shape_accepts_documented_aliases_and_canonical_names`。
 - 单测（GUI）：`preferz_app/mcp_serve.rs` 的
   `gui_poll_mcp_screenshot_interception_shares_protocol_validation`（直接驱动 `poll_mcp`：

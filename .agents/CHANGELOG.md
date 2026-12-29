@@ -2599,3 +2599,13 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **MCP 第 19 个工具与前端口径**：`rpc/tools.rs` 增 `update`（字典序位于 `undo` 之后），`inputSchema` 覆盖全部 24 字段（`additionalProperties:false`）；`rpc/mod.rs`/`cli/mod.rs`/`examples/gen_help_doc.rs`/`README.md` 同步 18→19，`--help COMMANDS` 与 NOTES 增 `update`；`tests/mcp.rs` 断言含 `update`。spec 修正 `fill_style` 字面量 `cross_hatch` → `crosshatch` 并补 `rpc/update.rs` 锚点。
 - **测试与门禁**：单测 `update.rs` 9 项（link 设置/替换/清空与 undo；多字段+单 undo 往返；描边色联动填充+绑定文字；Text 显式色与多字段；Polyline/Elbow；Pixmap/Frame；混选公共字段与校验错误；z_order/group；fill 清空与 fill_style 前提）；`tools.rs` `update_schema_matches_implementation_fields`（schema 属性集 = 实现字段表，逐字段空值请求不报 unknown update field）；`tests/mcp.rs` `update_tool_end_to_end`（旧栈握手 → add_shape → `tools/call update` 改 link/color/stroke_width/fill/fill_style/roundness → list full 校验 → 未知字段 isError → undo 回滚）。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**598 passed, 2 ignored**）。
 - **v1 未覆盖**（见 spec §6 清单）：Chart 颜色/数据修改、Pixmap crop/normalize、rotate/scale/flip/绝对定位、Frame 名称/尺寸/比例、端点绑定/边标签、line/elbow/polygon/freedraw 创建、PNG/SVG 导出、视口/演示控制、`select` 的 additive schema 等，后续批次按需立项。
+
+### MCP 属性引擎抽取（S1 前置，2026-12-29，`ed873ac`）
+
+> 用户拍板「A 路线」：先把 `update` 的属性语义收口到 core 共享引擎（行为不变），再补下一批字段并让 GUI 属性栏接入。本提交为纯重构，未 push。
+
+- **新增 `preferz-core/src/props.rs`（L1，egui-free）**：`field_specs()` 字段描述表（23 个字段的名称、JSON Schema 片段、LLM 描述；按字段名唯一），`PropPatch::parse` 解析校验（未知字段 / 类型 / 范围 / 枚举大小写不敏感），`props::plan(scene, targets, &patch) -> Plan` 按 kind 判定适用性并构造批量命令（含 Shape 描边色→跟随填充/绑定文字联动），`parse_color` 迁入 `props`（`rpc::protocol::parse_color` 保留 re-export）。
+- **`rpc/update.rs` 改为薄适配层**：目标解析（`ids` / 选区回退 / 去重 / 存在性）→ `props::plan` → `MultiCommand` 入栈 → 返回 `{updated, changed}`；原 9 项单测保留。
+- **MCP schema 同源**：`rpc/tools.rs` 的 `update.input_schema` 改为 `update_schema()` 从 `props::field_specs()` 生成，删除手写 23 字段；`update_schema_matches_implementation_fields` 继续把关。
+- **测试与门禁**：新增 `props::tests::field_specs_are_unique_and_described`（字段名唯一 + 每个字段有非空 description）；非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**599 passed, 2 ignored**）。
+- **文档纠偏**：U 批次实现的 `update` 属性字段实际为 **23 个**（schema 共 24 个属性含 `ids`），上文「24 字段」系笔误；后续路线见 `plan.md` §MCP 命令注册表迁移与操作补全（S/V/C/X 批次）。
