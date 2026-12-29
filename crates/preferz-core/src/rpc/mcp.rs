@@ -10,7 +10,8 @@
 //!   `io.modelcontextprotocol/protocolVersion` 与
 //!   `io.modelcontextprotocol/clientCapabilities`；版本不认识回 -32022
 //!   （`error.data = {supported, requested}`），缺必填元数据回 -32602；`ping` 已移除
-//!   （回 -32601）；所有 result 带 `resultType: "complete"`。
+//!   （回 -32601）；所有成功结果带 `resultType: "complete"` 与
+//!   `_meta["io.modelcontextprotocol/serverInfo"]`。
 //! - 旧栈（≤2025-11-25 兜底）：`initialize` + `notifications/initialized` 握手、
 //!   `ping` 回空对象、不校验 `_meta`（完全不带 `_meta` 的请求按旧栈兼容）。
 //!
@@ -35,6 +36,8 @@ const LEGACY_KNOWN_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18
 const META_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CLIENT_CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 const META_RESERVED_PREFIX: &str = "io.modelcontextprotocol/";
+/// 结果 `_meta` 上的服务端身份键（2026-07-28 `ResultMetaObject` SHOULD 项）。
+pub const META_SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
 
 // JSON-RPC 2.0 保留错误码 + 2026-07-28 spec 保留段（-32020..-32099）。
 pub(crate) const PARSE_ERROR: i64 = -32700;
@@ -188,7 +191,6 @@ pub fn handle_message(doc: &mut impl RpcDoc, line: &str) -> Option<Value> {
                 Ok(json!({
                     "supportedVersions": [PROTOCOL_VERSION],
                     "capabilities": { "tools": {} },
-                    "serverInfo": server_info(),
                     "instructions": "Single-document PReferZ canvas. Tools act on the \
                 current document directly (new/open/save manage files; list reads state; \
                 add_* / delete / move / undo / redo mutate through the undo stack).",
@@ -210,7 +212,12 @@ pub fn handle_message(doc: &mut impl RpcDoc, line: &str) -> Option<Value> {
     };
 
     Some(match result {
-        Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
+        Ok(mut v) => {
+            // 2026-07-28 要求每个成功结果 SHOULD 在 `_meta` 里带 serverInfo；
+            // discover 不再放顶层字段（rmcp 3.2.0 也只从 `_meta` 读取身份）。
+            attach_server_info(&mut v);
+            json!({ "jsonrpc": "2.0", "id": id, "result": v })
+        }
         Err((code, message)) => error_response(id, code, &message),
     })
 }
@@ -254,6 +261,22 @@ fn server_info() -> Value {
         "title": "PReferZ",
         "version": env!("CARGO_PKG_VERSION"),
     })
+}
+
+/// 给成功结果对象附上 `_meta["io.modelcontextprotocol/serverInfo"]`（保留已有
+/// `_meta` 键）。`handle_message` 统一调用；GUI 截图帧（`mcp_serve.rs`）同样复用，
+/// 保证每个结果都带服务端身份（2026-07-28 `ResultMetaObject` SHOULD 项）。
+pub fn attach_server_info(result: &mut Value) {
+    let Value::Object(map) = result else {
+        return;
+    };
+    let meta = map.entry("_meta".to_string()).or_insert_with(|| json!({}));
+    if !meta.is_object() {
+        *meta = json!({});
+    }
+    if let Value::Object(meta_map) = meta {
+        meta_map.insert(META_SERVER_INFO_KEY.to_string(), server_info());
+    }
 }
 
 fn error_response(id: Value, code: i64, message: &str) -> Value {
@@ -329,9 +352,14 @@ mod tests {
     #[test]
     fn ping_split_by_stack() {
         let mut doc = TestDoc::new();
-        // 旧栈：回空对象
+        // 旧栈：无业务字段（仅统一附加的结果 _meta）
         let resp = handle_message(&mut doc, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).unwrap();
-        assert_eq!(result_of(&resp), &json!({}));
+        let result = result_of(&resp);
+        assert!(result.get("resultType").is_none(), "{result}");
+        assert_eq!(
+            result["_meta"][META_SERVER_INFO_KEY]["name"], "preferz",
+            "{result}"
+        );
         // 新栈（带完整 _meta）：ping 已移除 → -32601
         let resp = handle_message(
             &mut doc,
@@ -355,8 +383,50 @@ mod tests {
             json!([PROTOCOL_VERSION]),
             "{result}"
         );
-        assert_eq!(result["serverInfo"]["name"], "preferz");
+        // 身份只在 result._meta（2026-07-28 DiscoverResult 无顶层 serverInfo）
+        assert!(result.get("serverInfo").is_none(), "{result}");
+        let info = &result["_meta"][META_SERVER_INFO_KEY];
+        assert_eq!(info["name"], "preferz");
+        assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(result["resultType"], "complete");
+    }
+
+    /// 2026-07-28 `ResultMetaObject`：所有成功结果的 `_meta` 都带 serverInfo
+    /// （含旧栈兼容结果与 discover/tools，截图帧由 GUI 侧单测覆盖）。
+    #[test]
+    fn every_success_result_carries_server_info_meta() {
+        let mut doc = TestDoc::new();
+        let modern = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
+        let cases = [
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{{modern}}}}}"#),
+            format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{{modern}}}}}"#),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{{modern},"name":"stats","arguments":{{}}}}}}"#
+            ),
+            r#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#
+                .to_string(),
+            r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#.to_string(),
+        ];
+        for line in cases {
+            let resp = handle_message(&mut doc, &line).unwrap_or_else(|| panic!("no resp: {line}"));
+            let result = result_of(&resp);
+            assert_eq!(
+                result["_meta"][META_SERVER_INFO_KEY]["name"], "preferz",
+                "missing serverInfo _meta for: {line} -> {result}"
+            );
+            assert_eq!(
+                result["_meta"][META_SERVER_INFO_KEY]["version"],
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+        // 错误响应不带 result/`_meta.serverInfo`
+        let resp = handle_message(
+            &mut doc,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#,
+        )
+        .unwrap();
+        assert!(resp.get("result").is_none());
+        assert!(resp["error"].get("data").is_none());
     }
 
     #[test]

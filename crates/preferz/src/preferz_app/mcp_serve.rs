@@ -39,7 +39,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use egui::{ColorImage, Context};
-use preferz_core::rpc::{handle_message, RpcDoc, RpcError, RpcImage, ScreenshotReply};
+use preferz_core::rpc::{
+    attach_server_info, handle_message, RpcDoc, RpcError, RpcImage, ScreenshotReply,
+};
 use preferz_fileio::{PrzFile, ViewportMeta};
 use serde_json::{json, Value};
 
@@ -941,40 +943,34 @@ fn encode_screenshot_png(
 
 /// 截图成功 → MCP result：image content（base64 PNG）+ 尺寸摘要 text。
 fn screenshot_result_frame(req_id: &Value, shot: &ScreenshotReply) -> String {
-    json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "result": {
-            "content": [
-                {
-                    "type": "image",
-                    "data": base64_encode(&shot.png),
-                    "mimeType": "image/png",
-                },
-                {
-                    "type": "text",
-                    "text": format!("{}x{} PNG, {} bytes", shot.width, shot.height, shot.png.len()),
-                },
-            ],
-            "isError": false,
-            "resultType": "complete",
-        },
-    })
-    .to_string()
+    let mut result = json!({
+        "content": [
+            {
+                "type": "image",
+                "data": base64_encode(&shot.png),
+                "mimeType": "image/png",
+            },
+            {
+                "type": "text",
+                "text": format!("{}x{} PNG, {} bytes", shot.width, shot.height, shot.png.len()),
+            },
+        ],
+        "isError": false,
+        "resultType": "complete",
+    });
+    attach_server_info(&mut result);
+    json!({ "jsonrpc": "2.0", "id": req_id, "result": result }).to_string()
 }
 
 /// 截图失败 → isError result（工具级失败语义，会话不被单次调用杀死）。
 fn screenshot_error_frame(req_id: &Value, message: &str) -> String {
-    json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "result": {
-            "content": [ { "type": "text", "text": message } ],
-            "isError": true,
-            "resultType": "complete",
-        },
-    })
-    .to_string()
+    let mut result = json!({
+        "content": [ { "type": "text", "text": message } ],
+        "isError": true,
+        "resultType": "complete",
+    });
+    attach_server_info(&mut result);
+    json!({ "jsonrpc": "2.0", "id": req_id, "result": result }).to_string()
 }
 
 // ─────────────────────────── 逻辑钩子接线 ───────────────────────────
@@ -1681,12 +1677,20 @@ mod tests {
         assert_eq!(result["content"][0]["data"], base64_encode(&[1, 2, 3]));
         assert_eq!(result["content"][1]["type"], "text");
         assert_eq!(result["content"][1]["text"], "320x240 PNG, 3 bytes");
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "preferz"
+        );
 
         let frame: Value =
             serde_json::from_str(&screenshot_error_frame(&json!(43), "boom")).unwrap();
         assert_eq!(frame["id"], 43);
         assert_eq!(frame["result"]["isError"], true);
         assert_eq!(frame["result"]["content"][0]["text"], "boom");
+        assert_eq!(
+            frame["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "preferz"
+        );
     }
 
     // ───────── 跨进程写锁：MCP save 路径（ADR-0009 / T5） ─────────

@@ -124,7 +124,13 @@ fn legacy_stack_full_session() {
     p.send(&rpc(2, "ping", json!({})));
     let resp = p.read();
     assert_eq!(resp["id"], 2);
-    assert_eq!(resp["result"], json!({}));
+    // 旧栈 ping 无业务字段，但统一附带结果 _meta（serverInfo SHOULD 项）
+    let result = resp["result"].as_object().expect("ping result object");
+    assert_eq!(result.len(), 1, "{resp}");
+    assert_eq!(
+        resp["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "preferz"
+    );
 
     // 3) tools/list：18 个工具 + 缓存元数据
     p.send(&rpc(3, "tools/list", json!({})));
@@ -245,6 +251,12 @@ fn new_stack_discover_and_meta_validation() {
     let resp = p.read();
     assert_eq!(resp["result"]["supportedVersions"], json!(["2026-07-28"]));
     assert_eq!(resp["result"]["resultType"], "complete");
+    // 身份在 result._meta（2026-07-28 DiscoverResult 无顶层 serverInfo）
+    assert!(resp["result"].get("serverInfo").is_none(), "{resp}");
+    assert_eq!(
+        resp["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "preferz"
+    );
 
     // 缺 _meta 的 discover → -32602（现代专属方法）
     p.send(&rpc(2, "server/discover", json!({})));
@@ -260,6 +272,10 @@ fn new_stack_discover_and_meta_validation() {
     let resp = p.read();
     assert_eq!(resp["result"]["isError"], false, "{}", resp);
     assert_eq!(resp["result"]["resultType"], "complete");
+    assert_eq!(
+        resp["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "preferz"
+    );
 
     // 不认识的 _meta 版本 → -32022，且 error.data 带 supported/requested
     p.send(&rpc(
@@ -308,7 +324,10 @@ fn robustness_parse_error_and_batch_reject() {
     // 坏帧后服务器仍活着
     p.send(&rpc(1, "ping", json!({})));
     let resp = p.read();
-    assert_eq!(resp["result"], json!({}));
+    assert_eq!(
+        resp["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "preferz"
+    );
 }
 
 // ─────────────────────────── 代理桥（GUI 内嵌监听）───────────────────────────
