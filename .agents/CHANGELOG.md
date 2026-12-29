@@ -2841,3 +2841,69 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - 门禁：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`（零警告）与
   `cargo test --workspace` 全绿（**653 passed, 2 ignored**，较 X3 净增 3 个测试函数）。GUI 实窗连线吸附渲染与
   容器文字排版联动、外部客户端配合锚点数值的手感列入人工复验。
+
+### C2：创建参数与 `update` 字段表对齐（2026-12-29，`e14c8ab` / `b170c13`）
+
+> 契约先行 `e14c8ab`（`specs/mcp-protocol.md` 新增 §7.10，同步更新 §6.2 与 §7.3 的「留给 C2」待办句、
+> header 状态与 §8 锚点），实现 `b170c13`（归档为第三个 docs commit）；未 push。MCP 工具总数不变
+> （**37 = 手写 7 + ops 30**），`ops::all()` 不变；所有既有创建参数、默认值、返回结构与报错文案保持
+> 不变（开放 `add_line` 给 `fill` 仍报原 `requires a closed line` 文案）。至此 **R 路线图下 S（S1–S4）、
+> V（V1–V5）、C（C1–C2）、X（X1–X3）既定子批全部闭环**；V3 的 `follow_global_ratio` 按原决策继续暂缓。
+
+- **同源预演而非规则复制（`ops/create.rs`）**：新增 `apply_update_fields(scene, item, req, allowed)`——
+  从请求 JSON 筛出该 op 共享字段白名单内的键，非空则 `props::PropPatch::parse` 校验（完全复用 `update`
+  的颜色/枚举/范围/可空解析），在 `scene.clone()` 临时 `Scene` 上加入构造好的基础 `item` 并执行
+  `props::plan` 返回的全部命令（`cmd.redo(&mut tmp)`），随后**只回读新 item 的最终快照**（含 `link`、
+  样式联动、`label`、端点绑定后固化的 `points`/`base_size`/`transform`）。真实会话仍只 push **一条
+  `AddItem::new(final_item)`**（无 `skip_first_redo` 陷阱，无多命令入栈）：一次 `undo` 移除整个创建、
+  `redo` 恢复全部样式。白名单字段一个未给时直接返回原 item（不克隆 `Scene`），既有调用零开销且行为
+  逐字节不变。错误（字段不适用、非法值、绑定目标不存在/不可绑）均在临时场景阶段返回，真实场景 item 数、
+  undo 栈深、选区完全不变。
+- **8 个纳入 op 的共享字段白名单**（`add_item` 裸 `ItemKind` 逃生舱与批量异构生成的 `add_mermaid`
+  明确不纳入；`x`/`y`、`width`/`height`（`add_shape` 里为 `w`/`h` 别名）、`rotation`/`flip_h`/`flip_v`、
+  `z_order`/`group` 以及各 op 已由 base 处理的构造参数统一不传给 `PropPatch`）：
+  - `add_shape`：`link`、`color`、`dash`、`fill_style`、`sloppiness`、`roundness`（矩形适用，椭圆/菱形
+    由 `props::plan` 报 `field 'roundness' does not apply...`）；
+  - `add_text`：`link`、`background`、`font_family`、`align_h`、`align_v`（不含 `container_id`：绑定容器
+    若引发既有绑定文字重排，其他文字的位置副作用无法随单条 `AddItem` 提交，先建后 `update` 走完整
+    `MultiCommand`）；
+  - `add_line`：`link`、`color`、`dash`、`fill_style`、`sloppiness`、`label`、`start_binding`、`end_binding`；
+  - `add_polygon`：`link`、`color`、`dash`、`fill_style`、`sloppiness`、`label`（闭合多边形不开端点绑定）；
+  - `add_elbow`：`link`、`color`、`dash`、`sloppiness`、`label`、`start_binding`、`end_binding`（`roundness`
+    沿用 base 参数）；
+  - `add_freedraw`：`link`（`color`/`stroke_width` 与 `update` 本已同名同义，走 base）；
+  - `add_chart`：`link`、`color`（系列色）、`stroke_width`、`sloppiness`（后三者为 `add_chart` 新增样式入口）；
+  - `add_image`：`link`、`opacity`、`grayscale`、`crop`（原图像素坐标 `{x,y,width,height}`）。
+- **`stroke` 与 `color` 别名互斥**：`add_shape` / `add_line` / `add_polygon` / `add_elbow` 上同时给非 null
+  `stroke` 与非 null `color` 报 `fields 'stroke' and 'color' are aliases here; pass only one` 且不入场景；
+  只给 `color` 时由 patch 在临时场景上设置描边色并执行 `update` 同源联动（显式给了 `fill` 时
+  `fill_follow_stroke=false` 已就位，填充不随描边变色）。
+- **GUI 桥接主题注入防冲突（`preferz_app/mcp_serve.rs`）**：`inject_theme_defaults` 在 `add_shape` 显式带
+  非 null `color` 时跳过注入主题 `stroke`（仍补注入缺省的 `stroke_width`），避免代理桥模式下 GUI 自动补的
+  `stroke` 与 `color` 误撞互斥规则；`color` 为 null 或缺省时照旧注入主题 `stroke`。`add_mermaid` / `add_text`
+  注入逻辑不变。CLI `--help` 创建段同步说明 C2 共享样式/link 字段与 `color` 别名规则。
+- **Schema 同源**：`shared_schema` 直接 clone `props::field_specs()` 对应字段 schema 到 8 个创建 op 的
+  `inputSchema.properties`（enum/anyOf/范围自动与 `update` 一致；`color` 在允许 `stroke` 的 op 上追加别名
+  互斥提示），各 op `description` 列出新增共享字段；未列入白名单的键沿用既有创建契约忽略。
+
+### 测试与门禁（C2）
+
+- core 单测（`ops/tests.rs`）：
+  `c2_create_shared_fields_match_update_and_single_undo`（9 组「创建直接带共享字段 vs base 创建后一次
+  `update`」的 `link`/`kind`/transform 快照一致对照，覆盖全部 8 个纳入 op 及 `add_shape` 的 `width`/`height`
+  别名与 `add_image` 的 `crop`；每组创建栈深 +1、一次 `undo` 移除、`redo` 完整恢复；另覆盖 `add_line` 与
+  `add_elbow` 创建即带双端 `start_binding`/`end_binding` + `label` 与两步路径结果一致且一步撤回）与
+  `c2_create_shared_fields_validation_atomic_and_schema`（`stroke`+`color` 互斥精确文案、椭圆 `roundness`、
+  无填充 `fill_style`、非法 `color`/`link`/`sloppiness`/`opacity`/`crop`、不存在绑定目标、开放线 `fill` 原
+  文案等 13 类失败均不改 item 数/undo 深/选区；8 个 op 白名单字段 schema 去 `description` 后与
+  `field_specs` 全等，`add_item`/`add_mermaid` 未新增这些字段）。
+- GUI 单测（`mcp_serve.rs`）：`theme_defaults_skip_stroke_when_color_given`（只给 `color` 不注入 `stroke`
+  且 `stroke_width` 仍注入；`color: null` 或缺省照旧注入主题 `stroke`）。
+- 集成（`tests/mcp.rs`）：`c2_creation_style_fields_end_to_end`（`tools/call` 校验 4 个创建工具 schema
+  新字段；`add_shape` 带 `color`/`fill`/`fill_style`/`dash`/`sloppiness`/`link` 一步创建并 `list full` 回读，
+  一次 `undo` 清空、一次 `redo` 恢复样式与 `link`；`add_chart` 带 `color`/`sloppiness` 创建；`stroke`+`color`
+  冲突返回 `isError` 且无残留、后续 `stats` 正常）。
+- 门禁：`cargo fmt --all` + `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`
+  （零警告）与 `cargo test --workspace` 全绿（**657 passed, 2 ignored**：254 lib + 4 + 18 integration +
+  357 core + 24 fileio，较 V4 净增 4 个测试函数）。GUI 实窗代理桥「带 `color` 创建形状」与一步 undo 手感
+  列入人工复验。

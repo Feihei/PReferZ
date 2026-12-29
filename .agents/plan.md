@@ -385,6 +385,7 @@
 | X2 视口控制 + 演示模式（`viewport` / `present`） | ✅ | `2c4998b`（spec）+ `9a8451b`（实现）：MCP 工具 33 → 35（11 手写 + 24 ops），643 passed, 2 ignored |
 | X3 剪贴板复制 / 粘贴 + `select` 模式补全（含 S4 / V5 `additive`） | ✅ | `dfa3236`（spec）+ `527ebae`（实现）：MCP 工具 35 → 37（7 手写 + 30 ops），S4 与 V5 一并闭环，650 passed, 2 ignored |
 | V4 绑定字段（`label` / `start_binding` / `end_binding` / `container_id`） | ✅ | `43788a5`（spec）+ `62259a4`（实现）：`update` 字段 35 → 39，653 passed, 2 ignored；V1–V5 字段路线全部闭环（V3 的 `follow_global_ratio` 按约暂缓） |
+| C2 创建参数与 `update` 字段表对齐 | ✅ | `e14c8ab`（spec）+ `b170c13`（实现）：8 个创建 op 经临时 `Scene` 预演 `PropPatch`/`plan` 复用 `update` 样式/link 等字段，单条 `AddItem` 一步 undo；657 passed, 2 ignored；本路线图既定批次全部闭环 |
 
 ### S 批次：注册表迁移节奏（判断标准：该命令族马上要改 + 参数为平铺 JSON/无交互态/对应一条 undo + 已有三层测试兜底）
 
@@ -415,7 +416,7 @@ GUI 拖拽预览/缩放等瞬时交互；模态 UI（设置、导出对话框、
 | 子批 | 内容 | 状态 |
 |---|---|---|
 | C1 | 补齐 `line` / `elbow` / `polygon` / `freedraw` 的 MCP 创建入口（参数化点列、闭合/曲线/箭头等与 `add_shape` 对齐）；同时把 `add_shape` / `add_text` / `add_image` / `add_chart` / `add_mermaid` / `add_item` 迁入 ops 注册表并让 schema 自动生成 | ✅ `6af96f9` / `04f1343`：新增 `add_line` / `add_polygon` / `add_elbow` / `add_freedraw`（画布坐标点列归一化，闭合/曲线/箭头/圆角/填充，先校验后写入）；`OpsHost` trait（`session` + `load_image`，`RpcDoc` blanket impl）承接 `add_image`；旧 6 个创建命令入 `ops/create.rs` |
-| C2 | 创建参数与 update 字段表对齐（创建时可直接带 link / 样式），创建后同一字段表复用 | ⏳ |
+| C2 | 创建参数与 update 字段表对齐（创建时可直接带 link / 样式），创建后同一字段表复用 | ✅ `e14c8ab` / `b170c13`：临时 `Scene` 上跑 `PropPatch::parse` + `props::plan` 后回读新 item 快照，真实场景只 push 一条 `AddItem`（一步 undo 撤回全部样式与绑定，无重复样式规则实现）；`add_shape`/`add_text`/`add_line`/`add_polygon`/`add_elbow`/`add_freedraw`/`add_chart`/`add_image` 共 8 个 op 纳入，`add_item`/`add_mermaid` 明确排除；`color` 作为 `stroke` 的 `update` 对齐别名且二选一互斥，GUI `inject_theme_defaults` 在带 `color` 时跳过注入 `stroke`；`add_text` 不含 `container_id`（避免容器既有文字重排副作用），657 passed, 2 ignored |
 
 ### X 批次：导出、视口、演示、剪贴板
 
@@ -431,7 +432,8 @@ GUI 拖拽预览/缩放等瞬时交互；模态 UI（设置、导出对话框、
 `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；
 契约变更先改 `specs/mcp-protocol.md`。推进顺序：**~~S1（V1 字段 + GUI 接入）~~ →
 ~~S2（ops 注册表骨架）~~ → ~~V2 / V3（Chart 与 Frame 字段）~~ → ~~C1（含 S3 创建类迁移）~~ →
-~~X1（export）~~ → ~~X2（viewport / present）~~ → ~~X3（剪贴板 / select，含 S4 / V5）~~**。
+~~X1（export）~~ → ~~X2（viewport / present）~~ → ~~X3（剪贴板 / select，含 S4 / V5）~~ →
+~~V4（绑定字段）~~ → ~~C2（创建参数对齐）~~（全部完成）**。
 S1 已交付（2026-12-29，`4610157` / `e055602` / `febfea0`，603 passed, 2 ignored）；
 S2 已交付（2026-12-29，`b175820` / `eee5376`，11 个 ops / 28 个工具，622 passed, 2 ignored）；
 V2 / V3 已交付（2026-12-29，`04ad138` / `b01f161`，`update` 字段 29 → 35，627 passed, 2 ignored）；
@@ -439,8 +441,9 @@ C1 + S3 已交付（2026-12-29，`6af96f9` / `04f1343`，MCP 工具 28 → 32（
 X1 已交付（2026-12-29，`de228db` / `bf494ea`，MCP 工具 32 → 33（11 手写 + 22 ops），638 passed, 2 ignored）；
 X2 已交付（2026-12-29，`2c4998b` / `9a8451b`，MCP 工具 33 → 35（11 手写 + 24 ops），643 passed, 2 ignored）；
 X3（含 S4 与 V5）已交付（2026-12-29，`dfa3236` / `527ebae`，MCP 工具 35 → 37（7 手写 + 30 ops），650 passed, 2 ignored）。
-V4 已交付（2026-12-29，`43788a5` / `62259a4`，`update` 字段 35 → 39，653 passed, 2 ignored）。
-**至此 MCP 命令注册表迁移与操作补全的既定批次只剩 C2（创建参数与 `update` 字段表对齐）**；V3 的 `follow_global_ratio` 按原决策继续暂缓。
+V4 已交付（2026-12-29，`43788a5` / `62259a4`，`update` 字段 35 → 39，653 passed, 2 ignored）；
+C2 已交付（2026-12-29，`e14c8ab` / `b170c13`，8 个创建 op 直接复用 `update` 字段表，工具数 37 不变，657 passed, 2 ignored）。
+**至此 MCP 命令注册表迁移与操作补全（R 路线图）既定 S / V / C / X 子批已全部闭环**；V3 的 `follow_global_ratio` 按原决策继续暂缓。
 
 ---
 
