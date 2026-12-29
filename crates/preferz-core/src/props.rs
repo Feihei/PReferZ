@@ -17,16 +17,18 @@ use std::sync::LazyLock;
 use serde_json::{json, Value};
 
 use crate::commands::{
-    ArrowHeads, Command, EditTextContent, FillState, FreedrawStyle, ReorderItems, ReorderRelative,
-    SetArrowHeads, SetClosed, SetCurveType, SetFrameNumber, SetFreedrawStyle, SetGroup, SetLink,
-    SetPixmapStyle, SetRoundness, SetShapeFill, SetSloppiness, SetStrokeStyle, SetTextStyle,
+    ArrowHeads, Command, CropItems, EditTextContent, FillState, FreedrawStyle, ReorderItems,
+    ReorderRelative, SetArrowHeads, SetClosed, SetCurveType, SetFrameNumber, SetFreedrawStyle,
+    SetGroup, SetLink, SetPixmapStyle, SetRoundness, SetShapeFill, SetSloppiness, SetStrokeStyle,
+    SetTextStyle, TransformItem,
 };
-use crate::item::{sanitize_link, ItemId, ItemKind};
+use crate::item::{sanitize_link, CropRect, ItemId, ItemKind};
 use crate::scene::Scene;
 use crate::shape::{
     ArrowHeadStyle, CurveType, DashStyle, FillStyle, FontFamily, PixmapStyle, ShapeType,
     Sloppiness, StrokeStyle, TextAlignH, TextAlignV, TextStyle,
 };
+use crate::transform::Transform;
 
 /// 解析 RGBA 颜色：`"#rgb"` / `"#rrggbb"` / `"#rrggbbaa"`（# 可省略），
 /// 或数组 `[r,g,b]` / `[r,g,b,a]`（0–255）。
@@ -113,6 +115,61 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 schema: json!({
                     "type": "boolean",
                     "description": "true groups all target items (needs >=2); false ungroups them"
+                }),
+            },
+            FieldSpec {
+                name: "x",
+                schema: json!({
+                    "type": "number",
+                    "description": "Canvas X of the unrotated bounding box top-left corner (rotation does not change it; bound text follows its container and is excluded)"
+                }),
+            },
+            FieldSpec {
+                name: "y",
+                schema: json!({
+                    "type": "number",
+                    "description": "Canvas Y of the unrotated bounding box top-left corner (rotation does not change it; bound text follows its container and is excluded)"
+                }),
+            },
+            FieldSpec {
+                name: "rotation",
+                schema: json!({
+                    "type": "number",
+                    "description": "Absolute rotation in degrees (clockwise); rotates around the visual center"
+                }),
+            },
+            FieldSpec {
+                name: "flip_h",
+                schema: json!({
+                    "type": "boolean",
+                    "description": "Mirror horizontally (absolute; text items have no mirror semantics)"
+                }),
+            },
+            FieldSpec {
+                name: "flip_v",
+                schema: json!({
+                    "type": "boolean",
+                    "description": "Mirror vertically (absolute; text items have no mirror semantics)"
+                }),
+            },
+            FieldSpec {
+                name: "crop",
+                schema: json!({
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "x": {"type": "number", "minimum": 0},
+                                "y": {"type": "number", "minimum": 0},
+                                "width": {"type": "number", "exclusiveMinimum": 0},
+                                "height": {"type": "number", "exclusiveMinimum": 0}
+                            },
+                            "required": ["x", "y", "width", "height"]
+                        },
+                        {"type": "null"}
+                    ],
+                    "description": "Pixmap crop rectangle in original-image pixel coordinates; null removes the crop. Crop keeps the visible region in place and adjusts transform (same as GUI crop)"
                 }),
             },
             FieldSpec {
@@ -351,6 +408,14 @@ pub struct PropPatch {
     link: Option<Option<String>>,
     z_order: Option<ZOrder>,
     group: Option<bool>,
+    x: Option<f32>,
+    y: Option<f32>,
+    /// 绝对旋转角（度，顺时针为正）。
+    rotation: Option<f32>,
+    flip_h: Option<bool>,
+    flip_v: Option<bool>,
+    /// 外层 Some 表示字段出现；内层 None = 显式 null（移除裁剪恢复全图）。
+    crop: Option<Option<CropRect>>,
     color: Option<[u8; 4]>,
     stroke_width: Option<f32>,
     dash: Option<DashStyle>,
@@ -418,6 +483,36 @@ impl PropPatch {
                 v.as_bool()
                     .ok_or_else(|| "field 'group' must be a boolean".to_string())?,
             );
+        }
+        if let Some(v) = req.get("x") {
+            f.present.push("x");
+            f.x = Some(parse_number(v, "x")?);
+        }
+        if let Some(v) = req.get("y") {
+            f.present.push("y");
+            f.y = Some(parse_number(v, "y")?);
+        }
+        if let Some(v) = req.get("rotation") {
+            f.present.push("rotation");
+            f.rotation = Some(parse_number(v, "rotation")?);
+        }
+        if let Some(v) = req.get("flip_h") {
+            f.present.push("flip_h");
+            f.flip_h = Some(
+                v.as_bool()
+                    .ok_or_else(|| "field 'flip_h' must be a boolean".to_string())?,
+            );
+        }
+        if let Some(v) = req.get("flip_v") {
+            f.present.push("flip_v");
+            f.flip_v = Some(
+                v.as_bool()
+                    .ok_or_else(|| "field 'flip_v' must be a boolean".to_string())?,
+            );
+        }
+        if let Some(v) = req.get("crop") {
+            f.present.push("crop");
+            f.crop = Some(parse_crop(v)?);
         }
         if let Some(v) = req.get("color") {
             f.present.push("color");
@@ -618,6 +713,41 @@ fn parse_nullable_color(v: &Value, key: &str) -> Result<Option<[u8; 4]>, String>
     }
 }
 
+/// `crop`: `{x, y, width, height}`（原图像素坐标）或 `null`（移除裁剪）。
+/// 图像边界校验在 `plan` 里做（需要 Pixmap 的 `original_size`）。
+fn parse_crop(v: &Value) -> Result<Option<CropRect>, String> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = v.as_object() else {
+        return Err("field 'crop' must be an object {x, y, width, height} or null".to_string());
+    };
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "x" | "y" | "width" | "height") {
+            return Err(format!(
+                "unknown crop field '{key}' (supported: x, y, width, height)"
+            ));
+        }
+    }
+    let get = |key: &str| -> Result<f32, String> {
+        let value = obj
+            .get(key)
+            .ok_or_else(|| format!("crop is missing '{key}'"))?;
+        parse_number(value, &format!("crop.{key}"))
+    };
+    let x = get("x")?;
+    let y = get("y")?;
+    let width = get("width")?;
+    let height = get("height")?;
+    if x < 0.0 || y < 0.0 {
+        return Err("crop x and y must be non-negative".to_string());
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return Err("crop width and height must be positive".to_string());
+    }
+    Ok(Some(CropRect::new(x, y, width, height)))
+}
+
 fn parse_nullable_arrow(v: &Value, key: &str) -> Result<Option<ArrowHeadStyle>, String> {
     if v.is_null() {
         return Ok(None);
@@ -663,6 +793,109 @@ fn kind_name(kind: &ItemKind) -> &'static str {
     }
 }
 
+/// Shape 是否可填充（按最终闭合态；RPC `fill`/`fill_style` 与 GUI 属性栏共用）：
+/// Rectangle / Ellipse / Diamond 恒可，Polyline 需闭合，Elbow 不可。
+pub fn shape_fillable(shape_type: ShapeType, closed: bool) -> bool {
+    match shape_type {
+        ShapeType::Rectangle | ShapeType::Ellipse | ShapeType::Diamond => true,
+        ShapeType::Polyline => closed,
+        ShapeType::Elbow => false,
+    }
+}
+
+/// 明确指定填充色：写入颜色并脱离「跟随描边」（GUI 选色与 RPC `fill` 同语义）。
+pub fn explicit_fill(fill: &mut Option<[u8; 4]>, follow_stroke: &mut bool, color: [u8; 4]) {
+    *fill = Some(color);
+    *follow_stroke = false;
+}
+
+/// 明确指定文字色：写入颜色并脱离「跟随容器描边」（GUI 选色与 RPC `color` 同语义）。
+pub fn explicit_text_color(color: &mut [u8; 4], follow_stroke: &mut bool, new: [u8; 4]) {
+    *color = new;
+    *follow_stroke = false;
+}
+
+/// 描边色变更的联动结果（`props::plan` 与 GUI 预览共用同一套规则）：
+/// - `fills`：跟随描边的填充，RGB 跟随新描边色、保留 alpha；
+/// - `texts`：跟随描边的绑定文字，颜色跟随新描边色。
+#[derive(Debug, Default)]
+pub struct StrokeColorSideEffects {
+    pub fills: Vec<(ItemId, FillState, FillState)>,
+    pub texts: Vec<(ItemId, TextStyle, TextStyle)>,
+}
+
+/// 计算 `shape_colors`（Shape id → 新描边色）的联动变更，**不修改 `scene`**。
+///
+/// 只返回「跟随中且确有色差」的项；调用方可按需过滤（同请求显式 `fill` 跳过填充、
+/// 显式改色的文字跳过文字）。
+pub fn stroke_color_side_effects(
+    scene: &Scene,
+    shape_colors: &[(ItemId, [u8; 4])],
+) -> StrokeColorSideEffects {
+    let mut out = StrokeColorSideEffects::default();
+    for &(shape_id, color) in shape_colors {
+        let Some(ItemKind::Shape {
+            fill,
+            fill_style,
+            fill_follow_stroke,
+            ..
+        }) = scene.get_item(&shape_id).map(|it| &it.kind)
+        else {
+            continue;
+        };
+        if *fill_follow_stroke {
+            if let Some(f) = fill {
+                if f[0] != color[0] || f[1] != color[1] || f[2] != color[2] {
+                    let new_fill = [color[0], color[1], color[2], f[3]];
+                    out.fills.push((
+                        shape_id,
+                        FillState {
+                            color: Some(*f),
+                            style: *fill_style,
+                            follow_stroke: *fill_follow_stroke,
+                        },
+                        FillState {
+                            color: Some(new_fill),
+                            style: *fill_style,
+                            follow_stroke: *fill_follow_stroke,
+                        },
+                    ));
+                }
+            }
+        }
+        for t in &scene.items {
+            let ItemKind::Text {
+                container_id: Some(cid),
+                ..
+            } = &t.kind
+            else {
+                continue;
+            };
+            if *cid != shape_id {
+                continue;
+            }
+            let Some(old_style) = t.kind.text_style() else {
+                continue;
+            };
+            if !old_style.follow_stroke || old_style.color == color {
+                continue;
+            }
+            let mut new_style = old_style;
+            new_style.color = color;
+            out.texts.push((t.id, old_style, new_style));
+        }
+    }
+    out
+}
+
+struct CropChange {
+    id: ItemId,
+    old_crop: Option<CropRect>,
+    new_crop: Option<CropRect>,
+    old_tf: Transform,
+    new_tf: Transform,
+}
+
 /// 规划一次属性更新：校验字段对目标的适用性并构造批量命令（纯函数，不改 `scene`）。
 ///
 /// 调用方负责：解析请求、确定去重且存在的目标 id 列表，`plan` 返回后自行入栈。
@@ -680,9 +913,9 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
     let mut pixmap_styles: Vec<(ItemId, PixmapStyle, PixmapStyle)> = Vec::new();
     let mut frame_numbers: Vec<(ItemId, u32, u32)> = Vec::new();
     let mut links: Vec<(ItemId, Option<String>, Option<String>)> = Vec::new();
+    let mut transforms: Vec<(ItemId, Transform, Transform)> = Vec::new();
+    let mut crops: Vec<CropChange> = Vec::new();
     let mut z_ids: Vec<ItemId> = Vec::new();
-    // Shape 描边色变化，用于驱动绑定文字的跟随色联动。
-    let mut stroke_color_effects: Vec<(ItemId, [u8; 4])> = Vec::new();
     let mut explicit_text_colors: HashSet<ItemId> = HashSet::new();
     let mut supported: HashSet<&'static str> = HashSet::new();
     let mut changed_ids: HashSet<ItemId> = HashSet::new();
@@ -700,6 +933,103 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
         if patch.z_order.is_some() && !item.is_frame() {
             supported.insert("z_order");
             z_ids.push(id);
+        }
+
+        // 几何字段（x / y / rotation / flip_h / flip_v）与 Pixmap crop：先算最终 transform。
+        // 绑定文字随容器排版，无独立几何语义（不适用）；文字无镜像语义（flip 不适用）。
+        // 顺序：crop（保持裁剪区原位）→ rotation（绕视觉中心）→ flip（绝对）→ x/y（最终
+        // 未旋转外框左上角）。rotation 与 x/y 可交换（前者保中心、后者平移）。
+        let bound_text = scene.is_bound_text(item);
+        let is_text = matches!(item.kind, ItemKind::Text { .. });
+        let mut probe = item.clone();
+        let mut crop_change: Option<Option<CropRect>> = None;
+        let mut crop_old: Option<CropRect> = None;
+        if let Some(crop_opt) = patch.crop {
+            if let ItemKind::Pixmap {
+                original_size,
+                crop: current_crop,
+                ..
+            } = &item.kind
+            {
+                supported.insert("crop");
+                let ow = original_size.0 as f32;
+                let oh = original_size.1 as f32;
+                if ow <= 0.0 || oh <= 0.0 {
+                    return Err("pixmap has no valid original size for 'crop'".to_string());
+                }
+                let full = CropRect::new(0.0, 0.0, ow, oh);
+                let target = match crop_opt {
+                    None => None,
+                    Some(c) => {
+                        if c.x + c.width > ow + 1e-3 || c.y + c.height > oh + 1e-3 {
+                            return Err(format!("crop rectangle exceeds image bounds ({ow}x{oh})"));
+                        }
+                        if c == full {
+                            None
+                        } else {
+                            Some(c)
+                        }
+                    }
+                };
+                if target != *current_crop {
+                    let new_tf = item
+                        .transform_after_crop(target.unwrap_or(full))
+                        .ok_or_else(|| format!("cannot crop item {id}: invalid geometry"))?;
+                    crop_change = Some(target);
+                    crop_old = *current_crop;
+                    probe.transform = new_tf;
+                }
+            }
+        }
+        if !bound_text
+            && (patch.x.is_some()
+                || patch.y.is_some()
+                || patch.rotation.is_some()
+                || patch.flip_h.is_some()
+                || patch.flip_v.is_some())
+        {
+            if patch.x.is_some() {
+                supported.insert("x");
+            }
+            if patch.y.is_some() {
+                supported.insert("y");
+            }
+            if let Some(deg) = patch.rotation {
+                supported.insert("rotation");
+                let rad = deg.to_radians();
+                if (probe.transform.rotation - rad).abs() > 1e-6 {
+                    probe.transform = probe.transform_with_rotation(rad);
+                }
+            }
+            if !is_text {
+                if let Some(fh) = patch.flip_h {
+                    supported.insert("flip_h");
+                    probe.transform.flip_h = fh;
+                }
+                if let Some(fv) = patch.flip_v {
+                    supported.insert("flip_v");
+                    probe.transform.flip_v = fv;
+                }
+            }
+            if let Some(x) = patch.x {
+                probe.transform = probe.transform_with_top_left(Some(x), None);
+            }
+            if let Some(y) = patch.y {
+                probe.transform = probe.transform_with_top_left(None, Some(y));
+            }
+        }
+        if let Some(target) = crop_change {
+            crops.push(CropChange {
+                id,
+                old_crop: crop_old,
+                new_crop: target,
+                old_tf: item.transform,
+                new_tf: probe.transform,
+            });
+            changed_ids.insert(id);
+        } else if probe.transform != item.transform {
+            transforms.push((id, item.transform, probe.transform));
+            changed_ids.insert(id);
         }
 
         match &item.kind {
@@ -732,19 +1062,12 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
                 }
                 if new_stroke != *stroke {
                     shape_strokes.push((id, *stroke, new_stroke));
-                    if new_stroke.color != stroke.color {
-                        stroke_color_effects.push((id, new_stroke.color));
-                    }
                     changed_ids.insert(id);
                 }
 
                 // fill / fill_style：按最终闭合态判定可填充性；显式 fill 优先于描边色跟随。
                 let final_closed = patch.closed.unwrap_or(*closed);
-                let fillable = match shape_type {
-                    ShapeType::Rectangle | ShapeType::Ellipse | ShapeType::Diamond => true,
-                    ShapeType::Polyline => final_closed,
-                    ShapeType::Elbow => false,
-                };
+                let fillable = shape_fillable(*shape_type, final_closed);
                 let mut new_color = *fill;
                 let mut new_style = *fill_style;
                 let mut new_follow = *fill_follow_stroke;
@@ -752,10 +1075,7 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
                     if let Some(f) = patch.fill {
                         supported.insert("fill");
                         match f {
-                            Some(c) => {
-                                new_color = Some(c);
-                                new_follow = false;
-                            }
+                            Some(c) => explicit_fill(&mut new_color, &mut new_follow, c),
                             None => {
                                 new_color = None;
                                 new_style = FillStyle::Solid;
@@ -767,18 +1087,6 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
                             supported.insert("fill_style");
                             new_style = s;
                         }
-                    }
-                }
-                // 描边色跟随填充（仅旧态跟随、无显式 fill 时；保留 alpha）。
-                if patch.color.is_some()
-                    && new_stroke.color != stroke.color
-                    && patch.fill.is_none()
-                    && *fill_follow_stroke
-                {
-                    if let Some(c) = new_color.as_mut() {
-                        c[0] = new_stroke.color[0];
-                        c[1] = new_stroke.color[1];
-                        c[2] = new_stroke.color[2];
                     }
                 }
                 if new_color != *fill
@@ -881,9 +1189,7 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
                 let mut new_style = old_style;
                 if let Some(c) = patch.color {
                     supported.insert("color");
-                    new_style.color = c;
-                    // 明确手选文字色 → 脱离"跟随容器描边"（同 GUI）。
-                    new_style.follow_stroke = false;
+                    explicit_text_color(&mut new_style.color, &mut new_style.follow_stroke, c);
                     explicit_text_colors.insert(id);
                 }
                 if let Some(size) = patch.font_size {
@@ -993,42 +1299,47 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
         }
     }
 
-    // 描边色联动：绑定文字（follow_stroke）随容器描边色变化，非目标项不计入 updated。
-    for (shape_id, new_color) in &stroke_color_effects {
-        let bound: Vec<ItemId> = scene
-            .items
-            .iter()
-            .filter_map(|t| match &t.kind {
-                ItemKind::Text {
-                    container_id: Some(cid),
-                    ..
-                } if cid == shape_id => Some(t.id),
-                _ => None,
-            })
-            .collect();
-        for tid in bound {
-            if explicit_text_colors.contains(&tid) {
-                continue;
-            }
-            let Some(old_style) = scene.get_item(&tid).and_then(|t| t.kind.text_style()) else {
-                continue;
-            };
-            if !old_style.follow_stroke || old_style.color == *new_color {
-                continue;
-            }
-            if let Some(entry) = text_styles.iter_mut().find(|(id, _, _)| *id == tid) {
-                entry.2.color = *new_color;
+    // 描边色联动（与 GUI 预览共用 `stroke_color_side_effects`）：填充跟随（同请求显式
+    // `fill` 优先跳过）、绑定文字跟随（同请求显式改色文字优先跳过）；不计入 updated。
+    let shape_color_changes: Vec<(ItemId, [u8; 4])> = shape_strokes
+        .iter()
+        .filter(|(_, old, new)| old.color != new.color)
+        .map(|(id, _, new)| (*id, new.color))
+        .collect();
+    let side_effects = stroke_color_side_effects(scene, &shape_color_changes);
+    if patch.fill.is_none() {
+        for (id, old_fill, new_fill) in side_effects.fills {
+            if let Some(entry) = shape_fills.iter_mut().find(|(eid, _, _)| *eid == id) {
+                // 保留同请求的 fill_style / follow 结果，只让 RGB 跟随描边色、alpha 不变。
+                if let (Some(cur), Some(target)) = (entry.2.color.as_mut(), new_fill.color) {
+                    let alpha = cur[3];
+                    *cur = [target[0], target[1], target[2], alpha];
+                }
             } else {
-                let mut new_style = old_style;
-                new_style.color = *new_color;
-                text_styles.push((tid, old_style, new_style));
+                shape_fills.push((id, old_fill, new_fill));
             }
         }
+    }
+    for (tid, old_style, new_style) in side_effects.texts {
+        if explicit_text_colors.contains(&tid) {
+            continue;
+        }
+        upsert_text_style(&mut text_styles, tid, old_style, new_style);
     }
 
     let mut cmds: Vec<Box<dyn Command>> = Vec::new();
     for (id, old_content, new_content) in text_contents {
         cmds.push(Box::new(EditTextContent::new(id, old_content, new_content)));
+    }
+    for c in crops {
+        cmds.push(Box::new(CropItems::new(
+            c.id, c.old_crop, c.new_crop, c.old_tf, c.new_tf,
+        )));
+    }
+    for (id, old_tf, new_tf) in transforms {
+        cmds.push(Box::new(
+            TransformItem::new(id, old_tf, new_tf).with_preview_applied(false),
+        ));
     }
     if !shape_strokes.is_empty() {
         cmds.push(Box::new(SetStrokeStyle::new_batch(shape_strokes)));
@@ -1123,6 +1434,7 @@ fn upsert_text_style(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::item::Item;
 
     /// 字段表是 schema 与解析白名单的单一事实源：名字唯一、每个字段都带面向 LLM 的描述。
     #[test]
@@ -1141,5 +1453,86 @@ mod tests {
         }
         assert!(!field_specs().is_empty());
         assert!(supported_fields().contains("link"));
+        for expected in ["x", "y", "rotation", "flip_h", "flip_v", "crop"] {
+            assert!(supported_fields().contains(expected), "缺少字段 {expected}");
+        }
+    }
+
+    #[test]
+    fn shared_rule_helpers_match_rpc_and_gui_semantics() {
+        // 可填充性：矩形族恒可；折线看闭合；Elbow 不可
+        assert!(shape_fillable(ShapeType::Rectangle, false));
+        assert!(shape_fillable(ShapeType::Ellipse, false));
+        assert!(shape_fillable(ShapeType::Diamond, false));
+        assert!(!shape_fillable(ShapeType::Polyline, false));
+        assert!(shape_fillable(ShapeType::Polyline, true));
+        assert!(!shape_fillable(ShapeType::Elbow, true));
+
+        // 显式填色/文字色都脱离跟随
+        let mut fill = None;
+        let mut follow = true;
+        explicit_fill(&mut fill, &mut follow, [1, 2, 3, 255]);
+        assert_eq!(fill, Some([1, 2, 3, 255]));
+        assert!(!follow);
+
+        let mut color = [9, 9, 9, 255];
+        let mut text_follow = true;
+        explicit_text_color(&mut color, &mut text_follow, [4, 5, 6, 255]);
+        assert_eq!(color, [4, 5, 6, 255]);
+        assert!(!text_follow);
+
+        // 描边色联动：跟随时填充保 alpha；跟随时绑定文字变；独立的不动
+        let mut scene = Scene::new();
+        let mut shape = Item::new_shape(
+            ShapeType::Rectangle,
+            (100.0, 50.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            Some([10, 20, 30, 128]),
+        );
+        if let ItemKind::Shape {
+            fill_follow_stroke, ..
+        } = &mut shape.kind
+        {
+            *fill_follow_stroke = true;
+        }
+        let shape_id = shape.id;
+        scene.add_item(shape);
+        let mut bound = Item::new_text_in("l".into(), 0.0, 0.0, 16.0, [10, 20, 30, 255], shape_id);
+        if let ItemKind::Text {
+            follow_stroke,
+            color,
+            ..
+        } = &mut bound.kind
+        {
+            *follow_stroke = true;
+            *color = [10, 20, 30, 255];
+        }
+        let bound_id = bound.id;
+        scene.add_item(bound);
+        let mut independent =
+            Item::new_text_in("i".into(), 0.0, 0.0, 16.0, [10, 20, 30, 255], shape_id);
+        if let ItemKind::Text { follow_stroke, .. } = &mut independent.kind {
+            *follow_stroke = false;
+        }
+        let independent_id = independent.id;
+        scene.add_item(independent);
+
+        let fx = stroke_color_side_effects(&scene, &[(shape_id, [255, 0, 0, 255])]);
+        assert_eq!(fx.fills.len(), 1);
+        assert_eq!(fx.fills[0].1.color, Some([10, 20, 30, 128]));
+        assert_eq!(fx.fills[0].2.color, Some([255, 0, 0, 128]));
+        assert_eq!(
+            fx.texts.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+            vec![bound_id]
+        );
+        assert_eq!(fx.texts[0].2.color, [255, 0, 0, 255]);
+        assert!(fx.texts.iter().all(|(id, _, _)| *id != independent_id));
+
+        // 同色不产生联动（幂等）
+        let same = stroke_color_side_effects(&scene, &[(shape_id, [10, 20, 30, 255])]);
+        assert!(same.fills.is_empty());
+        assert!(same.texts.is_empty());
     }
 }

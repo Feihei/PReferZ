@@ -1296,6 +1296,50 @@ impl Item {
         [c[0], c[1], c[3], c[2]]
     }
 
+    /// 视觉中心（4 角点平均，旋转/翻转/缩放均计入）。
+    pub fn canvas_center(&self) -> CanvasPoint {
+        let c = self.canvas_corners();
+        CanvasPoint::new(
+            (c[0].x + c[1].x + c[2].x + c[3].x) * 0.25,
+            (c[0].y + c[1].y + c[2].y + c[3].y) * 0.25,
+        )
+    }
+
+    /// 「未旋转外框」左上角的画布坐标（`update` 的 `x`/`y` 语义，Excalidraw 同款）：
+    /// 视觉中心减去缩放后 `base_size` 的一半。绕中心旋转不改变它；未旋转时等于
+    /// `transform.pos`。
+    pub fn unrotated_top_left(&self) -> CanvasPoint {
+        let center = self.canvas_center();
+        let size = self.base_size();
+        CanvasPoint::new(
+            center.x - size.x * self.transform.scale.x * 0.5,
+            center.y - size.y * self.transform.scale.y * 0.5,
+        )
+    }
+
+    /// 返回把旋转角设为绝对 `rotation`（弧度）后的 transform：绕视觉中心旋转并
+    /// 补偿 `pos`（`local_to_canvas` 的旋转绕局部原点，直接改会让元素跳位；同
+    /// GUI 旋转拖拽 / 双击复位）。
+    pub fn transform_with_rotation(&self, rotation: f32) -> Transform {
+        let before = self.canvas_center();
+        let mut probe = self.clone();
+        probe.transform.rotation = rotation;
+        let after = probe.canvas_center();
+        let mut tf = probe.transform;
+        tf.pos += before - after;
+        tf
+    }
+
+    /// 返回把未旋转外框左上角移到 `(x, y)`（`None` 分量保持现值）后的 transform；
+    /// 保持当前旋转/翻转/缩放（只平移 `pos`）。
+    pub fn transform_with_top_left(&self, x: Option<f32>, y: Option<f32>) -> Transform {
+        let current = self.unrotated_top_left();
+        let target = CanvasPoint::new(x.unwrap_or(current.x), y.unwrap_or(current.y));
+        let mut tf = self.transform;
+        tf.pos += target - current;
+        tf
+    }
+
     /// 当前生效的裁剪区域（原图像素坐标）；未裁剪时为整图。
     ///
     /// 即画面上**实际可见**的那块原图区域。应用裁剪时 `transform.scale` 会同步按

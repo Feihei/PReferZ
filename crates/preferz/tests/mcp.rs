@@ -707,16 +707,37 @@ fn update_tool_end_to_end() {
             "stroke_width": 6,
             "fill": "#00ff00",
             "fill_style": "dots",
-            "roundness": 0.25
+            "roundness": 0.25,
+            "x": 25.0,
+            "y": 35.0,
+            "rotation": 30.0
         }),
     );
     assert_eq!(inner["ok"], true, "{inner}");
     assert_eq!(inner["updated"], 1);
     assert_eq!(inner["changed"], true);
 
+    // 摘要里的 x/y 是未旋转外框左上角，rotation 为度数
+    let summary = call(&mut p, 40, "list", json!({"ids": [shape_id]}));
+    let s_item = &summary["items"][0];
+    assert!(
+        (s_item["x"].as_f64().unwrap() - 25.0).abs() < 1e-3,
+        "{s_item}"
+    );
+    assert!(
+        (s_item["y"].as_f64().unwrap() - 35.0).abs() < 1e-3,
+        "{s_item}"
+    );
+    assert!(
+        (s_item["rotation"].as_f64().unwrap() - 30.0).abs() < 1e-3,
+        "{s_item}"
+    );
+
     let inner = call(&mut p, 4, "list", json!({"ids": [shape_id], "full": true}));
     let item = &inner["items"][0];
     assert_eq!(item["link"], "https://example.com/board", "{item}");
+    let rot_deg = item["transform"]["rotation"].as_f64().unwrap().to_degrees();
+    assert!((rot_deg - 30.0).abs() < 1e-3, "{item}");
     let shape = &item["kind"]["Shape"];
     assert_eq!(shape["stroke"]["color"], json!([255, 0, 0, 255]));
     assert_eq!(shape["stroke"]["width"], 6.0);
@@ -753,6 +774,17 @@ fn update_tool_end_to_end() {
     let shape = &item["kind"]["Shape"];
     assert_ne!(shape["stroke"]["color"], json!([255, 0, 0, 255]));
     assert!(shape["fill"].is_null());
+    assert!(item["transform"]["rotation"].as_f64().unwrap().abs() < 1e-6);
+    let summary = call(&mut p, 8, "list", json!({"ids": [shape_id]}));
+    let s_item = &summary["items"][0];
+    assert!(
+        (s_item["x"].as_f64().unwrap() - 10.0).abs() < 1e-3,
+        "{s_item}"
+    );
+    assert!(
+        (s_item["y"].as_f64().unwrap() - 20.0).abs() < 1e-3,
+        "{s_item}"
+    );
 
     p.close_stdin();
     let status = p.child.wait().expect("wait after EOF");

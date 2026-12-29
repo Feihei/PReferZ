@@ -54,7 +54,7 @@ pub(super) fn run(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use crate::commands::AddItem;
-    use crate::item::{Item, ItemKind};
+    use crate::item::{CropRect, Item, ItemKind};
     use crate::rpc::dispatch::dispatch;
     use crate::rpc::test_support::TestDoc;
     use crate::shape::{
@@ -880,5 +880,300 @@ mod tests {
             panic!("shape");
         };
         assert_eq!(*fill, None);
+    }
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn geometry_position_rotation_flip_and_undo() {
+        let mut doc = TestDoc::new();
+        let id = add_shape(&mut doc, "rectangle", 100.0, 50.0);
+        let id_str = id.to_string();
+
+        // x / y：未旋转外框左上角
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [id_str], "x": 30.0, "y": 40.0}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["updated"], 1);
+        let item = doc.session.scene.get_item(&id).unwrap();
+        assert!(approx(item.unrotated_top_left().x, 30.0));
+        assert!(approx(item.unrotated_top_left().y, 40.0));
+        assert!(approx(item.transform.pos.x, 30.0));
+        assert!(approx(item.transform.pos.y, 40.0));
+
+        // rotation：绝对角度（度），绕视觉中心旋转，x/y 不变
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [id_str], "rotation": 90.0}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["changed"], true);
+        let item = doc.session.scene.get_item(&id).unwrap();
+        assert!(approx(item.transform.rotation, std::f32::consts::FRAC_PI_2));
+        assert!(approx(item.unrotated_top_left().x, 30.0));
+        assert!(approx(item.unrotated_top_left().y, 40.0));
+        assert!(approx(item.canvas_center().x, 80.0));
+        assert!(approx(item.canvas_center().y, 65.0));
+        let listed = dispatch(&mut doc, &json!({"cmd": "list", "ids": [id_str]}));
+        assert!(approx(
+            listed["items"][0]["x"].as_f64().unwrap() as f32,
+            30.0
+        ));
+        assert!(approx(
+            listed["items"][0]["y"].as_f64().unwrap() as f32,
+            40.0
+        ));
+        assert!(approx(
+            listed["items"][0]["rotation"].as_f64().unwrap() as f32,
+            90.0
+        ));
+
+        // flip 为绝对布尔
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [id_str], "flip_h": true, "flip_v": true}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let item = doc.session.scene.get_item(&id).unwrap();
+        assert!(item.transform.flip_h && item.transform.flip_v);
+        // 重复同值幂等：不产生 undo、changed=false
+        let before = undo_len(&mut doc);
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [id_str], "rotation": 90.0, "flip_h": true}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["changed"], false);
+        assert_eq!(resp["updated"], 0);
+        assert_eq!(undo_len(&mut doc), before);
+
+        // 同请求组合：rotation + x/y 最终未旋转外框落在 (100, 200)
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [id_str], "x": 100.0, "y": 200.0, "rotation": 45.0}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let item = doc.session.scene.get_item(&id).unwrap();
+        assert!(approx(item.unrotated_top_left().x, 100.0));
+        assert!(approx(item.unrotated_top_left().y, 200.0));
+        assert!(approx(item.transform.rotation.to_degrees(), 45.0));
+
+        // 一条 undo 回到组合前（rotation 90 / flip 开 / 位置 30,40 中心 80,65）
+        assert_eq!(
+            dispatch(&mut doc, &json!({"cmd": "undo"}))["performed"],
+            true
+        );
+        let item = doc.session.scene.get_item(&id).unwrap();
+        assert!(approx(item.transform.rotation.to_degrees(), 90.0));
+        assert!(item.transform.flip_h && item.transform.flip_v);
+        assert!(approx(item.unrotated_top_left().x, 30.0));
+        assert!(approx(item.unrotated_top_left().y, 40.0));
+    }
+
+    #[test]
+    fn geometry_skips_text_and_bound_text() {
+        let mut doc = TestDoc::new();
+        let shape_id = add_shape(&mut doc, "rectangle", 100.0, 50.0);
+        let free = Item::new_text("hi".to_string(), 5.0, 6.0, 16.0, [0, 0, 0, 255]);
+        let free_id = push_item(&mut doc, free);
+        let bound = Item::new_text_in(
+            "label".to_string(),
+            50.0,
+            25.0,
+            16.0,
+            [0, 0, 0, 255],
+            shape_id,
+        );
+        let bound_id = push_item(&mut doc, bound);
+
+        // 混选 flip_h：只翻 shape；文字（自由/绑定）跳过且不报错
+        let resp = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update",
+                "ids": [shape_id.to_string(), free_id.to_string(), bound_id.to_string()],
+                "flip_h": true
+            }),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["updated"], 1);
+        assert!(
+            doc.session
+                .scene
+                .get_item(&shape_id)
+                .unwrap()
+                .transform
+                .flip_h
+        );
+        assert!(
+            !doc.session
+                .scene
+                .get_item(&free_id)
+                .unwrap()
+                .transform
+                .flip_h
+        );
+        assert!(
+            !doc.session
+                .scene
+                .get_item(&bound_id)
+                .unwrap()
+                .transform
+                .flip_h
+        );
+
+        // 只给文字 flip → 全部不适用 → 报错且不改文档
+        let before = undo_len(&mut doc);
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [free_id.to_string()], "flip_h": true}),
+        );
+        assert_eq!(resp["ok"], false);
+        assert!(resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not apply"));
+        assert_eq!(undo_len(&mut doc), before);
+
+        // 自由文字可定位/旋转；绑定文字不可（随容器）
+        let resp = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update",
+                "ids": [free_id.to_string()],
+                "x": 20.0,
+                "y": 30.0,
+                "rotation": 30.0
+            }),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let free_item = doc.session.scene.get_item(&free_id).unwrap();
+        assert!(approx(free_item.unrotated_top_left().x, 20.0));
+        assert!(approx(free_item.unrotated_top_left().y, 30.0));
+        assert!(approx(free_item.transform.rotation.to_degrees(), 30.0));
+        assert!(!free_item.transform.flip_h);
+
+        let before = undo_len(&mut doc);
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [bound_id.to_string()], "x": 1.0}),
+        );
+        assert_eq!(resp["ok"], false);
+        assert!(resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not apply"));
+        assert_eq!(undo_len(&mut doc), before);
+    }
+
+    #[test]
+    fn pixmap_crop_keeps_region_in_place_and_combines_with_geometry() {
+        let mut doc = TestDoc::new();
+        let pix = Item::new_pixmap(1, None, (100, 50), 0.0, 0.0, 1.0, 1.0);
+        let id = push_item(&mut doc, pix);
+        let id_str = id.to_string();
+
+        // 裁剪到原图 (10,5)-(50,25)：可见区域在原画布位置不变（视觉框即该区域）
+        let resp = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update",
+                "ids": [id_str],
+                "crop": {"x": 10.0, "y": 5.0, "width": 40.0, "height": 20.0}
+            }),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["updated"], 1);
+        let item = doc.session.scene.get_item(&id).unwrap();
+        let ItemKind::Pixmap { crop, .. } = &item.kind else {
+            panic!("pixmap");
+        };
+        assert_eq!(*crop, Some(CropRect::new(10.0, 5.0, 40.0, 20.0)));
+        let tl = item.unrotated_top_left();
+        assert!(approx(tl.x, 10.0) && approx(tl.y, 5.0), "top-left {tl:?}");
+        let size = item.base_size();
+        assert!(approx(size.x * item.transform.scale.x, 40.0));
+        assert!(approx(size.y * item.transform.scale.y, 20.0));
+
+        // 同值裁剪幂等
+        let before = undo_len(&mut doc);
+        let resp = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update",
+                "ids": [id_str],
+                "crop": {"x": 10.0, "y": 5.0, "width": 40.0, "height": 20.0}
+            }),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["changed"], false);
+        assert_eq!(undo_len(&mut doc), before);
+
+        // 越界 / 非法 crop 在入栈前报错
+        for bad in [
+            json!({"x": 80.0, "y": 0.0, "width": 30.0, "height": 10.0}),
+            json!({"x": -1.0, "y": 0.0, "width": 10.0, "height": 10.0}),
+            json!({"x": 0.0, "y": 0.0, "width": 0.0, "height": 10.0}),
+            json!({"x": 0.0, "y": 0.0, "width": 10.0}),
+        ] {
+            let resp = dispatch(
+                &mut doc,
+                &json!({"cmd": "update", "ids": [id_str], "crop": bad}),
+            );
+            assert_eq!(resp["ok"], false, "should reject {bad}");
+            assert_eq!(undo_len(&mut doc), before);
+        }
+
+        // 同请求 crop + x/y + 旋转：crop 先调整 transform，x/y 最终定位
+        let resp = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update",
+                "ids": [id_str],
+                "crop": null,
+                "x": 0.0,
+                "y": 0.0,
+                "rotation": 90.0
+            }),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let item = doc.session.scene.get_item(&id).unwrap();
+        let ItemKind::Pixmap { crop, .. } = &item.kind else {
+            panic!("pixmap");
+        };
+        assert_eq!(*crop, None);
+        let tl = item.unrotated_top_left();
+        assert!(approx(tl.x, 0.0) && approx(tl.y, 0.0), "top-left {tl:?}");
+        assert!(approx(item.transform.rotation.to_degrees(), 90.0));
+        assert!(approx(item.base_size().x * item.transform.scale.x, 100.0));
+        assert!(approx(item.base_size().y * item.transform.scale.y, 50.0));
+
+        // 一条 undo 同时回滚 crop、位置与旋转
+        assert_eq!(
+            dispatch(&mut doc, &json!({"cmd": "undo"}))["performed"],
+            true
+        );
+        let item = doc.session.scene.get_item(&id).unwrap();
+        let ItemKind::Pixmap { crop, .. } = &item.kind else {
+            panic!("pixmap");
+        };
+        assert_eq!(*crop, Some(CropRect::new(10.0, 5.0, 40.0, 20.0)));
+        assert!(approx(item.transform.rotation, 0.0));
+
+        // 非 Pixmap 不接受 crop
+        let shape = add_shape(&mut doc, "rectangle", 10.0, 10.0);
+        let resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [shape.to_string()], "crop": null}),
+        );
+        assert_eq!(resp["ok"], false);
+        assert!(resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not apply"));
     }
 }

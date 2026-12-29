@@ -214,12 +214,15 @@ fn list(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, String> {
 
 /// 每个 item 一行精简摘要（供 [`list`] 的默认精简模式）。
 fn summarize_item(session: &crate::session::Session, item: &Item) -> Value {
+    // x/y 与 `update` 的 x/y 同义：未旋转外框左上角（旋转不改它；未旋转时即 transform.pos）
+    let top_left = item.unrotated_top_left();
     let mut v = json!({
         "id": item.id.to_string(),
         "kind": kind_label(&item.kind),
         "z": item.z,
-        "x": item.transform.pos.x,
-        "y": item.transform.pos.y,
+        "x": top_left.x,
+        "y": top_left.y,
+        "rotation": item.transform.rotation.to_degrees(),
         "selected": session.scene.selection_contains(&item.id),
     });
     let map = v.as_object_mut().expect("object");
