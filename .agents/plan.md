@@ -317,11 +317,11 @@
 ### 分批实施（每批独立 commit，文档 commit 先行）
 
 - [x] **M1 协议核心修复**（`fix(mcp)`）：M1a `-32022` data + M1b 未知工具 `-32602` + M1c 现代 `_meta` 校验/`discover` 必带/`id:null` + M1d 旧栈协商集合与 `initialize` 分流；同步 `rpc/mcp.rs` 单测与 `tests/mcp.rs` 集成测试（新栈请求补 `clientCapabilities`）。——`5f1a028`（2026-12-29），见 CHANGELOG §MCP 协议合规修复 M1
-- [ ] **M2 结果元信息**（`fix(mcp)`）：`_meta.serverInfo` 统一附加 + discover `serverInfo` 迁移评估。
-- [ ] **M3 GUI 截图拦截校验**（`fix(mcp)`）：版本校验前移 + 通知跳过；补 GUI 侧单测。
-- [ ] **M4 工具 schema 一致性**（`fix(mcp)`）：`add_shape` schema 与描述/实现对齐。
+- [x] **M2 结果元信息**（`fix(mcp)`）：`_meta.serverInfo` 统一附加 + discover `serverInfo` 迁移评估。——`0b40577`（2026-12-29）：`handle_message` 尾部统一 `attach_server_info`（discover/tools/旧栈结果全带），截图帧复用同一 helper；已核实 rmcp 3.2.0 `DiscoverResult` 无顶层 `serverInfo`（走 `_meta`），移除顶层字段。
+- [x] **M3 GUI 截图拦截校验**（`fix(mcp)`）：版本校验前移 + 通知跳过；补 GUI 侧单测。——`bbd806c`（2026-12-29）：抽 `rpc::precheck` / `Precheck` 供主路径与旁路同源；`parse_screenshot_intent` 仅在 `Proceed` 时截获；新增 `gui_poll_mcp_screenshot_interception_shares_protocol_validation` 直驱 `poll_mcp`。
+- [x] **M4 工具 schema 一致性**（`fix(mcp)`）：`add_shape` schema 与描述/实现对齐。——`abde3dc`（2026-12-29）：`enum` 补 `rect`/`circle`、显式声明 `width`/`height` + `anyOf` 尺寸必填；补 schema↔实现与别名单测。
 
-验收：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；M1 无 GUI 改动，以单测/集成测试为准（可选 rmcp/豆包连接器冒烟）。
+验收：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿（M1–M4 完成后实测 **587 passed, 2 ignored**）。M2–M4 均以单测/集成测试自动化覆盖（含直接驱动 `poll_mcp` 的 GUI 拦截测试）；仅「真窗口渲染回调出图」与外部 rmcp/豆包连接器冒烟不在自动化范围，可按需人工抽验。M 批次已全部闭环（`5f1a028` / `0b40577` / `bbd806c` / `abde3dc`，2026-12-29）。
 
 ---
 
