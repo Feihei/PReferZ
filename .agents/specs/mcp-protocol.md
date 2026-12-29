@@ -1,7 +1,7 @@
 # MCP 服务端协议契约（2026-07-28 双栈）
 
 > 状态：现行契约（2026-12-29 复审立稿，M1–M4 已全部落地；同日增补 §6 通用 `update` 工具、
-> §7 操作注册表与 §7.4 X1 `export` 导出工具）
+> §7 操作注册表、§7.4 X1 `export` 导出工具、§7.5 X2 `viewport` / `present` 视口与演示控制）
 > 依据：MCP 官方规范 `2026-07-28`（schema / basic/index / basic/versioning /
 > basic/transports/stdio / server/discover / server/tools / server/utilities/caching）
 > 代码锚点：`crates/preferz-core/src/rpc/mcp.rs`（协议核心，宿主无关）、
@@ -41,7 +41,7 @@
 | 方法 | 适用栈 | 行为 |
 |---|---|---|
 | `server/discover` | 现代专属 | 必须实现。缺现代 `_meta` → `-32602`。结果字段：`resultType:"complete"`、`supportedVersions:["2026-07-28"]`、`capabilities:{tools:{}}`、`instructions`、`ttlMs`、`cacheScope`；**无顶层 `serverInfo`**，身份在 `result._meta["io.modelcontextprotocol/serverInfo"]`（见 §4） |
-| `tools/list` | 两栈 | 33 工具按**字典序**确定性排列；结果带 `resultType`、`ttlMs`、`cacheScope`，以及统一的 `_meta.serverInfo` |
+| `tools/list` | 两栈 | 35 工具按**字典序**确定性排列；结果带 `resultType`、`ttlMs`、`cacheScope`，以及统一的 `_meta.serverInfo` |
 | `tools/call` | 两栈 | 未知工具 → JSON-RPC `-32602`（协议错误示例：`Unknown tool: <name>`）；缺 `name`/`arguments` 非对象 → `-32602`；参数错误与领域失败 → `isError:true` 的 result（会话不死）；成功 result 带 `content`（序列化 JSON 的 text block）+ `resultType:"complete"` + `_meta.serverInfo`，**不带** `ttlMs`/`cacheScope` |
 | `initialize` | 仅旧栈 | 现代 `_meta` 调用 → `-32601`（现代栈无握手）。旧栈版本协商集合：`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`；客户端报其他版本（**含 `2026-07-28`**）一律协商到 `2025-11-25`。回 `protocolVersion` / `capabilities` / `serverInfo`（旧栈契约顶层字段）/ `instructions`，另附带结果 `_meta.serverInfo` |
 | `ping` | 仅旧栈 | 现代 → `-32601`（已移除）；旧栈 → `{}` 外加结果 `_meta.serverInfo` |
@@ -72,12 +72,13 @@
 
 ## 5. 工具表与 schema 约定
 
-- 33 个工具（X1 后）：11 个手写非注册表工具（`delete` `list` `new` `open` `redo`
-  `save` `screenshot` `select` `stats` `undo` `update`）+ 22 个 ops 注册表工具——S2 的
+- 35 个工具（X2 后）：11 个手写非注册表工具（`delete` `list` `new` `open` `redo`
+  `save` `screenshot` `select` `stats` `undo` `update`）+ 24 个 ops 注册表工具——S2 的
   11 个文档操作（`arrange` `crop` `flip` `frame_preset` `frame_renumber` `group` `move`
   `normalize` `rotate` `scale` `z_order`）、S3 迁移的 6 个创建类（`add_chart`
   `add_image` `add_item` `add_mermaid` `add_shape` `add_text`）、C1 新增的 4 个创建类
-  （`add_elbow` `add_freedraw` `add_line` `add_polygon`）与 X1 新增的 `export`（§7.4）；
+  （`add_elbow` `add_freedraw` `add_line` `add_polygon`）、X1 新增的 `export`（§7.4）
+  与 X2 新增的 `present` / `viewport`（§7.5）；
   合并后按名称字典序输出；`readOnlyHint` 只给只读工具，`destructiveHint` 只给 `delete`。
 - 工具 schema 必须与实际接受参数一致：`add_shape` 的 `inputSchema` 已声明实现接受的全部
   别名——`shape.enum = ["rectangle","rect","ellipse","circle","diamond"]`，
@@ -95,6 +96,9 @@
   截图才入截图队列。headless 无渲染器，恒回结构化 `isError`。
 - `export`（X1，§7.4）不走截图两拍旁路：作为普通 ops 请求同步经 `handle_message` /
   `GuiDoc::export_image` 执行（GUI 离屏渲染写文件）；headless 宿主返回结构化错误。
+- `viewport`（X2，§7.5）只改 `Session.viewport`（视图会话态，不入 undo、不改文档内容），
+  两种模式都可执行；`present`（X2，§7.5）改 GUI 的 `AppMode`，经
+  `RpcDoc::present_control` 交给 GUI 宿主，headless 返回结构化错误（与 `export` 同策略）。
 
 ## 6. 通用 `update` 工具（2026-12-29 U 批次）
 
@@ -315,7 +319,59 @@ pub struct OpSpec {
   回读尺寸与像素、SVG 文本含 `<svg>` 与尺寸、透明/主题底）；`mcp_serve.rs` 的 GuiDoc 端到端；
   `tests/mcp.rs` 的 headless 结构化 isError。
 
-### 7.5 回归测试锚点（S2 / C1 / X1）
+### 7.5 `viewport` / `present`：视口与演示控制（X2，2026-12-29）
+
+> X 批次第二项：把 GUI 的**会话态**（视口、演示模式）暴露给 agent，用于「摆好画面再看 /
+> 一键演示」。两者都不改文档内容：`viewport` 只写 `Session.viewport`（不入 undo，不置脏），
+> `present` 只切 GUI 的 `AppMode`（幻灯片快照取自画框）。
+> `viewport` 在 core 直接执行（`ViewportState` 是 L1 类型），headless 同样可用；`present`
+> 需要 GUI 窗口（全屏切换、逐帧适配、翻页过渡动画都在 binary 层），走
+> `RpcDoc::present_control`，headless 宿主返回结构化错误。
+
+#### `viewport`
+
+| 参数 | 类型/取值 | 语义 |
+|---|---|---|
+| `action` | `"zoom"\|"center"\|"fit"\|"reset"`（必填，大小写不敏感） | `zoom` 设绝对缩放；`center` 把视口中心移到画布点；`fit` 适配内容（90% 填充）；`reset` 回到 100% / 原点 |
+| `zoom` | number > 0（`action: "zoom"` 必填） | 绝对缩放倍率（`1` = 100%）。套用交互范围 `[0.1, 10]` 钳制（同 GUI HUD 数字输入），实际生效值见返回 |
+| `x` / `y` | number（`action: "center"` 必填） | 新的视口中心（画布坐标；`y` 向下为正）；视口缩放不变 |
+| `target` | `"all"\|"selection"\|"ids"`（`action: "fit"` 可选） | 缺省：给了 `ids` 则 `ids`，否则 `all`。`all` = 全场景内容 AABB；`selection` = 当前选区；`ids` = 显式目标并集 |
+| `ids` | [uuid]（`target: "ids"` 必填） | 参与 fit 的目标；空数组 / 任一 id 不存在 → 错误；`target` 非 `ids` 却给 `ids` → 错误 |
+
+- 返回 `{"action":"<原样>","zoom":Z,"pan_x":X,"pan_y":Y}`（生效后的视口，`pan` 为视口
+  中心在画布空间的坐标；与 `stats.viewport` 同口径）。
+- `fit` 与 GUI 的 Shift+1 / Shift+2 同公式（`ViewportState::fit_to_content`，90% 填充），
+  **不钳制** `[min_zoom, max_zoom]`（内容过大时 zoom 可低于 0.1）；空场景 / 空选区 /
+  `target: "ids"` 但画布为空 → 错误 `nothing to fit ...`，视口不变。
+- 视口是**会话态**：不入 undo、不置脏、不改 `sqlar` / items；保存 `.prz` 时随
+  `metadata` 的视口字段落盘（与手工平移缩放同路径）。headless 也能改（`screen_rect`
+  为占位 800×600），但只有 GUI 里能看到效果。
+- 演示模式（`present` 激活）期间视口由当前幻灯片驱动，`viewport` 的改动要退出演示后才可见。
+
+#### `present`
+
+| 参数 | 类型/取值 | 语义 |
+|---|---|---|
+| `action` | `"start"\|"exit"\|"next"\|"prev"\|"goto"\|"status"`（必填，大小写不敏感） | 进入 / 退出演示、翻页、跳页、查询状态 |
+| `index` | integer ≥ 1（`action: "goto"` 必填） | 目标页码（**1 基**，与右下角页码 `1 / N` 一致）；越界 → 错误 |
+
+- 幻灯片 = `frames_by_number()` 中宽高均 ≥ 10 画布 px 的画框；`start` 时快照页序与每页
+  成员（成员 = 完全落在画框内的非画框元素），演示中不随文档改动刷新（同 GUI）。
+- `start`：无合格画框 → 错误 `cannot start the presentation: no frame is at least 10x10
+  canvas px`；已激活时幂等（不重排页序）。进入后窗口切全屏，视口逐帧过渡到第 1 页。
+- `exit`：未激活时幂等；恢复进入前的视口与窗口（全屏关闭）。
+- `next` / `prev`：未激活 → 错误 `presentation is not active ...`；首尾页再翻是 no-op
+  （返回同一页码）。
+- `goto`：未激活 → 错误；`index` 越界 → 错误 `'index' must be between 1 and N`。
+- `status`：只读查询，不改任何状态。
+- 返回统一为 `{"active":bool,"index":I,"count":N}`：`index` 为当前页码（1 基，未激活为 0），
+  `count` 为可用幻灯片总数（未激活时也给出，便于先探页数再演示）。
+- 宿主与错误：`RpcDoc::present_control` 默认实现返回 headless 结构化错误
+  `presentation requires a running GUI instance (headless mode has no window); open the
+  PReferZ GUI first and call again through the proxy bridge`；GUI 的 `GuiDoc` 转发到
+  `PReferZApp::present_control`（`present.rs`），与键盘 `F5` / PageUp/PageDown 同源。
+
+### 7.6 回归测试锚点（S2 / C1 / X1 / X2）
 
 - `ops` 单测：注册表名称唯一且字典序、每个 op 的 schema 为 object 且 `description` 非空、
   `dispatch` 能命中每个 op 名；各 op 行为（含 `ids` 回退选区、去重、缺失 id 报错、
@@ -328,6 +384,13 @@ pub struct OpSpec {
 - 集成 `crates/preferz/tests/mcp.rs`：新 op 经 `tools/call` 端到端（至少 `rotate`/`crop`/`z_order`，
   以及创建类 `add_line`/`add_freedraw` 等）；`export` headless 返回结构化 `isError`
   （空画布报 `nothing to export`，有 item 报 GUI 指引），会话存活。
+- X2 锚点：`ops/tests.rs` 的 `viewport_zoom_center_fit_reset_and_validation`（zoom 钳制、
+  center 改 pan、fit all/selection/ids 与空内容报错、reset、返回字段）与
+  `present_actions_route_to_host_and_validate`（动作解析、goto 页码校验、宿主错误透传、
+  未实现宿主报 headless 指引）；GUI 侧 `present.rs` 单测
+  `present_control_start_exit_navigate_and_status`（无画框报错、start/next/prev/goto/status
+  页码语义、退出后视口还原）；集成 `tests/mcp.rs` 的 `viewport_tool_controls_session_view`
+  与 `present_headless_reports_structured_error`。
 
 ## 8. 回归测试锚点
 
@@ -349,5 +412,6 @@ pub struct OpSpec {
   `mcp_serve.rs` 的 GuiDoc `export` 端到端（经 `tools/call` 写文件）。
 - 集成：`crates/preferz/tests/mcp.rs`（旧栈全流程、新栈 discover + `_meta` 校验、坏帧鲁棒、
   代理桥与降级、`update` 端到端、`update` Chart/Frame 字段端到端、`ops_registry_tools_end_to_end`、
-  `creation_ops_end_to_end`、`export_headless_reports_structured_error`）。
+  `creation_ops_end_to_end`、`export_headless_reports_structured_error`、`viewport_tool_controls_session_view`、
+  `present_headless_reports_structured_error`）。
 - 契约一旦变更，先改本文件再改代码与测试。
