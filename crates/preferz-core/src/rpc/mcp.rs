@@ -564,7 +564,7 @@ mod tests {
         // 成功：add_shape → content 文本里带 JSONL 响应（ok: true + id）
         let resp = handle_message(
             &mut doc,
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_shape","arguments":{"shape":"rect","w":100,"h":50}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_shape","arguments":{"shape":"rectangle","w":100,"h":50}}}"#,
         )
         .unwrap();
         let result = result_of(&resp);

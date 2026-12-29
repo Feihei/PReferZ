@@ -147,7 +147,7 @@ fn legacy_stack_full_session() {
     p.send(&rpc(
         4,
         "tools/call",
-        json!({"name": "add_shape", "arguments": {"shape": "rect", "w": 100, "h": 50}}),
+        json!({"name": "add_shape", "arguments": {"shape": "rectangle", "w": 100, "h": 50}}),
     ));
     let resp = p.read();
     assert_eq!(resp["result"]["isError"], false);

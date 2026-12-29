@@ -310,7 +310,7 @@ fn add_shape(doc: &mut impl RpcDoc, req: &Value) -> Result<ItemId, String> {
         "diamond" => crate::shape::ShapeType::Diamond,
         other => {
             return Err(format!(
-                "unknown shape '{other}' (supported: rectangle, ellipse, diamond)"
+                "unknown shape '{other}' (supported: rectangle/rect, ellipse/circle, diamond)"
             ))
         }
     };
@@ -734,6 +734,40 @@ mod tests {
                 .as_bool()
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn add_shape_accepts_documented_aliases_and_canonical_names() {
+        for (input, expected) in [
+            ("rectangle", "Rectangle"),
+            ("rect", "Rectangle"),
+            ("ellipse", "Ellipse"),
+            ("circle", "Ellipse"),
+            ("diamond", "Diamond"),
+        ] {
+            let mut doc = TestDoc::new();
+            let r = handle(
+                &mut doc,
+                json!({"cmd": "add_shape", "shape": input, "w": 10.0, "h": 5.0}),
+            );
+            assert_eq!(r["ok"], true, "{input}: {r}");
+            let listed = handle(&mut doc, json!({"cmd": "list"}));
+            assert_eq!(listed["items"][0]["shape"], expected, "{input}: {listed}");
+        }
+        // 四种 w/width × h/height 别名组合都应成功
+        for (kw, kh) in [
+            ("w", "h"),
+            ("w", "height"),
+            ("width", "h"),
+            ("width", "height"),
+        ] {
+            let mut doc = TestDoc::new();
+            let mut req = json!({"cmd": "add_shape", "shape": "rectangle"});
+            req[kw] = json!(10.0);
+            req[kh] = json!(5.0);
+            let r = handle(&mut doc, req);
+            assert_eq!(r["ok"], true, "{kw}/{kh}: {r}");
+        }
     }
 
     #[test]

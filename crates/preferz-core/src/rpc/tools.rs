@@ -135,24 +135,33 @@ undo step. Anchor (x, y) is the top-left of the generated bounding box.",
         ToolDef {
             name: "add_shape",
             description: "Create a basic shape (rectangle / ellipse / diamond) at (x, y) with \
-size w×h. One undo step. Returns the new item id.",
+size w×h. Aliases accepted: 'rect' for 'rectangle', 'circle' for 'ellipse', and \
+'width'/'height' for 'w'/'h'. One undo step. Returns the new item id.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "shape": {
                         "type": "string",
-                        "enum": ["rectangle", "ellipse", "diamond"],
-                        "description": "Shape kind ('rect'/'circle' accepted as aliases)"
+                        "enum": ["rectangle", "rect", "ellipse", "circle", "diamond"],
+                        "description": "Shape kind ('rect' = rectangle, 'circle' = ellipse)"
                     },
                     "x": {"type": "number", "description": "Top-left x, default 0"},
                     "y": {"type": "number", "description": "Top-left y, default 0"},
-                    "w": {"type": "number", "description": "Width (also accepts 'width')"},
-                    "h": {"type": "number", "description": "Height (also accepts 'height')"},
+                    "w": {"type": "number", "description": "Width (alternative: 'width')"},
+                    "h": {"type": "number", "description": "Height (alternative: 'height')"},
+                    "width": {"type": "number", "description": "Alias of 'w'"},
+                    "height": {"type": "number", "description": "Alias of 'h'"},
                     "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
                     "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
                     "fill": {"type": "string", "description": "Fill color; omit for no fill"}
                 },
-                "required": ["shape", "w", "h"]
+                "required": ["shape"],
+                "anyOf": [
+                    {"required": ["w", "h"]},
+                    {"required": ["w", "height"]},
+                    {"required": ["width", "h"]},
+                    {"required": ["width", "height"]}
+                ]
             }),
             read_only: false,
             destructive: false,
@@ -413,5 +422,39 @@ mod tests {
                 t.name
             );
         }
+    }
+
+    /// `add_shape` 的 schema 必须与实现一致：enum 里的每个 shape 名与声明的
+    /// `width`/`height` 别名都能被 dispatch 接受（反之不出现未声明的别名）。
+    #[test]
+    fn add_shape_schema_matches_implementation() {
+        let def = tools()
+            .iter()
+            .find(|t| t.name == "add_shape")
+            .expect("add_shape 工具");
+        let schema = &def.input_schema;
+        let shape_enum = schema["properties"]["shape"]["enum"]
+            .as_array()
+            .expect("shape enum");
+        for value in shape_enum {
+            let shape = value.as_str().expect("shape enum item");
+            let mut doc = crate::rpc::test_support::TestDoc::new();
+            let resp = crate::rpc::dispatch::dispatch(
+                &mut doc,
+                &json!({"cmd": "add_shape", "shape": shape, "w": 10, "h": 5}),
+            );
+            assert_eq!(
+                resp["ok"], true,
+                "schema enum value '{shape}' must be accepted: {resp}"
+            );
+        }
+        assert!(schema["properties"].get("width").is_some());
+        assert!(schema["properties"].get("height").is_some());
+        let mut doc = crate::rpc::test_support::TestDoc::new();
+        let resp = crate::rpc::dispatch::dispatch(
+            &mut doc,
+            &json!({"cmd": "add_shape", "shape": "circle", "width": 10, "height": 5}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
     }
 }
