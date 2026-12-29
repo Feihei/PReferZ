@@ -12,6 +12,8 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
+use crate::rpc::RpcError;
+
 use super::{parse_enum_value, OpSpec, OpsHost};
 use crate::commands::{AddItem, AddItems};
 use crate::item::{ChartType, Item, ItemKind};
@@ -68,7 +70,7 @@ size w×h. Aliases accepted: 'rect' for 'rectangle', 'circle' for 'ellipse', and
         }),
         read_only: false,
         destructive: false,
-        execute: add_shape_run,
+        execute: |host, req| add_shape_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -89,7 +91,7 @@ fn add_text_op() -> OpSpec {
         }),
         read_only: false,
         destructive: false,
-        execute: add_text_run,
+        execute: |host, req| add_text_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -113,7 +115,7 @@ fn add_item_op() -> OpSpec {
         }),
         read_only: false,
         destructive: false,
-        execute: add_item_run,
+        execute: |host, req| add_item_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -143,7 +145,7 @@ undo step. Anchor (x, y) is the top-left of the generated bounding box.",
         }),
         read_only: false,
         destructive: false,
-        execute: add_mermaid_run,
+        execute: |host, req| add_mermaid_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -182,7 +184,7 @@ top-left corner at (x, y).",
         }),
         read_only: false,
         destructive: false,
-        execute: add_chart_run,
+        execute: |host, req| add_chart_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -208,7 +210,7 @@ step. Returns the new item id and sizes (original width/height, displayed w/h)."
         }),
         read_only: false,
         destructive: false,
-        execute: add_image_run,
+        execute: |host, req| add_image_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -261,7 +263,7 @@ bounding box automatically. One undo step. Returns the new item id.",
         }),
         read_only: false,
         destructive: false,
-        execute: add_line_run,
+        execute: |host, req| add_line_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -299,7 +301,7 @@ step. Returns the new item id.",
         }),
         read_only: false,
         destructive: false,
-        execute: add_polygon_run,
+        execute: |host, req| add_polygon_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -352,7 +354,7 @@ corners (0..1). One undo step. Returns the new item id.",
         }),
         read_only: false,
         destructive: false,
-        execute: add_elbow_run,
+        execute: |host, req| add_elbow_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -389,7 +391,7 @@ base pen width in canvas px (default 4); color is the ink color. Points are stor
         }),
         read_only: false,
         destructive: false,
-        execute: add_freedraw_run,
+        execute: |host, req| add_freedraw_run(host, req).map_err(RpcError::from),
     }
 }
 

@@ -16,7 +16,7 @@
 //! 被占时，写操作返回结构化 `{"ok": false, "code": "document_busy", ...}`。
 //!
 //! MCP 模式：stdio JSON-RPC，双栈协议——新栈 2026-07-28 无状态 spec 与旧栈
-//! （≤2025-11-25 `initialize` 握手）按请求特征分流；35 个工具与 JSONL 命令
+//! （≤2025-11-25 `initialize` 握手）按请求特征分流；37 个工具与 JSONL 命令
 //! 一一对应，共享同一 undo 通道。协议核心在 preferz-core 的 `rpc` 模块，
 //! 代理与 headless 两种模式共享同一套语义。stdout 只走协议帧，日志走 stderr。
 //!
@@ -73,7 +73,7 @@ COMMANDS:
     add_line, add_polygon, add_elbow, add_freedraw,
     update, move, rotate, scale, flip, crop, normalize, arrange,
     group, z_order, frame_preset, frame_renumber, export,
-    viewport, present
+    viewport, present, copy, paste
 
 NOTES:
     - list: {\"ids\": [..]} filters, \"full\": true returns full item JSON
@@ -116,8 +116,20 @@ NOTES:
       Slides are frames ordered by number (each at least 10x10 canvas px).
       GUI only: headless mode returns a structured error; run it through
       the MCP proxy while a GUI window is open. See mcp-protocol.md §7.5.
-    - select with an empty ids array deselects everything; select_all is a
-      convenience wrapper.
+    - select: {\"mode\": \"replace\"|\"add\"|\"toggle\"|\"remove\"|\"all\"|\"none\", \"ids\": [...],
+      \"additive\": bool}. Default replace (empty ids array deselects all);
+      additive:true without mode means add. \"all\" skips bound texts; mode \"none\"
+      clears. Returns {selected: final count}. select_all / deselect also work in
+      JSONL. See mcp-protocol.md §7.6.
+    - copy: {\"ids\": [...]} copies items (bound texts follow containers) into the
+      internal item clipboard; omit ids for current selection. paste: {} pastes
+      them shifted by (10,10) canvas px, or {\"x\": X, \"y\": Y} centers their union
+      bounding box at canvas (X,Y) (x and y must be given together). Paste
+      assigns new UUIDs, remaps bindings/group inside the set, selects the new
+      items and is one undo step. Both work in headless and GUI and the buffer
+      survives open/new, so cross-file copy/paste works. paste handles internal
+      items only (external system clipboard files/bitmaps/chart dialogs remain
+      GUI Ctrl+V). See mcp-protocol.md §7.7.
     - The first process that opens a document holds its exclusive write
       lock. Saving from another process (or to a path locked elsewhere)
       fails with {\"ok\": false, \"code\": \"document_busy\", \"error\": \"...\"};

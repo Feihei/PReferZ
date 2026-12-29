@@ -9,11 +9,11 @@
 //!
 //! - [`protocol`] / [`dispatch`]：JSONL 协议（`{"cmd": ...}` 请求/响应）
 //! - [`mcp`] / [`tools`]：MCP stdio JSON-RPC 2.0 双栈（2026-07-28 无状态
-//!   spec + ≤2025-11-25 旧栈握手兜底），35 个工具一一转投 JSONL dispatch
-//!   （11 个手写 + `crate::ops` 注册表 24 个；`screenshot` 例外：GUI 侧异步
-//!   截图，见 `RpcDoc::capture_screenshot`；`export` 经 `RpcDoc::export_image`
-//!   由 GUI 宿主离屏渲染；`present` 经 `RpcDoc::present_control` 由 GUI 宿主切
-//!   演示模式；`viewport` 属会话态、由注册表直接改 `Session.viewport`）
+//!   spec + ≤2025-11-25 旧栈握手兜底），37 个工具一一转投 JSONL dispatch
+//!   （7 个手写 + `crate::ops` 注册表 30 个（含 S4 的 `open`/`save`/`list`/`select` 与
+//!   X3 的 `copy`/`paste`）；`screenshot` 例外：GUI 侧异步截图，见
+//!   `RpcDoc::capture_screenshot`；`export` 经 `RpcDoc::export_image` 由 GUI 宿主
+//!   离屏渲染；`present` 经 `RpcDoc::present_control` 由 GUI 宿主切演示模式）
 
 mod dispatch;
 mod doc;

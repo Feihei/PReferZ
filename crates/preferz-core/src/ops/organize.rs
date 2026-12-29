@@ -2,6 +2,8 @@
 
 use serde_json::{json, Value};
 
+use crate::rpc::RpcError;
+
 use super::{ids_property, parse_enum_value, targets, OpSpec, OpsHost};
 use crate::props::{self, ZOrder};
 
@@ -30,7 +32,7 @@ step. Returns {grouped} or {ungrouped}.",
         }),
         read_only: false,
         destructive: false,
-        execute: group_run,
+        execute: |host, req| group_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -56,7 +58,7 @@ tool's 'z_order' field. One undo step. Returns {reordered, mode}.",
         }),
         read_only: false,
         destructive: false,
-        execute: z_order_run,
+        execute: |host, req| z_order_run(host, req).map_err(RpcError::from),
     }
 }
 

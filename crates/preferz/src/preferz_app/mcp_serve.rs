@@ -752,6 +752,21 @@ impl RpcDoc for GuiDoc<'_> {
             .present_control(&ctx, action)
             .map_err(RpcError::new)
     }
+
+    /// X3 `paste`：直接读应用内剪贴板缓冲（与 GUI Ctrl+V 共享同源快照）。
+    fn clipboard_items(&mut self) -> Result<Vec<preferz_core::item::Item>, RpcError> {
+        Ok(self.app.clipboard_items.clone())
+    }
+
+    /// X3 `copy`：写入应用内缓冲，单张图片时同步写系统剪贴板像素并采样 CB1 令牌。
+    fn set_clipboard_items(
+        &mut self,
+        items: Vec<preferz_core::item::Item>,
+    ) -> Result<(), RpcError> {
+        self.app.store_copied_items(items);
+        self.ctx.request_repaint();
+        Ok(())
+    }
 }
 
 // ─────────────────────────── 主题默认色注入 ───────────────────────────
@@ -1068,15 +1083,40 @@ impl PReferZApp {
                     // 主题默认色注入（在借用 self 之前取出快照）。
                     let default_stroke = self.default_stroke;
                     let line = inject_theme_defaults(&req.line, &default_stroke);
-                    let mut doc = GuiDoc {
-                        app: self,
-                        ctx: ctx.clone(),
+                    // open / new 会清空 undo 栈，不能因栈深变化误置脏。
+                    let is_reset_cmd = serde_json::from_str::<Value>(&line)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("cmd")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    v.get("method")
+                                        .and_then(Value::as_str)
+                                        .filter(|m| *m == "tools/call")
+                                        .and_then(|_| {
+                                            v.pointer("/params/name").and_then(Value::as_str)
+                                        })
+                                })
+                                .map(str::to_string)
+                        })
+                        .is_some_and(|n| n == "open" || n == "new");
+                    let revision_before = self.session.undo_stack.revision();
+                    let text = {
+                        let mut doc = GuiDoc {
+                            app: self,
+                            ctx: ctx.clone(),
+                        };
+                        let resp = handle_message(&mut doc, &line);
+                        match resp {
+                            Some(v) => serde_json::to_string(&v).unwrap_or_default(),
+                            None => String::new(),
+                        }
                     };
-                    let resp = handle_message(&mut doc, &line);
-                    let text = match resp {
-                        Some(v) => serde_json::to_string(&v).unwrap_or_default(),
-                        None => String::new(),
-                    };
+                    // core 内的 session.push 不经过 push_cmd：历史版本变化时补齐 dirty 与 autosave 计时。
+                    if !is_reset_cmd && self.session.undo_stack.revision() != revision_before {
+                        self.mark_dirty();
+                    }
+                    ctx.request_repaint();
                     let _ = req.reply.send(text);
                 }
             }
@@ -2124,6 +2164,158 @@ mod tests {
         assert_eq!(resp["result"]["isError"], true, "{resp}");
 
         drop(doc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// X3：`GuiDoc` 走 `tools/call` 的 `copy` / `paste` / `select` 端到端，
+    /// 缓冲共享 `app.clipboard_items`，粘贴一条 undo。
+    #[test]
+    fn gui_doc_copy_paste_end_to_end() {
+        let mut app = PReferZApp::new();
+        let ctx = Context::default();
+        let tools_call = |app: &mut PReferZApp, id: i64, name: &str, args: Value| -> Value {
+            let line = json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name, "arguments": args}
+            })
+            .to_string();
+            let mut doc = GuiDoc {
+                app,
+                ctx: ctx.clone(),
+            };
+            let resp = handle_message(&mut doc, &line).unwrap();
+            assert_eq!(resp["result"]["isError"], false, "{name}: {resp}");
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let r1 = tools_call(
+            &mut app,
+            1,
+            "add_shape",
+            json!({"shape": "rect", "x": 0, "y": 0, "w": 100, "h": 60}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _r2 = tools_call(
+            &mut app,
+            2,
+            "add_shape",
+            json!({"shape": "rect", "x": 300, "y": 0, "w": 80, "h": 40}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(app.clipboard_items.len(), 0);
+
+        let r = tools_call(&mut app, 3, "copy", json!({"ids": [r1]}));
+        assert_eq!(r["copied"], 1);
+        assert_eq!(app.clipboard_items.len(), 1);
+        assert!(app.session.scene.selection.is_empty());
+
+        let r = tools_call(&mut app, 4, "paste", json!({"x": 500.0, "y": 300.0}));
+        assert_eq!(r["pasted"], 1, "{r}");
+        let new_id = r["ids"][0].as_str().unwrap().to_string();
+        assert_eq!(app.session.scene.items.len(), 3);
+        assert_eq!(app.session.scene.selection.len(), 1);
+        assert!(app
+            .session
+            .scene
+            .selection
+            .iter()
+            .any(|id| id.to_string() == new_id));
+
+        let r = tools_call(&mut app, 5, "undo", json!({}));
+        assert_eq!(r["performed"], true);
+        assert_eq!(app.session.scene.items.len(), 2);
+
+        let r = tools_call(&mut app, 6, "select", json!({"mode": "all"}));
+        assert_eq!(r["selected"], 2);
+        let r = tools_call(&mut app, 7, "select", json!({"additive": true, "ids": []}));
+        assert_eq!(r["selected"], 2);
+        let r = tools_call(&mut app, 8, "list", json!({}));
+        assert_eq!(r["items"].as_array().unwrap().len(), 2);
+    }
+
+    /// §7.8：`poll_mcp` 只在文档历史变化（或实际 undo/redo）时置脏；
+    /// `viewport` / `select` / `copy` 不置脏，`new` 清栈不误置脏。
+    #[test]
+    fn poll_mcp_marks_dirty_on_history_change_only() {
+        let (tx, rx) = mpsc::channel();
+        let (dir, path) = temp_endpoint_dir("poll-mcp-dirty");
+        let mut serve = test_serve(path);
+        serve.rx = rx;
+        let mut app = PReferZApp::new();
+        app.mcp = Some(serve);
+        let ctx = Context::default();
+
+        let call = |app: &mut PReferZApp, id: i64, name: &str, args: Value| {
+            let line = json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name": name, "arguments": args}
+            })
+            .to_string();
+            let (reply, reply_rx) = mpsc::channel();
+            tx.send(McpRequest { line, reply }).unwrap();
+            app.poll_mcp(&ctx);
+            let frame: Value = serde_json::from_str(&reply_rx.try_recv().unwrap()).unwrap();
+            assert_eq!(frame["result"]["isError"], false, "{name}: {frame}");
+            frame
+        };
+
+        app.dirty = false;
+        call(
+            &mut app,
+            1,
+            "add_shape",
+            json!({"shape": "rect", "w": 50, "h": 50}),
+        );
+        assert!(app.dirty, "add_shape 应置脏");
+
+        app.dirty = false;
+        call(
+            &mut app,
+            2,
+            "viewport",
+            json!({"action": "zoom", "zoom": 2.0}),
+        );
+        assert!(!app.dirty, "viewport 不应置脏");
+
+        call(&mut app, 3, "select", json!({"mode": "all"}));
+        assert!(!app.dirty, "select 不应置脏");
+        call(&mut app, 4, "copy", json!({}));
+        assert!(!app.dirty, "copy 不应置脏");
+
+        call(&mut app, 5, "paste", json!({}));
+        assert!(app.dirty, "paste 应置脏");
+
+        app.dirty = false;
+        call(&mut app, 6, "undo", json!({}));
+        assert!(app.dirty, "实际执行 undo 应置脏");
+
+        app.dirty = false;
+        call(&mut app, 7, "new", json!({}));
+        assert!(!app.dirty, "new 复位会话不应置脏");
+
+        // 容量为 1 时再次 push 会淘汰旧命令使 undo_len 不变，但 revision 变 → 仍须置脏
+        app.session.undo_stack = preferz_core::session::UndoStack::with_limits(1, 0);
+        call(
+            &mut app,
+            8,
+            "add_shape",
+            json!({"shape": "rect", "w": 40, "h": 40}),
+        );
+        app.dirty = false;
+        call(
+            &mut app,
+            9,
+            "add_shape",
+            json!({"shape": "rect", "w": 40, "h": 40}),
+        );
+        assert_eq!(app.session.undo_stack.undo_len(), 1);
+        assert!(app.dirty, "触发淘汰但栈长不变时仍应置脏");
+
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

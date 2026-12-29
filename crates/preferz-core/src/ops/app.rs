@@ -6,6 +6,8 @@
 
 use serde_json::{json, Value};
 
+use crate::rpc::RpcError;
+
 use super::{opt_ids, req_enum, req_number, OpSpec, OpsHost};
 use crate::item::ItemId;
 use crate::rpc::PresentAction;
@@ -63,7 +65,7 @@ presentation is active the viewport follows the current slide.",
         }),
         read_only: false,
         destructive: false,
-        execute: viewport_run,
+        execute: |host, req| viewport_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -96,7 +98,7 @@ slides.",
         }),
         read_only: false,
         destructive: false,
-        execute: present_run,
+        execute: |host, req| present_run(host, req).map_err(RpcError::from),
     }
 }
 

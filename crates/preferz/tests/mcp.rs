@@ -132,11 +132,11 @@ fn legacy_stack_full_session() {
         "preferz"
     );
 
-    // 3) tools/list：35 个工具 + 缓存元数据
+    // 3) tools/list：37 个工具 + 缓存元数据
     p.send(&rpc(3, "tools/list", json!({})));
     let resp = p.read();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 35);
+    assert_eq!(tools.len(), 37);
     assert!(tools.iter().any(|t| t["name"] == "add_mermaid"));
     assert!(tools.iter().any(|t| t["name"] == "add_chart"));
     assert!(tools.iter().any(|t| t["name"] == "add_image"));
@@ -159,6 +159,8 @@ fn legacy_stack_full_session() {
         "export",
         "viewport",
         "present",
+        "copy",
+        "paste",
     ] {
         assert!(
             tools.iter().any(|t| t["name"] == op),
@@ -1482,4 +1484,176 @@ fn present_headless_reports_structured_error() {
     p.close_stdin();
     let status = p.child.wait().expect("wait after EOF");
     assert!(status.success());
+}
+
+/// 调用 `tools/call` 并解析 content 文本中的内部 JSONL 响应，返回 `(isError, inner)`。
+fn tool_call(p: &mut McpProc, id: i64, name: &str, args: Value) -> (bool, Value) {
+    p.send(&rpc(
+        id,
+        "tools/call",
+        json!({ "name": name, "arguments": args }),
+    ));
+    let resp = p.read();
+    let is_err = resp["result"]["isError"].as_bool().unwrap_or(false);
+    let inner: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    (is_err, inner)
+}
+
+/// X3 / S4：`copy`/`paste`/`select` 模式 headless 端到端、缓冲跨 open/new 保留、
+/// `save` 入 ops 后 `document_busy` 结构化错误码经 MCP `tools/call` 原样透传。
+#[test]
+fn clipboard_and_select_modes_end_to_end() {
+    let dir = std::env::temp_dir().join(format!(
+        "preferz-mcp-x3-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared_prz = dir.join("shared.prz");
+    let other_prz = dir.join("other.prz");
+
+    let mut p = McpProc::spawn(&["--mcp"]);
+    p.send(&rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    ));
+    assert_eq!(p.read()["result"]["protocolVersion"], "2025-06-18");
+    p.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    p.send(&rpc(2, "tools/list", json!({})));
+    let tools = p.read()["result"]["tools"].as_array().unwrap().clone();
+    let sel_def = tools.iter().find(|t| t["name"] == "select").unwrap();
+    assert!(sel_def["inputSchema"]["properties"]["additive"].is_object());
+    assert!(sel_def["inputSchema"]["properties"]["mode"]["enum"].is_array());
+    let list_def = tools.iter().find(|t| t["name"] == "list").unwrap();
+    assert_eq!(list_def["annotations"]["readOnlyHint"], true);
+
+    let (e, r1) = tool_call(
+        &mut p,
+        3,
+        "add_shape",
+        json!({"shape": "rect", "x": 0, "y": 0, "w": 100, "h": 60}),
+    );
+    assert!(!e, "{r1}");
+    let a_id = r1["id"].as_str().unwrap().to_string();
+    let (e, r2) = tool_call(
+        &mut p,
+        4,
+        "add_shape",
+        json!({"shape": "rect", "x": 300, "y": 0, "w": 80, "h": 40}),
+    );
+    assert!(!e, "{r2}");
+    let b_id = r2["id"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        tool_call(&mut p, 5, "select", json!({"ids": [a_id]})).1["selected"],
+        1
+    );
+    assert_eq!(
+        tool_call(
+            &mut p,
+            6,
+            "select",
+            json!({"additive": true, "ids": [b_id]})
+        )
+        .1["selected"],
+        2
+    );
+    assert_eq!(
+        tool_call(
+            &mut p,
+            7,
+            "select",
+            json!({"mode": "remove", "ids": [b_id]})
+        )
+        .1["selected"],
+        1
+    );
+    assert_eq!(
+        tool_call(&mut p, 8, "select", json!({"mode": "all"})).1["selected"],
+        2
+    );
+    assert_eq!(
+        tool_call(&mut p, 9, "select", json!({"mode": "none"})).1["selected"],
+        0
+    );
+
+    // 空选区 copy 报错（isError=true）
+    let (e, _) = tool_call(&mut p, 10, "copy", json!({}));
+    assert!(e);
+
+    // 显式 copy A → 默认偏移 paste 与 x/y 定位 paste 各一条；undo 一次撤一条
+    let (e, r) = tool_call(&mut p, 11, "copy", json!({"ids": [a_id]}));
+    assert!(!e && r["copied"] == 1, "{r}");
+    let (e, r) = tool_call(&mut p, 12, "paste", json!({"x": 500, "y": 400}));
+    assert!(!e && r["pasted"] == 1, "{r}");
+    let pasted_id = r["ids"][0].as_str().unwrap().to_string();
+    assert_ne!(pasted_id, a_id);
+
+    let (e, r) = tool_call(&mut p, 13, "paste", json!({}));
+    assert!(!e && r["pasted"] == 1, "{r}");
+    let (e, r) = tool_call(&mut p, 14, "undo", json!({}));
+    assert!(!e && r["performed"] == true, "{r}");
+    let (_, listed) = tool_call(&mut p, 15, "list", json!({}));
+    assert_eq!(listed["items"].as_array().unwrap().len(), 3);
+
+    // 另存到 shared.prz（p 持写锁），再 new 后仍能粘贴同一缓冲（跨 new 保留）
+    let (e, r) = tool_call(
+        &mut p,
+        16,
+        "save",
+        json!({"path": shared_prz.to_string_lossy()}),
+    );
+    assert!(!e, "{r}");
+    assert!(shared_prz.exists());
+    let (e, r) = tool_call(&mut p, 17, "new", json!({}));
+    assert!(!e && r["cleared"] == true, "{r}");
+    let (e, r) = tool_call(&mut p, 18, "paste", json!({}));
+    assert!(!e && r["pasted"] == 1, "缓冲跨 new 保留: {r}");
+    let (e, r) = tool_call(
+        &mut p,
+        19,
+        "save",
+        json!({"path": other_prz.to_string_lossy()}),
+    );
+    assert!(!e, "{r}");
+
+    // p 先改存回 other_prz？另存后当前文件为 other_prz，p 仍占用 other_prz 写锁而非 shared。
+    // 重新 open shared_prz 让 p 认领 shared 写锁（p2 以只读打开后 save 应拿 busy code）。
+    let (e, _) = tool_call(
+        &mut p,
+        20,
+        "open",
+        json!({"path": shared_prz.to_string_lossy()}),
+    );
+    assert!(!e);
+    let mut p2 = McpProc::spawn(&["--mcp"]);
+    p2.send(&rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    ));
+    let _ = p2.read();
+    p2.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let (e, r) = tool_call(
+        &mut p2,
+        2,
+        "open",
+        json!({"path": shared_prz.to_string_lossy()}),
+    );
+    assert!(!e, "{r}");
+    let (e, r) = tool_call(&mut p2, 3, "save", json!({}));
+    assert!(e, "只读持有者 save 必须 isError: {r}");
+    assert_eq!(r["code"], "document_busy", "{r}");
+
+    p2.close_stdin();
+    let _ = p2.child.wait();
+    p.close_stdin();
+    let _ = p.child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
 }

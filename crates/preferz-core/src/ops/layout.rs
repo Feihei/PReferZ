@@ -4,6 +4,8 @@ use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
+use crate::rpc::RpcError;
+
 use super::{opt_ids, opt_number, opt_str, OpSpec, OpsHost};
 use crate::arrange::{plan_arrange_anchored, ArrangeMode};
 use crate::commands::ArrangeItems;
@@ -48,7 +50,7 @@ current top-left. One undo step. Returns {arranged}.",
         }),
         read_only: false,
         destructive: false,
-        execute: arrange_run,
+        execute: |host, req| arrange_run(host, req).map_err(RpcError::from),
     }]
 }
 

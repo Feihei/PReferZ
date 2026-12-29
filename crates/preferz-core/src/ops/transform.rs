@@ -4,6 +4,8 @@ use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
+use crate::rpc::RpcError;
+
 use super::{ids_property, req_enum, req_number, targets, OpSpec, OpsHost};
 use crate::commands::{Command, FlipItems, MoveItems, MultiCommand, SetTextStyle, TransformItem};
 use crate::item::{ItemId, ItemKind, TEXT_FONT_SIZE_MAX, TEXT_FONT_SIZE_MIN};
@@ -31,7 +33,7 @@ current selection. One undo step.",
         }),
         read_only: false,
         destructive: false,
-        execute: move_run,
+        execute: |host, req| move_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -55,7 +57,7 @@ Returns {rotated, angle}.",
         }),
         read_only: false,
         destructive: false,
-        execute: rotate_run,
+        execute: |host, req| rotate_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -80,7 +82,7 @@ factor = 1 changes nothing. One undo step. Returns {scaled, factor}.",
         }),
         read_only: false,
         destructive: false,
-        execute: scale_run,
+        execute: |host, req| scale_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -104,7 +106,7 @@ flipped. One undo step. Returns {flipped, axis}.",
         }),
         read_only: false,
         destructive: false,
-        execute: flip_run,
+        execute: |host, req| flip_run(host, req).map_err(RpcError::from),
     }
 }
 

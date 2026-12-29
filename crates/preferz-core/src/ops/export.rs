@@ -9,6 +9,8 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
+use crate::rpc::RpcError;
+
 use super::{opt_ids, opt_number, req_enum, OpSpec, OpsHost};
 use crate::item::Item;
 use crate::rpc::protocol::req_str;
@@ -57,7 +59,7 @@ Does not modify the document or create an undo step. Returns {path, format, widt
         }),
         read_only: false,
         destructive: false,
-        execute: export_run,
+        execute: |host, req| export_run(host, req).map_err(RpcError::from),
     }
 }
 

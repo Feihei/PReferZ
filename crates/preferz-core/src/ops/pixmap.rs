@@ -2,6 +2,8 @@
 
 use serde_json::{json, Value};
 
+use crate::rpc::RpcError;
+
 use super::{ids_property, opt_number, req_enum, targets, OpSpec, OpsHost};
 use crate::commands::{Command, CropItems, MultiCommand, NormalizeItems, NormalizeMode};
 use crate::item::{Item, ItemId, ItemKind};
@@ -44,7 +46,7 @@ per image before any change. Whole update is one undo step. Returns {cropped}.",
         }),
         read_only: false,
         destructive: false,
-        execute: crop_run,
+        execute: |host, req| crop_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -75,7 +77,7 @@ skipped; positions are unchanged. One undo step. Returns {normalized, target}.",
         }),
         read_only: false,
         destructive: false,
-        execute: normalize_run,
+        execute: |host, req| normalize_run(host, req).map_err(RpcError::from),
     }
 }
 

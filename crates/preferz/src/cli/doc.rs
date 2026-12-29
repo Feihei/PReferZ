@@ -27,6 +27,8 @@ use crate::preferz_app::{
 pub(crate) struct CliDoc {
     /// 领域会话：场景 + 视口 + undo 栈（preferz-core L1）。
     pub session: Session,
+    /// `copy` / `paste` 的进程内画布元素剪贴板缓冲：跨 `open` / `new` 保留，不写入 `.prz`。
+    clipboard_items: Vec<preferz_core::item::Item>,
     /// 内嵌图片字节（texture_id → bytes），打开时从 sqlar 读出，保存时原样回写。
     /// CLI 当前不支持导入图片，但必须在 round-trip 中保住既有图片。
     images: HashMap<String, Vec<u8>>,
@@ -48,6 +50,7 @@ impl CliDoc {
     pub(crate) fn new() -> Self {
         Self {
             session: Session::new(),
+            clipboard_items: Vec::new(),
             images: HashMap::new(),
             path: None,
             doc_lock: DocLockState::NoDocument,
@@ -233,6 +236,18 @@ impl RpcDoc for CliDoc {
 
     fn save_path(&mut self, target: Option<&Path>) -> Result<PathBuf, RpcError> {
         CliDoc::save(self, target)
+    }
+
+    fn clipboard_items(&mut self) -> Result<Vec<preferz_core::item::Item>, RpcError> {
+        Ok(self.clipboard_items.clone())
+    }
+
+    fn set_clipboard_items(
+        &mut self,
+        items: Vec<preferz_core::item::Item>,
+    ) -> Result<(), RpcError> {
+        self.clipboard_items = items;
+        Ok(())
     }
 
     /// headless 无渲染器（无 egui Context / 无窗口），截图恒不可用——

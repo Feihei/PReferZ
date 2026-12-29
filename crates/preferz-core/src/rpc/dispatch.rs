@@ -5,9 +5,9 @@
 //! 等默认 preview 的命令必须显式 `with_preview_applied(false)`。
 
 use crate::commands::DeleteItems;
-use crate::item::{Item, ItemId, ItemKind};
+use crate::item::ItemId;
 use crate::rpc::doc::{RpcDoc, RpcError};
-use crate::rpc::protocol::{self, ok, opt_bool, opt_str, req_str};
+use crate::rpc::protocol::{self, ok};
 use serde_json::{json, Value};
 
 /// 分发一条已解析为 JSON 值的请求。永不 panic：任何错误都收敛成失败响应。
@@ -24,7 +24,7 @@ pub fn dispatch(doc: &mut impl RpcDoc, req: &Value) -> Value {
 fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, RpcError> {
     // 注册表命中的文档操作（S2）：OpSpec 同时供 MCP schema 与执行，避免双写漂移。
     if let Some(op) = crate::ops::find(cmd) {
-        return (op.execute)(doc, req).map_err(RpcError::from);
+        return (op.execute)(doc, req);
     }
     match cmd {
         "ping" => Ok(json!({ "pong": true, "version": env!("CARGO_PKG_VERSION") })),
@@ -37,34 +37,9 @@ fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, RpcError>
             doc.reset();
             Ok(json!({ "cleared": true }))
         }
-        "open" => {
-            let path = req_str(req, "path")?;
-            let count = doc.open_path(std::path::Path::new(path))?;
-            Ok(json!({ "path": path, "items": count }))
-        }
-        "save" => {
-            let target = opt_str(req, "path").map(std::path::Path::new);
-            let saved = doc.save_path(target)?;
-            Ok(json!({ "path": saved.to_string_lossy() }))
-        }
 
         "stats" => Ok(stats(doc)),
-        "list" => list(doc, req).map_err(RpcError::from),
 
-        "select" => {
-            let ids = protocol::opt_ids(req)?.ok_or_else(|| "missing 'ids' array".to_string())?;
-            if !opt_bool(req, "additive", false) {
-                doc.session().scene.deselect_all();
-            }
-            let mut selected = 0usize;
-            for id in ids {
-                if doc.session().scene.get_item(&id).is_some() {
-                    doc.session().scene.select(id);
-                    selected += 1;
-                }
-            }
-            Ok(json!({ "selected": selected }))
-        }
         "select_all" => {
             doc.session().scene.select_all();
             Ok(json!({ "selected": doc.session().scene.selection.len() }))
@@ -136,146 +111,6 @@ fn stats(doc: &mut impl RpcDoc) -> Value {
     })
 }
 
-/// list 元素的类型标签（小写，稳定的协议字面量）。
-fn kind_label(kind: &ItemKind) -> &'static str {
-    match kind {
-        ItemKind::Pixmap { .. } => "pixmap",
-        ItemKind::Text { .. } => "text",
-        ItemKind::Shape { .. } => "shape",
-        ItemKind::Frame { .. } => "frame",
-        ItemKind::Freedraw { .. } => "freedraw",
-        ItemKind::Chart { .. } => "chart",
-    }
-}
-
-/// list：每个 item 一条摘要（z 序倒序，顶层在前）。参数：
-/// - `ids`（可选，UUID 数组）：只列出这些元素；任一 id 不存在则整体报错
-///   （原 `get` 命令的语义并入此处：`{"cmd":"list","ids":[..],"full":true}`）；
-/// - `full`（可选，默认 false）：true 时返回完整 Item JSON（与 `.prz` 内表示同源）。
-fn list(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, String> {
-    let filter = protocol::opt_ids(req)?;
-    if let Some(ids) = &filter {
-        for id in ids {
-            if doc.session().scene.get_item(id).is_none() {
-                return Err(format!("no item with id {id}"));
-            }
-        }
-    }
-    let full = opt_bool(req, "full", false);
-    let session = doc.session();
-    let items: Vec<Value> = session
-        .scene
-        .items_by_z_order()
-        .into_iter()
-        .rev()
-        .filter(|item| filter.as_ref().is_none_or(|ids| ids.contains(&item.id)))
-        .map(|item| {
-            if full {
-                serde_json::to_value(item).map_err(|e| format!("serialize item failed: {e}"))
-            } else {
-                Ok(summarize_item(session, item))
-            }
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(json!({ "items": items }))
-}
-
-/// 每个 item 一行精简摘要（供 [`list`] 的默认精简模式）。
-fn summarize_item(session: &crate::session::Session, item: &Item) -> Value {
-    // x/y 与 `update` 的 x/y 同义：未旋转外框左上角（旋转不改它；未旋转时即 transform.pos）
-    let top_left = item.unrotated_top_left();
-    let mut v = json!({
-        "id": item.id.to_string(),
-        "kind": kind_label(&item.kind),
-        "z": item.z,
-        "x": top_left.x,
-        "y": top_left.y,
-        "rotation": item.transform.rotation.to_degrees(),
-        "selected": session.scene.selection_contains(&item.id),
-    });
-    let map = v.as_object_mut().expect("object");
-    match &item.kind {
-        ItemKind::Shape {
-            shape_type,
-            base_size,
-            points,
-            closed,
-            ..
-        } => {
-            map.insert("shape".to_string(), json!(format!("{shape_type:?}")));
-            map.insert("w".to_string(), json!(base_size.0));
-            map.insert("h".to_string(), json!(base_size.1));
-            map.insert("points".to_string(), json!(points.len()));
-            map.insert("closed".to_string(), json!(closed));
-        }
-        ItemKind::Text {
-            content,
-            font_size,
-            container_id,
-            ..
-        } => {
-            let preview: String = content.chars().take(80).collect();
-            map.insert("text".to_string(), json!(preview));
-            map.insert("font_size".to_string(), json!(*font_size));
-            if let Some(cid) = container_id {
-                map.insert("container".to_string(), json!(cid.to_string()));
-            }
-        }
-        ItemKind::Frame {
-            base_size,
-            number,
-            name,
-            ..
-        } => {
-            map.insert("number".to_string(), json!(*number));
-            map.insert("w".to_string(), json!(base_size.0));
-            map.insert("h".to_string(), json!(base_size.1));
-            if let Some(n) = name {
-                map.insert("name".to_string(), json!(n));
-            }
-        }
-        ItemKind::Pixmap {
-            texture_id,
-            filename,
-            original_size,
-            ..
-        } => {
-            map.insert("texture_id".to_string(), json!(*texture_id));
-            if let Some(f) = filename {
-                map.insert("filename".to_string(), json!(f));
-            }
-            map.insert("w".to_string(), json!(original_size.0));
-            map.insert("h".to_string(), json!(original_size.1));
-        }
-        ItemKind::Freedraw {
-            points,
-            stroke_width,
-            ..
-        } => {
-            map.insert("points".to_string(), json!(points.len()));
-            map.insert("stroke_width".to_string(), json!(*stroke_width));
-        }
-        ItemKind::Chart {
-            chart_type,
-            base_size,
-            labels,
-            ..
-        } => {
-            map.insert("chart".to_string(), json!(format!("{chart_type:?}")));
-            map.insert("w".to_string(), json!(base_size.0));
-            map.insert("h".to_string(), json!(base_size.1));
-            map.insert("series".to_string(), json!(labels.len()));
-        }
-    }
-    if let Some(gid) = item.group_id {
-        map.insert("group".to_string(), json!(gid.to_string()));
-    }
-    if let Some(link) = &item.link {
-        map.insert("link".to_string(), json!(link));
-    }
-    v
-}
-
 /// 可选 number 字段（区分「缺省」与 0）。
 fn opt_number(req: &Value, key: &str) -> Result<Option<f32>, String> {
     match req.get(key) {
@@ -291,6 +126,7 @@ fn opt_number(req: &Value, key: &str) -> Result<Option<f32>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::item::{Item, ItemKind};
     use crate::rpc::doc::RpcImage;
     use crate::rpc::test_support::TestDoc;
     use serde_json::json;

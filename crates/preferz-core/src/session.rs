@@ -28,6 +28,9 @@ pub struct UndoStack {
     max_bytes: usize,
     undo_bytes: usize,
     redo_bytes: usize,
+    /// 单调变更计数：每次 push / 实际执行的 undo / redo / clear 递增。
+    /// 不受容量或字节预算淘汰影响（栈长可能在淘汰时不变，但 revision 必变）。
+    revision: u64,
 }
 
 impl Default for UndoStack {
@@ -50,6 +53,7 @@ impl UndoStack {
             max_bytes,
             undo_bytes: 0,
             redo_bytes: 0,
+            revision: 0,
         }
     }
 
@@ -62,6 +66,7 @@ impl UndoStack {
         self.redo_bytes = 0;
         self.undo_bytes = self.undo_bytes.saturating_add(cmd.memory_weight());
         self.undo.push(cmd);
+        self.revision = self.revision.wrapping_add(1);
         trim_stack(
             &mut self.undo,
             &mut self.undo_bytes,
@@ -72,6 +77,7 @@ impl UndoStack {
 
     pub fn undo(&mut self, scene: &mut Scene) -> bool {
         if let Some(mut cmd) = self.undo.pop() {
+            self.revision = self.revision.wrapping_add(1);
             cmd.undo(scene);
             self.undo_bytes = self.undo_bytes.saturating_sub(cmd.memory_weight());
             self.redo_bytes = self.redo_bytes.saturating_add(cmd.memory_weight());
@@ -90,6 +96,7 @@ impl UndoStack {
 
     pub fn redo(&mut self, scene: &mut Scene) -> bool {
         if let Some(mut cmd) = self.redo.pop() {
+            self.revision = self.revision.wrapping_add(1);
             cmd.redo(scene);
             self.redo_bytes = self.redo_bytes.saturating_sub(cmd.memory_weight());
             self.undo_bytes = self.undo_bytes.saturating_add(cmd.memory_weight());
@@ -122,6 +129,12 @@ impl UndoStack {
         self.redo.clear();
         self.undo_bytes = 0;
         self.redo_bytes = 0;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// 历史栈单调变更版本号（GUI `poll_mcp` 用来判断 agent 请求是否改了文档历史）。
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 }
 

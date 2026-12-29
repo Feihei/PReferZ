@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::item::ItemId;
+use crate::item::{Item, ItemId};
 use crate::session::Session;
 use crate::spaces::CanvasRect;
 
@@ -193,11 +193,25 @@ pub trait RpcDoc {
              open the PReferZ GUI first and call again through the proxy bridge",
         ))
     }
+
+    /// 读取内部画布元素剪贴板缓冲（X3 `paste`）。默认不支持；headless `CliDoc`
+    /// 与 GUI `GuiDoc` 各自实现内存缓冲。
+    fn clipboard_items(&mut self) -> Result<Vec<Item>, RpcError> {
+        Err(RpcError::new("clipboard is not supported by this host"))
+    }
+
+    /// 写入内部画布元素剪贴板缓冲（X3 `copy`）。默认不支持；GUI `GuiDoc` 覆盖为
+    /// 同时写应用内缓冲与（单张图片时）系统剪贴板像素。
+    fn set_clipboard_items(&mut self, _items: Vec<Item>) -> Result<(), RpcError> {
+        Err(RpcError::new("clipboard is not supported by this host"))
+    }
 }
 
 /// 所有 [`RpcDoc`] 自动成为 [`crate::ops::OpsHost`]：注册表操作经 `doc.session()`
 /// 改文档、经 `doc.load_image()` 要宿主解码图片、经 `doc.export_image()` 要宿主
-/// 导出图像、经 `doc.present_control()` 要宿主切换演示模式（`RpcError` 取 message 文本）。
+/// 导出图像、经 `doc.present_control()` 要宿主切换演示模式，经 `open_path` /
+/// `save_path` 持久化（直接透传 `RpcError` 保留 code），经 `clipboard_items` /
+/// `set_clipboard_items` 读写剪贴板缓冲。
 impl<T: RpcDoc + ?Sized> crate::ops::OpsHost for T {
     fn session(&mut self) -> &mut Session {
         RpcDoc::session(self)
@@ -213,5 +227,21 @@ impl<T: RpcDoc + ?Sized> crate::ops::OpsHost for T {
 
     fn present_control(&mut self, action: PresentAction) -> Result<PresentReply, String> {
         RpcDoc::present_control(self, action).map_err(|e| e.message)
+    }
+
+    fn open_path(&mut self, path: &Path) -> Result<usize, RpcError> {
+        RpcDoc::open_path(self, path)
+    }
+
+    fn save_path(&mut self, target: Option<&Path>) -> Result<std::path::PathBuf, RpcError> {
+        RpcDoc::save_path(self, target)
+    }
+
+    fn clipboard_items(&mut self) -> Result<Vec<Item>, RpcError> {
+        RpcDoc::clipboard_items(self)
+    }
+
+    fn set_clipboard_items(&mut self, items: Vec<Item>) -> Result<(), RpcError> {
+        RpcDoc::set_clipboard_items(self, items)
     }
 }

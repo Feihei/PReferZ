@@ -1,17 +1,18 @@
-//! MCP 工具表：35 个工具的 schema（`tools/list` 返回值）。
+//! MCP 工具表：37 个工具的 schema（`tools/list` 返回值）。
 //!
 //! 设计约定：
 //! - 表按名称**字典序排列**（2026-07-28 spec 要求工具列表确定性排序）；合并手写
 //!   非注册表工具与 `ops` 注册表（S2）后统一排序。
-//! - 注册表工具（`ops::all()` 的 24 个：S2 的 11 个文档操作 + S3 迁移的 6 个创建类 +
-//!   C1 新增的 4 个创建类 + X1 的 `export` + X2 的 `present` / `viewport`）的
-//!   `description` / `inputSchema` / annotations 直接取自 [`crate::ops::all`]，与
-//!   dispatch 查表执行同源；其余 11 个工具在此手写。
+//! - 注册表工具（`ops::all()` 的 30 个：S2 的 11 个文档操作 + S3 迁移的 6 个创建类 +
+//!   C1 新增的 4 个创建类 + X1 `export` + X2 `present`/`viewport` + S4（X3 触发）迁入的
+//!   `open`/`save`/`list`/`select` + X3 新增的 `copy`/`paste`）的 `description` /
+//!   `inputSchema` / annotations 直接取自 [`crate::ops::all`]，与 dispatch 查表执行
+//!   同源；其余 7 个工具在此手写。
 //! - 工具与 JSONL 命令一一对应：`tools/call` 把 `name` 当 `cmd`、`arguments`
 //!   当请求体直接转投 [`crate::rpc::dispatch`]，两套入口共享同一套语义与
 //!   undo 通道，不另写映射层。
 //! - 工具集刻意精简（D 决策，见 `.agents/CHANGELOG.md` 对应条目）：
-//!   `select` 传空数组 = 全不选；全选 = `list` 拿 ids 再 `select`；
+//!   `select` 支持 `mode`（replace/add/toggle/remove/all/none）与 `additive`；
 //!   单元素详情 = `list` + `ids` 过滤 + `full: true`。
 //! - 描述面向 LLM，用英文（与 CLI 协议文档一致；GUI 的 i18n 约定不覆盖本层）。
 
@@ -51,29 +52,6 @@ omitted). Deleting a closed shape also deletes its bound texts. One undo step.",
             destructive: true,
         },
         ToolDef {
-            name: "list",
-            description: "List items, topmost first. Default entries are compact summaries \
-(id, kind, position, selected, ...). Use 'ids' to fetch specific items and \
-'full' to get the complete item JSON (the same representation stored in .prz \
-files) — this replaces a separate get tool.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "ids": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Only list these item UUIDs (unknown id -> error)"
-                    },
-                    "full": {
-                        "type": "boolean",
-                        "description": "Return full item JSON instead of summaries, default false"
-                    }
-                }
-            }),
-            read_only: true,
-            destructive: false,
-        },
-        ToolDef {
             name: "new",
             description: "Reset to an empty document: clears the scene, undo history and the \
 current file connection.",
@@ -82,35 +60,9 @@ current file connection.",
             destructive: false,
         },
         ToolDef {
-            name: "open",
-            description: "Open a .prz file, replacing the current document.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Path to a .prz file"}
-                },
-                "required": ["path"]
-            }),
-            read_only: false,
-            destructive: false,
-        },
-        ToolDef {
             name: "redo",
             description: "Redo the last undone operation.",
             input_schema: json!({"type": "object", "properties": {}}),
-            read_only: false,
-            destructive: false,
-        },
-        ToolDef {
-            name: "save",
-            description: "Save the document. Without 'path' saves to the current file (errors \
-if never saved); with a different 'path' performs save-as.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Target .prz path for save-as"}
-                }
-            }),
             read_only: false,
             destructive: false,
         },
@@ -131,24 +83,6 @@ no renderer and always errors); the window must not be minimized.",
                 }
             }),
             read_only: true,
-            destructive: false,
-        },
-        ToolDef {
-            name: "select",
-            description: "Set the selection to the given item ids. An empty array deselects \
-everything. To select all items: call list first, then pass its ids.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "ids": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Item UUIDs to select; empty array = deselect all"
-                    }
-                },
-                "required": ["ids"]
-            }),
-            read_only: false,
             destructive: false,
         },
         ToolDef {
@@ -176,8 +110,9 @@ to compatible kinds (shape/text/freedraw/pixmap/frame/chart); bound text follows
 geometry fields skip it and flip skips text; if none of the targets support a requested field \
 the call fails. All fields are validated before any change; the whole update is one undo step \
 (including color-follow side effects). Values already equal to the current state do not create \
-an undo entry (changed:false). Returns {updated, changed}. Unsupported in v1: pixmap normalize, \
-scale, connector bindings, new drawing kinds, export.",
+an undo entry (changed:false). Returns {updated, changed}. Pixmap normalize, PNG/SVG export \
+and viewport/presentation control are separate tools (normalize, export, viewport, present); \
+connector endpoint bindings and shape edge labels are not supported yet.",
             input_schema: update_schema(),
             read_only: false,
             destructive: false,
@@ -265,14 +200,45 @@ mod tests {
     }
 
     #[test]
-    fn has_thirty_five_tools_unique_and_sorted() {
-        assert_eq!(manual_tools().len(), 11);
-        assert_eq!(crate::ops::all().len(), 24);
-        assert_eq!(tools().len(), 35);
+    fn has_thirty_seven_tools_unique_and_sorted() {
+        assert_eq!(manual_tools().len(), 7);
+        assert_eq!(crate::ops::all().len(), 30);
+        assert_eq!(tools().len(), 37);
         let mut names: Vec<&str> = tools().iter().map(|t| t.name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 35, "工具名必须唯一");
+        assert_eq!(names.len(), 37, "工具名必须唯一");
+        let list = tools()
+            .iter()
+            .find(|t| t.name == "list")
+            .expect("list tool");
+        assert!(list.read_only, "list 必须保留 readOnlyHint");
+    }
+
+    /// V5 / X3：`select` 的 schema 暴露 `mode` / `ids` / `additive`，且不强制要求 `ids`。
+    #[test]
+    fn select_schema_exposes_mode_ids_and_additive() {
+        let def = tools()
+            .iter()
+            .find(|t| t.name == "select")
+            .expect("select tool");
+        let props = def.input_schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("ids") && props.contains_key("additive"));
+        assert_eq!(
+            props["mode"]["enum"],
+            json!(["replace", "add", "toggle", "remove", "all", "none"])
+        );
+        assert!(def.input_schema.get("required").is_none());
+        for migrated in ["open", "save", "list", "select", "copy", "paste"] {
+            assert!(
+                crate::ops::find(migrated).is_some(),
+                "{migrated} 应在 ops 注册表"
+            );
+            assert!(
+                manual_tools().iter().all(|t| t.name != migrated),
+                "{migrated} 不应再手写"
+            );
+        }
     }
 
     /// 注册表 ops 必须逐一出现在工具表里，且 description / schema / annotations 同源。

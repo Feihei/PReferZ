@@ -10,31 +10,33 @@
 //!   自动成为宿主；需要宿主环境的能力：`load_image`（`add_image`）与
 //!   `export_image`（X1 `export`，GUI 离屏渲染、headless 默认报错）。
 //!
-//! 注册表收「无交互状态、参数平铺、至多对应一条 undo」的文档操作；协议控制
-//! （`undo`/`redo`/`ping`/`screenshot`）、会话/文件类（`open`/`save`/`list`/`select`，
-//! S4）暂不在表内。创建类 `add_*` 自 S3/C1 起在表内（见 [`create`]）。表内的
-//! 会话态 app-op 不改文档内容：X1 的 `export` 不入 undo（见 [`export`]），X2 的
-//! `viewport`（视口，core 直接改 `Session.viewport`）与 `present`（演示模式，
-//! 经 `OpsHost::present_control` 交宿主）也不入 undo（见 [`app`]）。
+//! 注册表收「无交互状态、参数平铺、至多对应一条 undo」的操作。创建类 `add_*`
+//! 自 S3/C1 起在表内（见 [`create`]），会话/文件与选择类 `open`/`save`/`list`/`select`
+//! 自 S4（X3）起入表（见 [`session`]）；不迁移协议控制（`undo`/`redo`/`ping`/`screenshot`）
+//! 与交互式 GUI 态。表内 app-op 不改文档内容：X1 的 `export`（见 [`export`]）、X2 的
+//! `viewport` / `present`（见 [`app`]）与 X3 的 `copy`（见 [`clipboard`]）均不入 undo；
+//! `paste` 一条 `AddItems` undo（见 [`clipboard`]）。
 //! 契约见 `.agents/specs/mcp-protocol.md` §7。
 
 mod app;
+mod clipboard;
 mod create;
 mod export;
 mod frame;
 mod layout;
 mod organize;
 mod pixmap;
+mod session;
 mod transform;
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use serde_json::{json, Value};
 
-use crate::item::ItemId;
-use crate::rpc::{ExportReply, ExportRequest, PresentReply, RpcImage};
+use crate::item::{Item, ItemId};
+use crate::rpc::{ExportReply, ExportRequest, PresentReply, RpcError, RpcImage};
 use crate::session::Session;
 
 /// 操作执行宿主：文档会话 + 少量需要宿主环境的能力（解码图片、导出图像等）。
@@ -67,6 +69,30 @@ pub trait OpsHost {
                 .to_string(),
         )
     }
+
+    /// 打开 `.prz` 文件并替换当前会话（`open` 用；S4）。默认宿主不支持；
+    /// `RpcDoc` blanket impl 直接转发 `RpcDoc::open_path`（保留结构化错误码）。
+    fn open_path(&mut self, _path: &Path) -> Result<usize, RpcError> {
+        Err(RpcError::new("open is not supported by this host"))
+    }
+
+    /// 保存文档（`save` 用；S4）。默认宿主不支持；`RpcDoc` blanket impl 直接转发
+    /// `RpcDoc::save_path`（保留 `document_busy` / `document_changed` 错误码）。
+    fn save_path(&mut self, _target: Option<&Path>) -> Result<PathBuf, RpcError> {
+        Err(RpcError::new("save is not supported by this host"))
+    }
+
+    /// 读取宿主内部画布元素剪贴板缓冲（`paste` 用；X3）。默认不支持；
+    /// `RpcDoc` blanket impl 转投 `RpcDoc::clipboard_items`。
+    fn clipboard_items(&mut self) -> Result<Vec<Item>, RpcError> {
+        Err(RpcError::new("clipboard is not supported by this host"))
+    }
+
+    /// 覆盖宿主内部画布元素剪贴板缓冲（`copy` 用；X3）。默认不支持；
+    /// `RpcDoc` blanket impl 转投 `RpcDoc::set_clipboard_items`。
+    fn set_clipboard_items(&mut self, _items: Vec<Item>) -> Result<(), RpcError> {
+        Err(RpcError::new("clipboard is not supported by this host"))
+    }
 }
 
 /// 一个已注册的文档操作（名字 + 参数 schema + 执行函数）。
@@ -80,8 +106,9 @@ pub struct OpSpec {
     pub read_only: bool,
     /// 破坏性操作（当前注册表内均为 `false`；`delete` 未迁移）。
     pub destructive: bool,
-    /// 执行函数：校验参数后经 `session.push` 提交，永不 panic。
-    pub execute: fn(&mut dyn OpsHost, &Value) -> Result<Value, String>,
+    /// 执行函数：校验参数后执行（文档写操作经 `session.push` 提交），永不 panic。
+    /// 返回 `RpcError` 以保留 `document_busy` / `document_changed` 等结构化错误码。
+    pub execute: fn(&mut dyn OpsHost, &Value) -> Result<Value, RpcError>,
 }
 
 static OPS: LazyLock<Vec<OpSpec>> = LazyLock::new(|| {
@@ -94,6 +121,8 @@ static OPS: LazyLock<Vec<OpSpec>> = LazyLock::new(|| {
     ops.extend(create::specs());
     ops.extend(export::specs());
     ops.extend(app::specs());
+    ops.extend(session::specs());
+    ops.extend(clipboard::specs());
     ops.sort_by_key(|op| op.name);
     ops
 });

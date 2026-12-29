@@ -73,16 +73,27 @@ fn registry_is_sorted_unique_and_every_op_is_dispatchable() {
     let mut unique = names.clone();
     unique.dedup();
     assert_eq!(unique.len(), names.len(), "操作名必须唯一");
-    assert_eq!(all().len(), 24);
+    assert_eq!(all().len(), 30);
     for op in all() {
         assert_eq!(op.input_schema["type"], "object", "{}", op.name);
         assert!(!op.description.is_empty(), "{} 缺少 description", op.name);
-        assert!(!op.read_only && !op.destructive, "{}", op.name);
+        assert!(!op.destructive, "{}", op.name);
+        assert_eq!(
+            op.read_only,
+            op.name == "list",
+            "{} read_only 标记",
+            op.name
+        );
         assert!(find(op.name).is_some());
-        // 经 dispatch 调用时不得落到 unknown command；缺参数/空场景应得到具体校验错误。
+        // 经 dispatch 调用时不得落到 unknown command；缺参数/空场景应得到具体校验错误
+        //（list 无参合法，应返回 ok:true）。
         let mut doc = TestDoc::new();
         let resp = call(&mut doc, json!({ "cmd": op.name }));
-        assert_eq!(resp["ok"], false, "{}: {resp}", op.name);
+        if op.name == "list" {
+            assert_eq!(resp["ok"], true, "list {{}} 应成功: {resp}");
+        } else {
+            assert_eq!(resp["ok"], false, "{}: {resp}", op.name);
+        }
         let err = resp["error"].as_str().unwrap_or_default();
         assert!(
             !err.contains("unknown command"),
@@ -2053,4 +2064,365 @@ fn present_actions_route_to_host_and_validate() {
         .as_str()
         .unwrap()
         .contains("present is not available in core tests"));
+}
+
+/// S4 / X3：`select` 六种 mode、`additive` 兼容与冲突、非法参数不改选区、返回最终选区数。
+#[test]
+fn select_modes_additive_and_v5_schema() {
+    use crate::item::ItemKind;
+
+    let list = crate::rpc::tools_list_result();
+    let def = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "select")
+        .expect("select tool");
+    let props = def["inputSchema"]["properties"].as_object().unwrap();
+    assert!(
+        props.contains_key("mode") && props.contains_key("additive") && props.contains_key("ids")
+    );
+    assert!(def["inputSchema"].get("required").is_none());
+
+    let mut doc = TestDoc::new();
+    let a = add_shape_at(&mut doc, 0.0, 0.0, 100.0, 50.0);
+    let ta = add_bound_text(&mut doc, a, 10.0, 10.0);
+    let b = add_shape_at(&mut doc, 200.0, 0.0, 80.0, 40.0);
+    let tf = add_text(&mut doc, "free", 400.0, 0.0, 16.0);
+    let unknown = ItemId::new_v4();
+
+    // 默认 replace；additive=true 无 mode 等价 add
+    let r = call(&mut doc, json!({"cmd": "select", "ids": [a]}));
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["selected"], 1);
+    assert!(doc.session.scene.selection_contains(&a) && doc.session.scene.selection.len() == 1);
+    let r = call(
+        &mut doc,
+        json!({"cmd": "select", "ids": [b], "additive": true}),
+    );
+    assert_eq!(r["selected"], 2);
+    assert!(doc.session.scene.selection_contains(&a) && doc.session.scene.selection_contains(&b));
+
+    // replace 传空 ids 全不选；additive=true 传空 ids 不动原选区
+    let r = call(
+        &mut doc,
+        json!({"cmd": "select", "ids": [], "additive": true}),
+    );
+    assert_eq!(r["selected"], 2);
+    let r = call(&mut doc, json!({"cmd": "select", "ids": []}));
+    assert_eq!(r["selected"], 0);
+    assert!(doc.session.scene.selection.is_empty());
+
+    // toggle 翻转已存在项、跳过未知 id
+    call(&mut doc, json!({"cmd": "select", "ids": [a, b]}));
+    let r = call(
+        &mut doc,
+        json!({"cmd": "select", "mode": "TOGGLE", "ids": [a, unknown]}),
+    );
+    assert_eq!(r["selected"], 1);
+    assert!(doc.session.scene.selection_contains(&b) && !doc.session.scene.selection_contains(&a));
+
+    // add / remove
+    call(
+        &mut doc,
+        json!({"cmd": "select", "mode": "add", "ids": [a]}),
+    );
+    assert_eq!(doc.session.scene.selection.len(), 2);
+    let r = call(
+        &mut doc,
+        json!({"cmd": "select", "mode": "remove", "ids": [b]}),
+    );
+    assert_eq!(r["selected"], 1);
+    assert!(doc.session.scene.selection_contains(&a));
+
+    // all 跳过绑定文字
+    let r = call(&mut doc, json!({"cmd": "select", "mode": "all"}));
+    let non_bound = doc
+        .session
+        .scene
+        .items
+        .iter()
+        .filter(|it| {
+            !matches!(
+                it.kind,
+                ItemKind::Text {
+                    container_id: Some(_),
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(r["selected"], non_bound as u64);
+    assert!(!doc.session.scene.selection_contains(&ta));
+    assert!(doc.session.scene.selection_contains(&tf));
+
+    // none 清空
+    let r = call(&mut doc, json!({"cmd": "select", "mode": "none"}));
+    assert_eq!(r["selected"], 0);
+
+    // 参数错误不改选区
+    call(&mut doc, json!({"cmd": "select", "ids": [a]}));
+    let cases = [
+        (json!({"cmd": "select"}), "missing 'ids' array"),
+        (
+            json!({"cmd": "select", "ids": [a], "additive": "yes"}),
+            "field 'additive' must be a boolean",
+        ),
+        (
+            json!({"cmd": "select", "mode": "none", "additive": true}),
+            "'additive' conflicts with 'mode'",
+        ),
+        (
+            json!({"cmd": "select", "mode": "all", "ids": [a]}),
+            "does not apply to mode 'all'",
+        ),
+        (
+            json!({"cmd": "select", "mode": "bogus", "ids": [a]}),
+            "invalid 'mode'",
+        ),
+        (
+            json!({"cmd": "select", "ids": ["not-a-uuid"]}),
+            "invalid item id",
+        ),
+    ];
+    for (req, needle) in cases {
+        let r = call(&mut doc, req);
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(
+            r["error"].as_str().unwrap_or_default().contains(needle),
+            "{needle} 应在 {r}"
+        );
+        assert!(doc.session.scene.selection.len() == 1 && doc.session.scene.selection_contains(&a));
+    }
+
+    // JSONL 便捷命令保留且不走 MCP 工具表
+    assert_eq!(call(&mut doc, json!({"cmd": "select_all"}))["ok"], true);
+    assert!(call(&mut doc, json!({"cmd": "deselect"}))["selected"] == 0);
+    assert!(crate::ops::find("select_all").is_none() && crate::ops::find("deselect").is_none());
+}
+
+/// S4：`open`/`save`/`list`/`select` 已入注册表，`list` 只读，`save` 保留结构化错误码。
+#[test]
+fn session_ops_migrated_and_save_error_code_preserved() {
+    for name in ["open", "save", "list", "select"] {
+        let op = crate::ops::find(name).expect("migrated op in registry");
+        assert_eq!(op.read_only, name == "list");
+        assert!(!op.destructive);
+    }
+
+    let mut doc = TestDoc::new();
+    let a = add_shape_at(&mut doc, 0.0, 0.0, 100.0, 50.0);
+    let b = add_shape_at(&mut doc, 150.0, 0.0, 50.0, 50.0);
+    let r = call(&mut doc, json!({"cmd": "list"}));
+    assert_eq!(r["ok"], true);
+    let items = r["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], b.to_string(), "list 按 z 降序");
+    assert_eq!(items[1]["id"], a.to_string());
+    let r = call(&mut doc, json!({"cmd": "list", "ids": [a], "full": true}));
+    assert_eq!(r["items"].as_array().unwrap().len(), 1);
+    let r = call(&mut doc, json!({"cmd": "list", "ids": [ItemId::new_v4()]}));
+    assert_eq!(r["ok"], false);
+    assert!(r["error"].as_str().unwrap().contains("no item with id"));
+
+    let r = call(&mut doc, json!({"cmd": "open"}));
+    assert_eq!(r["ok"], false);
+    assert!(r["error"].as_str().unwrap().contains("path"));
+    assert_eq!(
+        call(&mut doc, json!({"cmd": "save", "path": 123}))["ok"],
+        false
+    );
+
+    // JSONL 失败响应保留顶层 code
+    doc.busy_save = true;
+    let r = call(&mut doc, json!({"cmd": "save"}));
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["code"], "document_busy", "{r}");
+
+    // MCP tools/call 的 isError 文本同样带 code
+    let line = json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "save", "arguments": {}}
+    })
+    .to_string();
+    let resp = crate::rpc::handle_message(&mut doc, &line).unwrap();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    assert!(resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("document_busy"));
+}
+
+/// X3：`copy` / `paste` 缓冲、绑定文字联动、组/容器重映射、落位、z 置顶与单条 undo。
+#[test]
+fn copy_paste_bound_text_placement_and_undo() {
+    let mut doc = TestDoc::new();
+    let a = add_shape_at(&mut doc, 100.0, 200.0, 100.0, 60.0);
+    let ta = add_bound_text(&mut doc, a, 110.0, 210.0);
+    let b = add_shape_at(&mut doc, 400.0, 50.0, 50.0, 50.0);
+    assert_eq!(
+        call(&mut doc, json!({"cmd": "group", "ids": [a, b]}))["ok"],
+        true
+    );
+
+    // 空剪贴板 paste 报错且不改文档/undo/选区
+    let undo_before = doc.session.undo_stack.undo_len();
+    let r = call(&mut doc, json!({"cmd": "paste"}));
+    assert_eq!(r["ok"], false);
+    assert!(r["error"].as_str().unwrap().contains("clipboard is empty"));
+    assert_eq!(doc.session.undo_stack.undo_len(), undo_before);
+    assert_eq!(doc.session.scene.items.len(), 3);
+
+    // 单边 x/y 报错且不改缓冲/场景
+    let r = call(&mut doc, json!({"cmd": "paste", "x": 50.0}));
+    assert_eq!(r["ok"], false);
+    assert!(r["error"]
+        .as_str()
+        .unwrap()
+        .contains("'x' and 'y' must be given together"));
+
+    // 显式只复制 a：连带绑定文字 ta（copied=2），a 在组里但 b 未复制 → 副本 group_id 清空
+    select_only(&mut doc, a);
+    let r = call(&mut doc, json!({"cmd": "copy", "ids": [a]}));
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["copied"], 2);
+    assert!(doc.session.scene.selection_contains(&a) && doc.session.scene.selection.len() == 1);
+    assert_eq!(
+        doc.session.undo_stack.undo_len(),
+        undo_before,
+        "copy 不入 undo"
+    );
+
+    let old_next_z = doc.session.scene.next_z;
+
+    let r = call(&mut doc, json!({"cmd": "paste", "x": 500.0, "y": 600.0}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["pasted"], 2);
+    let ids: Vec<ItemId> = r["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| ItemId::parse_str(v.as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(!ids.contains(&a) && !ids.contains(&ta));
+    assert_eq!(doc.session.scene.items.len(), 5);
+    assert!(
+        ids.iter()
+            .all(|id| doc.session.scene.selection_contains(id))
+            && doc.session.scene.selection.len() == 2
+    );
+
+    let new_a = ids
+        .iter()
+        .map(|id| doc.session.scene.get_item(id).unwrap())
+        .find(|it| matches!(it.kind, ItemKind::Shape { .. }))
+        .expect("pasted container shape")
+        .clone();
+    let new_ta = ids
+        .iter()
+        .map(|id| doc.session.scene.get_item(id).unwrap())
+        .find(|it| match &it.kind {
+            ItemKind::Text { container_id, .. } => *container_id == Some(new_a.id),
+            _ => false,
+        })
+        .cloned()
+        .expect("bound text remapped to pasted container");
+    assert!(
+        new_a.z >= old_next_z && new_ta.z >= old_next_z,
+        "副本 z 置顶"
+    );
+
+    let new_union_cx = (new_a
+        .bounding_rect()
+        .min()
+        .x
+        .min(new_ta.bounding_rect().min().x)
+        + new_a
+            .bounding_rect()
+            .max()
+            .x
+            .max(new_ta.bounding_rect().max().x))
+        / 2.0;
+    let new_union_cy = (new_a
+        .bounding_rect()
+        .min()
+        .y
+        .min(new_ta.bounding_rect().min().y)
+        + new_a
+            .bounding_rect()
+            .max()
+            .y
+            .max(new_ta.bounding_rect().max().y))
+        / 2.0;
+    assert!(
+        approx(new_union_cx, 500.0) && approx(new_union_cy, 600.0),
+        "{new_union_cx},{new_union_cy}"
+    );
+
+    // 一条 undo 整批撤销、redo 恢复同一批 UUID
+    assert!(doc.session.undo());
+    assert_eq!(doc.session.scene.items.len(), 3);
+    assert!(ids
+        .iter()
+        .all(|id| doc.session.scene.get_item(id).is_none()));
+    assert!(doc.session.redo());
+    assert_eq!(doc.session.scene.items.len(), 5);
+    assert!(ids
+        .iter()
+        .all(|id| doc.session.scene.get_item(id).is_some()));
+
+    // 默认落位 +10 偏移；缓冲跨 session reset 保留；整组复制重映射 group_id
+    let mut doc2 = TestDoc::new();
+    let x1 = add_shape_at(&mut doc2, 0.0, 0.0, 40.0, 40.0);
+    let x2 = add_shape_at(&mut doc2, 100.0, 0.0, 40.0, 40.0);
+    assert_eq!(
+        call(&mut doc2, json!({"cmd": "group", "ids": [x1, x2]}))["ok"],
+        true
+    );
+    assert_eq!(
+        call(&mut doc2, json!({"cmd": "copy", "ids": [x1, x2]}))["copied"],
+        2
+    );
+    doc2.session = crate::session::Session::new();
+    assert_eq!(doc2.session.scene.items.len(), 0);
+    let r = call(&mut doc2, json!({"cmd": "paste"}));
+    assert_eq!(r["pasted"], 2, "缓冲跨 reset 保留: {r}");
+    let copies: Vec<&Item> = r["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            doc2.session
+                .scene
+                .get_item(&ItemId::parse_str(v.as_str().unwrap()).unwrap())
+                .unwrap()
+        })
+        .collect();
+    assert!(copies
+        .iter()
+        .all(|it| it.group_id.is_some() && it.group_id == copies[0].group_id));
+    let xs: Vec<f32> = copies.iter().map(|it| it.unrotated_top_left().x).collect();
+    assert!(approx(xs[0].min(xs[1]), 10.0), "默认偏移 +10: {xs:?}");
+
+    // 只复制组内单个普通形状（无绑定文字）→ 部分组不保留 group_id
+    let sole = copies[0].id;
+    let r = call(&mut doc2, json!({"cmd": "copy", "ids": [sole]}));
+    assert_eq!(r["copied"], 1, "{r}");
+    let r = call(&mut doc2, json!({"cmd": "paste"}));
+    assert_eq!(r["pasted"], 1);
+    let partial_id = ItemId::parse_str(r["ids"][0].as_str().unwrap()).unwrap();
+    assert_eq!(
+        doc2.session.scene.get_item(&partial_id).unwrap().group_id,
+        None
+    );
+
+    // 复制空选区报错
+    call(&mut doc2, json!({"cmd": "select", "ids": []}));
+    let r = call(&mut doc2, json!({"cmd": "copy"}));
+    assert_eq!(r["ok"], false);
+}
+
+fn select_only(doc: &mut TestDoc, id: ItemId) {
+    call(doc, json!({"cmd": "select", "ids": [id]}));
 }

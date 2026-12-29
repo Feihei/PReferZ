@@ -4,6 +4,8 @@ use std::collections::HashSet;
 
 use serde_json::{json, Value};
 
+use crate::rpc::RpcError;
+
 use super::{ids_property, targets, OpSpec, OpsHost};
 use crate::commands::{
     Command, FrameGeom, MultiCommand, RenumberFrame, SetFrameFollowGlobal, SetFrameSize,
@@ -36,7 +38,7 @@ turned off (same as the GUI preset menu). One undo step. Returns {applied, prese
         }),
         read_only: false,
         destructive: false,
-        execute: frame_preset_run,
+        execute: |host, req| frame_preset_run(host, req).map_err(RpcError::from),
     }
 }
 
@@ -61,7 +63,7 @@ Returns {renumbered, number, shifted}.",
         }),
         read_only: false,
         destructive: false,
-        execute: frame_renumber_run,
+        execute: |host, req| frame_renumber_run(host, req).map_err(RpcError::from),
     }
 }
 

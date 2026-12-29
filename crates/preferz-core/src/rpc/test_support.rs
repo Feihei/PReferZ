@@ -8,6 +8,7 @@ use super::doc::{
     ExportReply, ExportRequest, PresentAction, PresentReply, RpcDoc, RpcError, RpcImage,
     ScreenshotReply,
 };
+use crate::item::Item;
 use crate::rpc::protocol::ERR_DOCUMENT_BUSY;
 use crate::session::Session;
 
@@ -29,6 +30,8 @@ pub(crate) struct TestDoc {
     pub last_present: Option<PresentAction>,
     /// save 测试用：true 时模拟写锁被占，返回结构化 busy 错误。
     pub busy_save: bool,
+    /// `copy` / `paste` 测试用的内存剪贴板缓冲。
+    pub clipboard: Vec<Item>,
 }
 
 impl TestDoc {
@@ -43,6 +46,7 @@ impl TestDoc {
             canned_present: None,
             last_present: None,
             busy_save: false,
+            clipboard: Vec::new(),
         }
     }
 }
@@ -109,5 +113,14 @@ impl RpcDoc for TestDoc {
         self.last_present = Some(action);
         self.canned_present
             .ok_or_else(|| RpcError::new("present is not available in core tests"))
+    }
+
+    fn clipboard_items(&mut self) -> Result<Vec<Item>, RpcError> {
+        Ok(self.clipboard.clone())
+    }
+
+    fn set_clipboard_items(&mut self, items: Vec<Item>) -> Result<(), RpcError> {
+        self.clipboard = items;
+        Ok(())
     }
 }

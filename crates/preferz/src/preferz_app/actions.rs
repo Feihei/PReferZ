@@ -135,6 +135,12 @@ impl PReferZApp {
             .iter()
             .filter_map(|id| self.session.scene.get_item(id).cloned())
             .collect();
+        self.store_copied_items(items);
+    }
+
+    /// 把已收集好的元素快照写入应用内剪贴板缓冲（`Ctrl+C` 与 MCP `copy` 共用）。
+    /// 单张图片时同时写系统剪贴板像素，并采样 CB1 令牌、弹复制提示；不改选区/文档/undo。
+    pub(crate) fn store_copied_items(&mut self, items: Vec<Item>) {
         let n = items.len();
         if n == 0 {
             return;
