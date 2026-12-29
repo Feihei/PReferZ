@@ -1,0 +1,195 @@
+//! 文档操作注册表（L1，egui-free）：可序列化的文档操作的单一事实源。
+//!
+//! 每个 [`OpSpec`] 携带名称、面向 LLM 的描述、参数 JSON Schema 与执行函数：
+//! - `rpc::dispatch` 在 `run` 开头查表执行（命中 op 不落到手写 match）；
+//! - MCP `tools/list` 从同一张表生成工具定义（`description` / `inputSchema` /
+//!   annotations 与执行同源，schema 与实现不再双写）；
+//! - 所有 op 以 `&mut Session` 为宿主、只经 `session.push(Command)` 改文档，
+//!   与 GUI 共享同一 undo 通道；每次调用至多一条命令（多命令装入 `MultiCommand`）。
+//!
+//! 注册表只收「无交互状态、参数平铺、对应一条 undo」的文档操作；协议控制
+//! （`undo`/`redo`/`ping`/`screenshot`）、创建类（`add_*`，S3/C1 再迁）与会话/文件类
+//! （`open`/`save`/`list`/`select`，S4）暂不在表内。契约见
+//! `.agents/specs/mcp-protocol.md` §7。
+
+mod frame;
+mod layout;
+mod organize;
+mod pixmap;
+mod transform;
+
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use serde_json::{json, Value};
+
+use crate::item::ItemId;
+use crate::session::Session;
+
+/// 一个已注册的文档操作（名字 + 参数 schema + 执行函数）。
+pub struct OpSpec {
+    pub name: &'static str,
+    /// 面向 LLM 的英文说明（与 CLI 协议文档一致）。
+    pub description: &'static str,
+    /// 参数 JSON Schema（`type: "object"`；属性与 `execute` 接受的参数一致）。
+    pub input_schema: Value,
+    /// 只读操作（不改变文档状态）。
+    pub read_only: bool,
+    /// 破坏性操作（当前注册表内均为 `false`；`delete` 未迁移）。
+    pub destructive: bool,
+    /// 执行函数：校验参数后经 `session.push` 提交，永不 panic。
+    pub execute: fn(&mut Session, &Value) -> Result<Value, String>,
+}
+
+static OPS: LazyLock<Vec<OpSpec>> = LazyLock::new(|| {
+    let mut ops: Vec<OpSpec> = Vec::new();
+    ops.extend(transform::specs());
+    ops.extend(layout::specs());
+    ops.extend(pixmap::specs());
+    ops.extend(frame::specs());
+    ops.extend(organize::specs());
+    ops.sort_by_key(|op| op.name);
+    ops
+});
+
+/// 全部注册操作（按名称字典序）。
+pub fn all() -> &'static [OpSpec] {
+    &OPS
+}
+
+/// 按名称查找注册操作。
+pub fn find(name: &str) -> Option<&'static OpSpec> {
+    all().iter().find(|op| op.name == name)
+}
+
+// ─────────────────────────── 共享参数解析 ───────────────────────────
+
+/// 工具 schema 里通用的 `ids` 字段片段。
+pub(super) fn ids_property() -> Value {
+    json!({
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Target item UUIDs; omit to use the current selection"
+    })
+}
+
+/// 解析 `ids`：字符串数组 → UUID 列表；缺失/null → `None`。
+pub(super) fn opt_ids(req: &Value) -> Result<Option<Vec<ItemId>>, String> {
+    match req.get("ids") {
+        Some(Value::Array(arr)) => {
+            let mut ids = Vec::with_capacity(arr.len());
+            for v in arr {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| "every entry of 'ids' must be a string".to_string())?;
+                let id = ItemId::parse_str(s).map_err(|e| format!("invalid item id '{s}': {e}"))?;
+                ids.push(id);
+            }
+            Ok(Some(ids))
+        }
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err("field 'ids' must be an array of UUID strings".to_string()),
+    }
+}
+
+/// 解析操作目标 id 列表：显式 `ids` 优先，缺省/null 回退当前选区。
+///
+/// - 去重保序（选区来源按 z 升序排序，保证无头调用确定性）；
+/// - 显式 id 中任一不存在 → 错误 `no item with id <uuid>`；
+/// - 结果为空（显式 `[]` 或空选区）→ 错误。
+pub(super) fn targets(session: &Session, req: &Value) -> Result<Vec<ItemId>, String> {
+    let mut ids = match opt_ids(req)? {
+        Some(ids) => ids,
+        None => {
+            let mut selected: Vec<ItemId> = session.scene.selection.iter().copied().collect();
+            selected.sort_by_key(|id| session.scene.get_item(id).map_or(i32::MAX, |it| it.z));
+            selected
+        }
+    };
+    if ids.is_empty() {
+        return Err("no ids given and selection is empty".to_string());
+    }
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids.drain(..) {
+        if !seen.insert(id) {
+            continue;
+        }
+        if session.scene.get_item(&id).is_none() {
+            return Err(format!("no item with id {id}"));
+        }
+        out.push(id);
+    }
+    Ok(out)
+}
+
+/// 必填有限数字字段。
+pub(super) fn req_number(req: &Value, key: &str) -> Result<f32, String> {
+    let v = req.get(key).ok_or_else(|| format!("missing '{key}'"))?;
+    let n = v
+        .as_f64()
+        .ok_or_else(|| format!("field '{key}' must be a number"))?;
+    let f = n as f32;
+    if !f.is_finite() {
+        return Err(format!("field '{key}' must be a finite number"));
+    }
+    Ok(f)
+}
+
+/// 可选有限数字字段（缺失 / null → `None`；非数字或非有限值报错）。
+pub(super) fn opt_number(req: &Value, key: &str) -> Result<Option<f32>, String> {
+    match req.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            let f = n
+                .as_f64()
+                .map(|v| v as f32)
+                .ok_or_else(|| format!("field '{key}' is not a finite number"))?;
+            if !f.is_finite() {
+                return Err(format!("field '{key}' must be a finite number"));
+            }
+            Ok(Some(f))
+        }
+        Some(_) => Err(format!("field '{key}' must be a number")),
+    }
+}
+
+/// 可选字符串字段（缺失 / null → `None`）。
+pub(super) fn opt_str<'a>(req: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match req.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("field '{key}' must be a string")),
+    }
+}
+
+/// 必填枚举字段（字符串，大小写不敏感）；报错列出支持的字面量。
+pub(super) fn req_enum<T: Copy>(req: &Value, key: &str, opts: &[(&str, T)]) -> Result<T, String> {
+    let v = req.get(key).ok_or_else(|| format!("missing '{key}'"))?;
+    parse_enum_value(v, key, opts)
+}
+
+/// 解析单个枚举值（字符串，大小写不敏感）。
+pub(super) fn parse_enum_value<T: Copy>(
+    v: &Value,
+    key: &str,
+    opts: &[(&str, T)],
+) -> Result<T, String> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| format!("field '{key}' must be a string"))?;
+    let lower = s.to_ascii_lowercase();
+    for (name, val) in opts {
+        if lower == *name {
+            return Ok(*val);
+        }
+    }
+    let names: Vec<&str> = opts.iter().map(|(name, _)| *name).collect();
+    Err(format!(
+        "invalid '{key}' value '{s}' (supported: {})",
+        names.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod tests;

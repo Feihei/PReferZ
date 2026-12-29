@@ -22,7 +22,7 @@ use crate::commands::{
     SetGroup, SetLink, SetPixmapStyle, SetRoundness, SetShapeFill, SetSloppiness, SetStrokeStyle,
     SetTextStyle, TransformItem,
 };
-use crate::item::{sanitize_link, CropRect, ItemId, ItemKind};
+use crate::item::{sanitize_link, CropRect, Item, ItemId, ItemKind};
 use crate::scene::Scene;
 use crate::shape::{
     ArrowHeadStyle, CurveType, DashStyle, FillStyle, FontFamily, PixmapStyle, ShapeType,
@@ -393,12 +393,45 @@ impl Plan {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// `update.z_order` / 独立 `z_order` 操作共用的层序指令。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZOrder {
     Front,
     Back,
     Forward,
     Backward,
+}
+
+impl ZOrder {
+    /// 协议字面量（与 `field_specs` schema 的 enum 同源）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ZOrder::Front => "front",
+            ZOrder::Back => "back",
+            ZOrder::Forward => "forward",
+            ZOrder::Backward => "backward",
+        }
+    }
+
+    /// 解析取值：`front` / `back` / `forward` / `backward`（大小写不敏感；
+    /// `field` 是报错信息里的字段名——`update` 用 `z_order`，独立操作用 `mode`）。
+    pub fn parse(v: &Value, field: &str) -> Result<ZOrder, String> {
+        parse_enum(
+            v,
+            field,
+            &[
+                ("front", ZOrder::Front),
+                ("back", ZOrder::Back),
+                ("forward", ZOrder::Forward),
+                ("backward", ZOrder::Backward),
+            ],
+        )
+    }
+}
+
+/// 解析 `update.z_order` 取值。
+pub fn parse_z_order(v: &Value) -> Result<ZOrder, String> {
+    ZOrder::parse(v, "z_order")
 }
 
 #[derive(Default)]
@@ -466,16 +499,7 @@ impl PropPatch {
         }
         if let Some(v) = req.get("z_order") {
             f.present.push("z_order");
-            f.z_order = Some(parse_enum(
-                v,
-                "z_order",
-                &[
-                    ("front", ZOrder::Front),
-                    ("back", ZOrder::Back),
-                    ("forward", ZOrder::Forward),
-                    ("backward", ZOrder::Backward),
-                ],
-            )?);
+            f.z_order = Some(parse_z_order(v)?);
         }
         if let Some(v) = req.get("group") {
             f.present.push("group");
@@ -714,8 +738,8 @@ fn parse_nullable_color(v: &Value, key: &str) -> Result<Option<[u8; 4]>, String>
 }
 
 /// `crop`: `{x, y, width, height}`（原图像素坐标）或 `null`（移除裁剪）。
-/// 图像边界校验在 `plan` 里做（需要 Pixmap 的 `original_size`）。
-fn parse_crop(v: &Value) -> Result<Option<CropRect>, String> {
+/// 图像边界校验在 [`plan_crop_change`] / `plan` 里做（需要 Pixmap 的 `original_size`）。
+pub fn parse_crop(v: &Value) -> Result<Option<CropRect>, String> {
     if v.is_null() {
         return Ok(None);
     }
@@ -888,12 +912,119 @@ pub fn stroke_color_side_effects(
     out
 }
 
-struct CropChange {
-    id: ItemId,
-    old_crop: Option<CropRect>,
-    new_crop: Option<CropRect>,
-    old_tf: Transform,
-    new_tf: Transform,
+/// Pixmap 裁剪变更快照（`update.crop` 与独立 `crop` 操作共用）。
+pub struct CropChange {
+    pub id: ItemId,
+    pub old_crop: Option<CropRect>,
+    pub new_crop: Option<CropRect>,
+    pub old_tf: Transform,
+    pub new_tf: Transform,
+}
+
+/// 计算把 `item`（Pixmap）的 crop 设为 `crop_opt`（`None` = 移除裁剪）所需的变更；
+/// 值相同或整图归一为无裁剪时返回 `Ok(None)`。非 Pixmap 调用方不应调用。
+///
+/// 语义与 `update.crop` 一致：`x`/`y` ≥ 0、宽高 > 0、不得越出原图边界（容差 1e-3）；
+/// 整图矩形归一为 `None`；裁剪保持可见区域原位（[`Item::transform_after_crop`]）。
+pub fn plan_crop_change(
+    item: &Item,
+    crop_opt: Option<CropRect>,
+) -> Result<Option<CropChange>, String> {
+    let ItemKind::Pixmap {
+        original_size,
+        crop: current_crop,
+        ..
+    } = &item.kind
+    else {
+        return Ok(None);
+    };
+    let ow = original_size.0 as f32;
+    let oh = original_size.1 as f32;
+    if ow <= 0.0 || oh <= 0.0 {
+        return Err("pixmap has no valid original size for 'crop'".to_string());
+    }
+    let full = CropRect::new(0.0, 0.0, ow, oh);
+    let target = match crop_opt {
+        None => None,
+        Some(c) => {
+            if c.x + c.width > ow + 1e-3 || c.y + c.height > oh + 1e-3 {
+                return Err(format!("crop rectangle exceeds image bounds ({ow}x{oh})"));
+            }
+            if c == full {
+                None
+            } else {
+                Some(c)
+            }
+        }
+    };
+    if target == *current_crop {
+        return Ok(None);
+    }
+    let new_tf = item
+        .transform_after_crop(target.unwrap_or(full))
+        .ok_or_else(|| format!("cannot crop item {}: invalid geometry", item.id))?;
+    Ok(Some(CropChange {
+        id: item.id,
+        old_crop: *current_crop,
+        new_crop: target,
+        old_tf: item.transform,
+        new_tf,
+    }))
+}
+
+/// 构造 `z_order` 重排命令（`update.z_order` 与独立 `z_order` 操作共用）：
+/// 先按当前 z 升序排序（多目标先按既有层次），再生成 `ReorderItems`（front/back）
+/// 或 `ReorderRelative`（forward/backward）。`z_ids` 为空返回 `None`。
+pub fn plan_z_order(scene: &Scene, z_ids: &[ItemId], order: ZOrder) -> Option<Box<dyn Command>> {
+    if z_ids.is_empty() {
+        return None;
+    }
+    let mut sorted = z_ids.to_vec();
+    sorted.sort_by_key(|id| scene.get_item(id).map_or(0, |it| it.z));
+    Some(match order {
+        ZOrder::Front => Box::new(ReorderItems::new(sorted, true)),
+        ZOrder::Back => Box::new(ReorderItems::new(sorted, false)),
+        ZOrder::Forward => Box::new(ReorderRelative::new(sorted, true)),
+        ZOrder::Backward => Box::new(ReorderRelative::new(sorted, false)),
+    })
+}
+
+/// 编组 / 解组计划的产物：待入栈命令 + 实际变更的目标集合。
+pub type GroupPlan = (Box<dyn Command>, Vec<ItemId>);
+
+/// 构造编组 / 解组命令（`update.group` 与独立 `group` 操作共用）。
+///
+/// - `group = true`：把全部目标编为一组（新组 id；已属别组则换组），目标少于 2 个报错；
+/// - `group = false`：仅解组已有 `group_id` 的目标（其余忽略）；无可解组返回 `Ok(None)`。
+///
+/// 返回 `(命令, 实际变更的目标集合)`；`Ok(None)` 表示无需入栈。
+pub fn plan_group(
+    scene: &Scene,
+    targets: &[ItemId],
+    group: bool,
+) -> Result<Option<GroupPlan>, String> {
+    if group {
+        if targets.len() < 2 {
+            return Err("grouping requires at least 2 target items".to_string());
+        }
+        let Some(cmd) = SetGroup::group(scene, targets) else {
+            return Ok(None);
+        };
+        Ok(Some((Box::new(cmd), targets.to_vec())))
+    } else {
+        let grouped: Vec<ItemId> = targets
+            .iter()
+            .copied()
+            .filter(|id| scene.get_item(id).is_some_and(|it| it.group_id.is_some()))
+            .collect();
+        if grouped.is_empty() {
+            return Ok(None);
+        }
+        let Some(cmd) = SetGroup::ungroup(scene, targets) else {
+            return Ok(None);
+        };
+        Ok(Some((Box::new(cmd), grouped)))
+    }
 }
 
 /// 规划一次属性更新：校验字段对目标的适用性并构造批量命令（纯函数，不改 `scene`）。
@@ -942,42 +1073,13 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
         let bound_text = scene.is_bound_text(item);
         let is_text = matches!(item.kind, ItemKind::Text { .. });
         let mut probe = item.clone();
-        let mut crop_change: Option<Option<CropRect>> = None;
-        let mut crop_old: Option<CropRect> = None;
+        let mut crop_change: Option<CropChange> = None;
         if let Some(crop_opt) = patch.crop {
-            if let ItemKind::Pixmap {
-                original_size,
-                crop: current_crop,
-                ..
-            } = &item.kind
-            {
+            if matches!(item.kind, ItemKind::Pixmap { .. }) {
                 supported.insert("crop");
-                let ow = original_size.0 as f32;
-                let oh = original_size.1 as f32;
-                if ow <= 0.0 || oh <= 0.0 {
-                    return Err("pixmap has no valid original size for 'crop'".to_string());
-                }
-                let full = CropRect::new(0.0, 0.0, ow, oh);
-                let target = match crop_opt {
-                    None => None,
-                    Some(c) => {
-                        if c.x + c.width > ow + 1e-3 || c.y + c.height > oh + 1e-3 {
-                            return Err(format!("crop rectangle exceeds image bounds ({ow}x{oh})"));
-                        }
-                        if c == full {
-                            None
-                        } else {
-                            Some(c)
-                        }
-                    }
-                };
-                if target != *current_crop {
-                    let new_tf = item
-                        .transform_after_crop(target.unwrap_or(full))
-                        .ok_or_else(|| format!("cannot crop item {id}: invalid geometry"))?;
-                    crop_change = Some(target);
-                    crop_old = *current_crop;
-                    probe.transform = new_tf;
+                if let Some(change) = plan_crop_change(item, crop_opt)? {
+                    probe.transform = change.new_tf;
+                    crop_change = Some(change);
                 }
             }
         }
@@ -1018,14 +1120,10 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
                 probe.transform = probe.transform_with_top_left(None, Some(y));
             }
         }
-        if let Some(target) = crop_change {
-            crops.push(CropChange {
-                id,
-                old_crop: crop_old,
-                new_crop: target,
-                old_tf: item.transform,
-                new_tf: probe.transform,
-            });
+        if let Some(mut change) = crop_change {
+            // crop 与几何同请求时，合并后的最终 transform 写回同一条 CropItems。
+            change.new_tf = probe.transform;
+            crops.push(change);
             changed_ids.insert(id);
         } else if probe.transform != item.transform {
             transforms.push((id, item.transform, probe.transform));
@@ -1378,37 +1476,15 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
         cmds.push(Box::new(SetLink::new_batch(links)));
     }
     if let Some(z) = patch.z_order {
-        z_ids.sort_by_key(|id| scene.get_item(id).map_or(0, |it| it.z));
-        let cmd: Box<dyn Command> = match z {
-            ZOrder::Front => Box::new(ReorderItems::new(z_ids.clone(), true)),
-            ZOrder::Back => Box::new(ReorderItems::new(z_ids.clone(), false)),
-            ZOrder::Forward => Box::new(ReorderRelative::new(z_ids.clone(), true)),
-            ZOrder::Backward => Box::new(ReorderRelative::new(z_ids.clone(), false)),
-        };
-        cmds.push(cmd);
-        changed_ids.extend(z_ids.iter().copied());
+        if let Some(cmd) = plan_z_order(scene, &z_ids, z) {
+            cmds.push(cmd);
+            changed_ids.extend(z_ids.iter().copied());
+        }
     }
     if let Some(group) = patch.group {
-        if group {
-            if targets.len() < 2 {
-                return Err("'group': true requires at least 2 target items".to_string());
-            }
-            if let Some(cmd) = SetGroup::group(scene, targets) {
-                cmds.push(Box::new(cmd));
-                changed_ids.extend(targets.iter().copied());
-            }
-        } else {
-            let grouped: Vec<ItemId> = targets
-                .iter()
-                .copied()
-                .filter(|id| scene.get_item(id).is_some_and(|it| it.group_id.is_some()))
-                .collect();
-            if !grouped.is_empty() {
-                if let Some(cmd) = SetGroup::ungroup(scene, targets) {
-                    cmds.push(Box::new(cmd));
-                    changed_ids.extend(grouped);
-                }
-            }
+        if let Some((cmd, changed)) = plan_group(scene, targets, group)? {
+            cmds.push(cmd);
+            changed_ids.extend(changed);
         }
     }
 

@@ -1,8 +1,12 @@
-//! MCP 工具表：19 个工具的 schema（`tools/list` 返回值）。
+//! MCP 工具表：28 个工具的 schema（`tools/list` 返回值）。
 //!
 //! 设计约定：
-//! - 表按名称**字典序排列**（2026-07-28 spec 要求工具列表确定性排序），新增工具
-//!   必须插到正确位置。
+//! - 表按名称**字典序排列**（2026-07-28 spec 要求工具列表确定性排序）；合并手写
+//!   非注册表工具与 `ops` 注册表（S2）后统一排序。
+//! - 注册表工具（`arrange` / `crop` / `flip` / `frame_preset` / `frame_renumber` /
+//!   `group` / `move` / `normalize` / `rotate` / `scale` / `z_order`）的
+//!   `description` / `inputSchema` / annotations 直接取自 [`crate::ops::all`]，
+//!   与 dispatch 查表执行同源；其余工具在此手写。
 //! - 工具与 JSONL 命令一一对应：`tools/call` 把 `name` 当 `cmd`、`arguments`
 //!   当请求体直接转投 [`crate::rpc::dispatch`]，两套入口共享同一套语义与
 //!   undo 通道，不另写映射层。
@@ -26,8 +30,8 @@ pub struct ToolDef {
     pub destructive: bool,
 }
 
-/// 工具表（字典序，勿打乱）。`json!` 非_const，静态构建走 `LazyLock`。
-static TOOLS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
+/// 手写非注册表工具（协议 / 会话 / 创建 / 属性类）。`json!` 非_const，由 [`TOOLS`] 调用。
+fn manual_tools() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "add_chart",
@@ -184,33 +188,6 @@ size w×h. Aliases accepted: 'rect' for 'rectangle', 'circle' for 'ellipse', and
             destructive: false,
         },
         ToolDef {
-            name: "arrange",
-            description: "Auto-arrange items (the GUI 'arrange' feature): linear row, grid, or \
-optimal MaxRects packing. Whole scene by default (bound texts excluded); pass \
-'ids' to arrange a subset. One undo step. Returns the moved count.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "mode": {
-                        "type": "string",
-                        "enum": ["linear", "grid", "optimal"],
-                        "description": "Arrangement strategy, default 'optimal' (space-saving MaxRects packing)"
-                    },
-                    "spacing": {"type": "number", "description": "Gap between items in canvas px, default 16"},
-                    "x": {"type": "number", "description": "Optional anchor x: place the layout's top-left at x (default: keep the selection's current top-left)"},
-                    "y": {"type": "number", "description": "Optional anchor y (default: keep the selection's current top-left)"},
-                    "ids": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Arrange only these items; omitted = whole scene"
-                    }
-                },
-                "required": []
-            }),
-            read_only: false,
-            destructive: false,
-        },
-        ToolDef {
             name: "delete",
             description: "Delete items by id (falls back to the current selection when 'ids' is \
 omitted). Deleting a closed shape also deletes its bound texts. One undo step.",
@@ -248,26 +225,6 @@ files) — this replaces a separate get tool.",
                 }
             }),
             read_only: true,
-            destructive: false,
-        },
-        ToolDef {
-            name: "move",
-            description: "Move items by (dx, dy) in canvas coordinates, by id or via the \
-current selection. One undo step.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "ids": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Item UUIDs; omit to use the current selection"
-                    },
-                    "dx": {"type": "number", "description": "Delta x"},
-                    "dy": {"type": "number", "description": "Delta y"}
-                },
-                "required": ["dx", "dy"]
-            }),
-            read_only: false,
             destructive: false,
         },
         ToolDef {
@@ -379,6 +336,22 @@ pixmap normalize, scale, frame name/size/ratio, connector bindings, new drawing 
             destructive: false,
         },
     ]
+}
+
+/// 工具表（首次访问时构建，之后缓存）：手写工具 + `ops` 注册表，按名称字典序。
+static TOOLS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
+    let mut tools = manual_tools();
+    for op in crate::ops::all() {
+        tools.push(ToolDef {
+            name: op.name,
+            description: op.description,
+            input_schema: op.input_schema.clone(),
+            read_only: op.read_only,
+            destructive: op.destructive,
+        });
+    }
+    tools.sort_by_key(|t| t.name);
+    tools
 });
 
 /// `update` 工具的 `inputSchema`：`ids` + 属性字段表（[`crate::props::field_specs`]）。
@@ -445,8 +418,29 @@ mod tests {
     }
 
     #[test]
-    fn has_exactly_nineteen_tools() {
-        assert_eq!(tools().len(), 19);
+    fn has_twenty_eight_tools_unique_and_sorted() {
+        assert_eq!(manual_tools().len(), 17);
+        assert_eq!(crate::ops::all().len(), 11);
+        assert_eq!(tools().len(), 28);
+        let mut names: Vec<&str> = tools().iter().map(|t| t.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 28, "工具名必须唯一");
+    }
+
+    /// 注册表 ops 必须逐一出现在工具表里，且 description / schema / annotations 同源。
+    #[test]
+    fn registry_ops_are_exposed_verbatim() {
+        for op in crate::ops::all() {
+            let def = tools()
+                .iter()
+                .find(|t| t.name == op.name)
+                .unwrap_or_else(|| panic!("注册表操作 {} 未出现在工具表", op.name));
+            assert_eq!(def.description, op.description, "{}", op.name);
+            assert_eq!(def.input_schema, op.input_schema, "{}", op.name);
+            assert_eq!(def.read_only, op.read_only, "{}", op.name);
+            assert_eq!(def.destructive, op.destructive, "{}", op.name);
+        }
     }
 
     /// `update` 的 schema 字段集合必须与实现接受的白名单一致（防止 schema 漏声明 /

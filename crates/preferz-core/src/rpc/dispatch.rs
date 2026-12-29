@@ -4,14 +4,11 @@
 //! core 命令语义；headless 调用方没有"拖拽预览直改"阶段，故 `MoveItems`
 //! 等默认 preview 的命令必须显式 `with_preview_applied(false)`。
 
-use crate::arrange::{plan_arrange_anchored, ArrangeMode};
-use crate::commands::{AddItem, AddItems, ArrangeItems, DeleteItems, MoveItems};
+use crate::commands::{AddItem, AddItems, DeleteItems};
 use crate::item::{ChartType, Item, ItemId, ItemKind};
 use crate::rpc::doc::{RpcDoc, RpcError, RpcImage};
 use crate::rpc::protocol::{self, ok, opt_bool, opt_f32, opt_str, parse_color, req_f32, req_str};
-use crate::scene::Scene;
 use crate::shape::{FontFamily, Sloppiness, StrokeStyle};
-use crate::spaces::{CanvasPoint, CanvasVector};
 use crate::transform::Transform;
 use serde_json::{json, Value};
 
@@ -27,6 +24,10 @@ pub fn dispatch(doc: &mut impl RpcDoc, req: &Value) -> Value {
 }
 
 fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, RpcError> {
+    // 注册表命中的文档操作（S2）：OpSpec 同时供 MCP schema 与执行，避免双写漂移。
+    if let Some(op) = crate::ops::find(cmd) {
+        return (op.execute)(doc.session(), req).map_err(RpcError::from);
+    }
     match cmd {
         "ping" => Ok(json!({ "pong": true, "version": env!("CARGO_PKG_VERSION") })),
         "version" => Ok(json!({
@@ -87,7 +88,6 @@ fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, RpcError>
         "add_mermaid" => add_mermaid(doc, req).map_err(RpcError::from),
         "add_chart" => add_chart(doc, req).map_err(RpcError::from),
         "add_image" => add_image(doc, req),
-        "arrange" => arrange(doc, req).map_err(RpcError::from),
 
         "delete" => {
             let ids = target_ids(doc, req).map_err(RpcError::from)?;
@@ -97,23 +97,6 @@ fn run(doc: &mut impl RpcDoc, cmd: &str, req: &Value) -> Result<Value, RpcError>
             let n = ids.len();
             doc.session().push(Box::new(DeleteItems::new(ids)));
             Ok(json!({ "deleted": n }))
-        }
-
-        "move" => {
-            let ids = target_ids(doc, req).map_err(RpcError::from)?;
-            if ids.is_empty() {
-                return Err(RpcError::new("no ids given and selection is empty"));
-            }
-            let dx = req_f32(req, "dx")?;
-            let dy = req_f32(req, "dy")?;
-            if !dx.is_finite() || !dy.is_finite() {
-                return Err(RpcError::new("dx/dy must be finite numbers"));
-            }
-            let n = ids.len();
-            doc.session().push(Box::new(
-                MoveItems::new(ids, CanvasVector::new(dx, dy)).with_preview_applied(false),
-            ));
-            Ok(json!({ "moved": n, "dx": dx, "dy": dy }))
         }
 
         "undo" => Ok(json!({ "performed": doc.session().undo() })),
@@ -568,85 +551,6 @@ fn opt_number(req: &Value, key: &str) -> Result<Option<f32>, String> {
             .ok_or_else(|| format!("field '{key}' is not a finite number")),
         Some(_) => Err(format!("field '{key}' must be a number")),
     }
-}
-
-/// arrange：批量排列（linear 排队 / grid 网格 / optimal MaxRects 装箱）。
-/// 参数：
-/// - `mode`：`"linear"` / `"grid"` / `"optimal"`（默认 optimal）；
-/// - `spacing`：间距（画布 px，默认 16，非负）；
-/// - `x` / `y`（可选）：排列结果左上角的锚点；都不给时保持参与项当前包围盒
-///   左上角不动（与 GUI 一致，不会把元素挪到画布原点）；
-/// - `ids`（可选）：只排列这些元素；缺省排全部（排除绑定文本——它们
-///   位置由容器实时决定，不可独立移动，与 GUI 语义一致）。
-///
-/// 与 GUI 的「布局整理」共用 [`plan_arrange_anchored`]；位移包成 ArrangeItems 一步 undo。
-fn arrange(doc: &mut impl RpcDoc, req: &Value) -> Result<Value, String> {
-    let mode = match opt_str(req, "mode").unwrap_or("optimal") {
-        "linear" => ArrangeMode::Linear,
-        "grid" => ArrangeMode::Grid,
-        "optimal" => ArrangeMode::Optimal,
-        other => {
-            return Err(format!(
-                "unknown mode '{other}' (supported: linear, grid, optimal)"
-            ))
-        }
-    };
-    let spacing = opt_f32(req, "spacing", 16.0)?;
-    if !spacing.is_finite() || spacing < 0.0 {
-        return Err("spacing must be a finite non-negative number".to_string());
-    }
-    // 锚点可选：x / y 任一显式给出时，把布局左上角放到 (x, y)（缺省的一轴按 0）；
-    // 都不给时保持参与项当前包围盒左上角不动（与 GUI 一致，不会跳到画布原点）。
-    let has_anchor = ["x", "y"]
-        .iter()
-        .any(|k| matches!(req.get(*k), Some(v) if !v.is_null()));
-    let anchor = if has_anchor {
-        let ax = opt_f32(req, "x", 0.0)?;
-        let ay = opt_f32(req, "y", 0.0)?;
-        if !ax.is_finite() || !ay.is_finite() {
-            return Err("x/y must be finite numbers".to_string());
-        }
-        Some(CanvasPoint::new(ax, ay))
-    } else {
-        None
-    };
-
-    // 子场景法（与 GUI arrange_selected 同）：ids 过滤 + 排除绑定文本，
-    // plan_arrange_anchored 在子场景上计算，元素保留原 pos，新位置可直接映射回主场景。
-    let scene = &doc.session().scene;
-    let mut sub = Scene::new();
-    match protocol::opt_ids(req)? {
-        Some(ids) => {
-            for id in &ids {
-                if let Some(it) = scene.get_item(id) {
-                    if !scene.is_bound_text(it) {
-                        sub.add_item_preserve_z(it.clone());
-                    }
-                }
-            }
-        }
-        None => {
-            for it in scene.items_by_z_order() {
-                if !scene.is_bound_text(it) {
-                    sub.add_item_preserve_z(it.clone());
-                }
-            }
-        }
-    }
-    if sub.items.is_empty() {
-        return Err("nothing to arrange".to_string());
-    }
-
-    let mut moves = plan_arrange_anchored(&sub, mode, spacing, anchor);
-    // 位移过小不记，避免无意义 undo 条目。
-    moves.retain(|(_, old, new)| (*new - *old).length() > 1e-4);
-    let n = moves.len();
-    if n > 0 {
-        doc.session().push(Box::new(
-            ArrangeItems::new(moves).with_preview_applied(false),
-        ));
-    }
-    Ok(json!({ "arranged": n }))
 }
 
 #[cfg(test)]

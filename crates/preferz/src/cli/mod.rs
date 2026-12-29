@@ -16,7 +16,7 @@
 //! 被占时，写操作返回结构化 `{"ok": false, "code": "document_busy", ...}`。
 //!
 //! MCP 模式：stdio JSON-RPC，双栈协议——新栈 2026-07-28 无状态 spec 与旧栈
-//! （≤2025-11-25 `initialize` 握手）按请求特征分流；19 个工具与 JSONL 命令
+//! （≤2025-11-25 `initialize` 握手）按请求特征分流；28 个工具与 JSONL 命令
 //! 一一对应，共享同一 undo 通道。协议核心在 preferz-core 的 `rpc` 模块，
 //! 代理与 headless 两种模式共享同一套语义。stdout 只走协议帧，日志走 stderr。
 //!
@@ -68,9 +68,10 @@ JSONL PROTOCOL (one JSON object per line):
 
 COMMANDS:
     ping, version, new, open, save, stats, list,
-    select, select_all, deselect,
+    select, select_all, deselect, delete, undo, redo,
     add_shape, add_text, add_item, add_mermaid, add_chart, add_image,
-    arrange, delete, move, update, undo, redo
+    update, move, rotate, scale, flip, crop, normalize, arrange,
+    group, z_order, frame_preset, frame_renumber
 
 NOTES:
     - list: {\"ids\": [..]} filters, \"full\": true returns full item JSON
@@ -80,6 +81,13 @@ NOTES:
       omit ids to use the selection. One undo step per call; unknown or
       inapplicable fields fail before any change. See the MCP tool schema /
       .agents/specs/mcp-protocol.md §6 for the full field list.
+    - Document ops (move / rotate / scale / flip / crop / normalize /
+      arrange / group / z_order / frame_preset / frame_renumber) take
+      \"ids\" (default: current selection; arrange defaults to the whole
+      scene), skip inapplicable targets, validate everything before
+      writing, and push at most one undo step (none if nothing changes).
+      rotate / scale pivot about the targets' common bounding-box center.
+      See .agents/specs/mcp-protocol.md §7 for each op's parameters.
     - select with an empty ids array deselects everything; select_all is a
       convenience wrapper.
     - The first process that opens a document holds its exclusive write

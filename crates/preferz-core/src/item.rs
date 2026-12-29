@@ -2105,6 +2105,68 @@ pub fn frame_geom_for_ratio(
     }
 }
 
+/// 画框比例 / 纸张预设（core 无 i18n 版本；`ops.frame_preset` 与 GUI 预设菜单共用）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FramePresetSpec {
+    /// 演示比例：保持有效长边、按目标比例重算（中心锚定、scale 归 1）。
+    Ratio { w: f32, h: f32 },
+    /// 纸张尺寸：固定像素绝对值（中心锚定、scale 归 1；A4 按 96 DPI）。
+    Paper { w: f32, h: f32 },
+}
+
+/// 预设键 → 规格（键即 MCP / JSONL 协议字面量；与 GUI `FRAME_PRESETS` 一一对应）。
+pub const FRAME_PRESET_SPECS: &[(&str, FramePresetSpec)] = &[
+    ("16:9", FramePresetSpec::Ratio { w: 16.0, h: 9.0 }),
+    ("16:10", FramePresetSpec::Ratio { w: 16.0, h: 10.0 }),
+    ("4:3", FramePresetSpec::Ratio { w: 4.0, h: 3.0 }),
+    ("3:2", FramePresetSpec::Ratio { w: 3.0, h: 2.0 }),
+    ("1:1", FramePresetSpec::Ratio { w: 1.0, h: 1.0 }),
+    (
+        "a4_portrait",
+        FramePresetSpec::Paper {
+            w: 794.0,
+            h: 1123.0,
+        },
+    ),
+    (
+        "a4_landscape",
+        FramePresetSpec::Paper {
+            w: 1123.0,
+            h: 794.0,
+        },
+    ),
+];
+
+/// 按协议键查预设（大小写不敏感），返回规范键与规格。
+pub fn frame_preset_spec(key: &str) -> Option<(&'static str, FramePresetSpec)> {
+    let lower = key.to_ascii_lowercase();
+    FRAME_PRESET_SPECS
+        .iter()
+        .find(|(k, _)| *k == lower)
+        .copied()
+}
+
+/// 按预设重算画框几何（中心锚定、scale 归 1）：
+/// - 比例预设保持当前有效长边不变（同 [`frame_geom_for_ratio`]）；
+/// - 纸张预设套用固定像素尺寸。
+pub fn frame_geom_for_preset(
+    old: crate::commands::FrameGeom,
+    spec: FramePresetSpec,
+) -> crate::commands::FrameGeom {
+    match spec {
+        FramePresetSpec::Ratio { w, h } => frame_geom_for_ratio(old, (w, h)),
+        FramePresetSpec::Paper { w, h } => {
+            let (ew, eh) = (old.base.0 * old.scale.0, old.base.1 * old.scale.1);
+            let (cx, cy) = (old.pos.0 + ew / 2.0, old.pos.1 + eh / 2.0);
+            crate::commands::FrameGeom {
+                pos: (cx - w / 2.0, cy - h / 2.0),
+                base: (w, h),
+                scale: (1.0, 1.0),
+            }
+        }
+    }
+}
+
 /// 拖拽创建画框时的比例钳制：长边跟拖拽主方向，另一边按 `ratio = (w, h)` 锁定。
 /// 保留拖拽方向（起点到终点可指向任意象限，含反向拖动）。
 pub fn constrain_drag_to_ratio(

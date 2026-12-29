@@ -132,15 +132,32 @@ fn legacy_stack_full_session() {
         "preferz"
     );
 
-    // 3) tools/list：19 个工具 + 缓存元数据
+    // 3) tools/list：28 个工具 + 缓存元数据
     p.send(&rpc(3, "tools/list", json!({})));
     let resp = p.read();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 19);
+    assert_eq!(tools.len(), 28);
     assert!(tools.iter().any(|t| t["name"] == "add_mermaid"));
     assert!(tools.iter().any(|t| t["name"] == "add_chart"));
     assert!(tools.iter().any(|t| t["name"] == "add_image"));
     assert!(tools.iter().any(|t| t["name"] == "arrange"));
+    for op in [
+        "rotate",
+        "scale",
+        "flip",
+        "crop",
+        "normalize",
+        "group",
+        "z_order",
+        "frame_preset",
+        "frame_renumber",
+        "move",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == op),
+            "注册表操作 {op} 应出现在 tools/list"
+        );
+    }
     assert!(tools.iter().any(|t| t["name"] == "screenshot"));
     assert!(tools.iter().any(|t| t["name"] == "update"));
 
@@ -789,4 +806,176 @@ fn update_tool_end_to_end() {
     p.close_stdin();
     let status = p.child.wait().expect("wait after EOF");
     assert!(status.success());
+}
+
+/// ops 注册表工具端到端：rotate / crop / z_order 经 `tools/call` 落到同一 undo
+/// 通道（spec §7.3）。
+#[test]
+fn ops_registry_tools_end_to_end() {
+    let dir = std::env::temp_dir().join(format!(
+        "preferz-ops-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let png_path = dir.join("pic.png");
+    let img = image::RgbaImage::from_pixel(64, 32, image::Rgba([0, 128, 255, 255]));
+    img.save(&png_path).expect("write temp png");
+
+    let mut p = McpProc::spawn(&["--mcp"]);
+    p.send(&rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["protocolVersion"], "2025-06-18");
+    p.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let call = |p: &mut McpProc, id: i64, name: &str, args: Value| -> Value {
+        p.send(&rpc(
+            id,
+            "tools/call",
+            json!({ "name": name, "arguments": args }),
+        ));
+        let resp = p.read();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+            .expect("inner JSONL response")
+    };
+
+    let inner = call(
+        &mut p,
+        2,
+        "add_shape",
+        json!({"shape": "rectangle", "x": 0.0, "y": 0.0, "w": 100.0, "h": 50.0}),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    let s1 = inner["id"].as_str().unwrap().to_string();
+    let inner = call(
+        &mut p,
+        3,
+        "add_shape",
+        json!({"shape": "ellipse", "x": 200.0, "y": 0.0, "w": 100.0, "h": 50.0}),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    let s2 = inner["id"].as_str().unwrap().to_string();
+    let inner = call(
+        &mut p,
+        4,
+        "add_image",
+        json!({"path": png_path.to_string_lossy(), "x": 0.0, "y": 200.0}),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    let pix = inner["id"].as_str().unwrap().to_string();
+
+    // rotate：两个形状绕公共外框中心刚体旋转 90°
+    let inner = call(&mut p, 5, "rotate", json!({"ids": [s1, s2], "angle": 90.0}));
+    assert_eq!(inner["ok"], true, "{inner}");
+    assert_eq!(inner["rotated"], 2);
+    assert!(
+        (inner["angle"].as_f64().unwrap() - 90.0).abs() < 1e-3,
+        "{inner}"
+    );
+    let full = call(&mut p, 6, "list", json!({"ids": [s1], "full": true}));
+    let rot = full["items"][0]["transform"]["rotation"]
+        .as_f64()
+        .unwrap()
+        .to_degrees();
+    assert!((rot - 90.0).abs() < 1e-3, "{full}");
+
+    // 一条 undo 回滚整次 rotate
+    let inner = call(&mut p, 7, "undo", json!({}));
+    assert_eq!(inner["performed"], true, "{inner}");
+    let full = call(&mut p, 8, "list", json!({"ids": [s1], "full": true}));
+    assert!(
+        full["items"][0]["transform"]["rotation"]
+            .as_f64()
+            .unwrap()
+            .abs()
+            < 1e-4,
+        "{full}"
+    );
+
+    // crop：对导入图片裁切 → full list 可见 crop 字段
+    let inner = call(
+        &mut p,
+        9,
+        "crop",
+        json!({"ids": [pix], "crop": {"x": 8.0, "y": 4.0, "width": 32.0, "height": 16.0}}),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    assert_eq!(inner["cropped"], 1);
+    let full = call(&mut p, 10, "list", json!({"ids": [pix], "full": true}));
+    let crop = &full["items"][0]["kind"]["Pixmap"]["crop"];
+    assert_eq!(crop["x"], 8.0, "{full}");
+    assert_eq!(crop["y"], 4.0, "{full}");
+    assert_eq!(crop["width"], 32.0, "{full}");
+    assert_eq!(crop["height"], 16.0, "{full}");
+
+    // z_order：把 s1 提到最前，s1.z > s2.z
+    let inner = call(&mut p, 11, "z_order", json!({"ids": [s1], "mode": "front"}));
+    assert_eq!(inner["ok"], true, "{inner}");
+    assert_eq!(inner["reordered"], 1);
+    assert_eq!(inner["mode"], "front");
+    let summary = call(&mut p, 12, "list", json!({"ids": [s1, s2]}));
+    let z1 = summary["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["id"] == s1.as_str())
+        .unwrap()["z"]
+        .as_i64()
+        .unwrap();
+    let z2 = summary["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["id"] == s2.as_str())
+        .unwrap()["z"]
+        .as_i64()
+        .unwrap();
+    assert!(z1 > z2, "{summary}");
+
+    // 工具级失败（crop 越界）→ isError result，会话不死
+    p.send(&rpc(
+        13,
+        "tools/call",
+        json!({
+            "name": "crop",
+            "arguments": {
+                "ids": [pix],
+                "crop": {"x": 60.0, "y": 0.0, "width": 32.0, "height": 16.0}
+            }
+        }),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    let inner: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(inner["ok"], false);
+    assert!(inner["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("exceeds image bounds"));
+    // 失败不入 undo，文档未变；同值再 crop 是 no-op
+    let stats = call(&mut p, 14, "stats", json!({}));
+    assert_eq!(stats["items"], 3, "{stats}");
+    let inner = call(
+        &mut p,
+        15,
+        "crop",
+        json!({"ids": [pix], "crop": {"x": 8.0, "y": 4.0, "width": 32.0, "height": 16.0}}),
+    );
+    assert_eq!(inner["ok"], true, "{inner}");
+    assert_eq!(inner["cropped"], 0);
+
+    p.close_stdin();
+    let status = p.child.wait().expect("wait after EOF");
+    assert!(status.success());
+    let _ = std::fs::remove_file(&png_path);
+    let _ = std::fs::remove_dir(dir);
 }

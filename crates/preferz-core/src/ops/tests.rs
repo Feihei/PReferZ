@@ -1,0 +1,1186 @@
+use super::*;
+use crate::commands::AddItem;
+use crate::item::{CropRect, Item, ItemKind};
+use crate::rpc::dispatch;
+use crate::rpc::test_support::TestDoc;
+
+fn call(doc: &mut TestDoc, req: Value) -> Value {
+    dispatch(doc, &req)
+}
+
+fn approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-3
+}
+
+fn add_shape_at(doc: &mut TestDoc, x: f32, y: f32, w: f32, h: f32) -> ItemId {
+    let resp = call(
+        doc,
+        json!({"cmd": "add_shape", "shape": "rectangle", "x": x, "y": y, "w": w, "h": h}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap()
+}
+
+fn push_item(doc: &mut TestDoc, item: Item) -> ItemId {
+    let id = item.id;
+    doc.session.push(Box::new(AddItem::new(item)));
+    id
+}
+
+fn add_pixmap(doc: &mut TestDoc, w: u32, h: u32, x: f32, y: f32) -> ItemId {
+    push_item(doc, Item::new_pixmap(1, None, (w, h), x, y, 1.0, 1.0))
+}
+
+fn add_text(doc: &mut TestDoc, content: &str, x: f32, y: f32, size: f32) -> ItemId {
+    push_item(
+        doc,
+        Item::new_text(content.to_string(), x, y, size, [0, 0, 0, 255]),
+    )
+}
+
+fn add_bound_text(doc: &mut TestDoc, container: ItemId, x: f32, y: f32) -> ItemId {
+    push_item(
+        doc,
+        Item::new_text_in("label".to_string(), x, y, 14.0, [0, 0, 0, 255], container),
+    )
+}
+
+fn add_frame(doc: &mut TestDoc, number: u32, w: f32, h: f32, x: f32, y: f32) -> ItemId {
+    push_item(doc, Item::new_frame(number, (w, h), x, y, None))
+}
+
+fn undo_len(doc: &TestDoc) -> usize {
+    doc.session.undo_stack.undo_len()
+}
+
+fn undo(doc: &mut TestDoc) -> bool {
+    call(doc, json!({"cmd": "undo"}))["performed"]
+        .as_bool()
+        .unwrap()
+}
+
+// ─────────────────────────── 注册表契约 ───────────────────────────
+
+#[test]
+fn registry_is_sorted_unique_and_every_op_is_dispatchable() {
+    let names: Vec<&str> = all().iter().map(|op| op.name).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "注册表必须按名称字典序");
+    let mut unique = names.clone();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "操作名必须唯一");
+    assert_eq!(all().len(), 11);
+    for op in all() {
+        assert_eq!(op.input_schema["type"], "object", "{}", op.name);
+        assert!(!op.description.is_empty(), "{} 缺少 description", op.name);
+        assert!(!op.read_only && !op.destructive, "{}", op.name);
+        assert!(find(op.name).is_some());
+        // 经 dispatch 调用时不得落到 unknown command；缺参数/空场景应得到具体校验错误。
+        let mut doc = TestDoc::new();
+        let resp = call(&mut doc, json!({ "cmd": op.name }));
+        assert_eq!(resp["ok"], false, "{}: {resp}", op.name);
+        let err = resp["error"].as_str().unwrap_or_default();
+        assert!(
+            !err.contains("unknown command"),
+            "{} 未被 dispatch 命中：{err}",
+            op.name
+        );
+    }
+    assert!(find("no_such_op").is_none());
+}
+
+// ─────────────────────────── move ───────────────────────────
+
+#[test]
+fn move_op_ids_selection_and_validation() {
+    let mut doc = TestDoc::new();
+    let a = add_shape_at(&mut doc, 10.0, 20.0, 100.0, 50.0);
+    let b = add_shape_at(&mut doc, 50.0, 60.0, 30.0, 30.0);
+
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "move", "ids": [a.to_string()], "dx": 5.0, "dy": -5.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["moved"], 1);
+    let item = doc.session.scene.get_item(&a).unwrap();
+    assert!(approx(item.unrotated_top_left().x, 15.0));
+    assert!(approx(item.unrotated_top_left().y, 15.0));
+    // 未选中项不动
+    assert!(approx(
+        doc.session.scene.get_item(&b).unwrap().transform.pos.y,
+        60.0
+    ));
+
+    // 选区回退
+    call(&mut doc, json!({"cmd": "select", "ids": [b.to_string()]}));
+    let resp = call(&mut doc, json!({"cmd": "move", "dx": 1.0, "dy": 2.0}));
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["moved"], 1);
+    assert!(approx(
+        doc.session.scene.get_item(&b).unwrap().transform.pos.x,
+        51.0
+    ));
+
+    // 缺失 id / 空选区 / 非数字
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "move", "ids": [ItemId::new_v4().to_string()], "dx": 1.0, "dy": 1.0}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"].as_str().unwrap().contains("no item with id"));
+    call(&mut doc, json!({"cmd": "deselect"}));
+    let resp = call(&mut doc, json!({"cmd": "move", "dx": 1.0, "dy": 1.0}));
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"].as_str().unwrap().contains("no ids given"));
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "move", "ids": [a.to_string()], "dx": "x", "dy": 1.0}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert_eq!(undo_len(&doc), before, "失败调用不得入 undo");
+}
+
+// ─────────────────────────── rotate ───────────────────────────
+
+#[test]
+fn rotate_single_around_own_center_and_undo() {
+    let mut doc = TestDoc::new();
+    let id = add_shape_at(&mut doc, 100.0, 50.0, 100.0, 50.0);
+    let center = doc.session.scene.get_item(&id).unwrap().canvas_center();
+
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "rotate", "ids": [id.to_string()], "angle": 90.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["rotated"], 1);
+    assert_eq!(resp["angle"], 90.0);
+    let item = doc.session.scene.get_item(&id).unwrap();
+    assert!(approx(item.transform.rotation.to_degrees(), 90.0));
+    // 绕自身视觉中心旋转：中心不动，未旋转外框左上角也不变。
+    assert!(approx(item.canvas_center().x, center.x));
+    assert!(approx(item.canvas_center().y, center.y));
+    assert!(approx(item.unrotated_top_left().x, 100.0));
+    assert!(approx(item.unrotated_top_left().y, 50.0));
+
+    // 列表摘要同一口径
+    let listed = call(&mut doc, json!({"cmd": "list", "ids": [id.to_string()]}));
+    assert!(approx(
+        listed["items"][0]["x"].as_f64().unwrap() as f32,
+        100.0
+    ));
+    assert!(approx(
+        listed["items"][0]["rotation"].as_f64().unwrap() as f32,
+        90.0
+    ));
+
+    // 0 度：无变化、不入栈
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "rotate", "ids": [id.to_string()], "angle": 0.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["rotated"], 0);
+    assert_eq!(undo_len(&doc), before);
+
+    assert!(undo(&mut doc));
+    let item = doc.session.scene.get_item(&id).unwrap();
+    assert!(approx(item.transform.rotation.to_degrees(), 0.0));
+    assert!(approx(item.canvas_center().x, center.x));
+}
+
+#[test]
+fn rotate_multiple_around_common_center_and_skip_bound_text() {
+    let mut doc = TestDoc::new();
+    let a = add_shape_at(&mut doc, 0.0, 0.0, 100.0, 50.0); // 中心 (50,25)
+    let b = add_shape_at(&mut doc, 100.0, 0.0, 100.0, 50.0); // 中心 (150,25)
+    let bound = add_bound_text(&mut doc, a, 10.0, 10.0);
+    // 并集包围盒 x 0..200, y 0..50 → 公共中心 (100,25)
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "rotate",
+            "ids": [a.to_string(), b.to_string(), bound.to_string()],
+            "angle": 90.0
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["rotated"], 2, "绑定文字不参与旋转");
+    let ia = doc.session.scene.get_item(&a).unwrap();
+    let ib = doc.session.scene.get_item(&b).unwrap();
+    // 屏幕坐标顺时针 90°：(-50, 0) → (0, -50)；(50, 0) → (0, 50)
+    assert!(approx(ia.canvas_center().x, 100.0) && approx(ia.canvas_center().y, -25.0));
+    assert!(approx(ib.canvas_center().x, 100.0) && approx(ib.canvas_center().y, 75.0));
+    assert!(approx(ia.transform.rotation.to_degrees(), 90.0));
+    assert!(approx(ib.transform.rotation.to_degrees(), 90.0));
+    // 绑定文字 transform 未被动过（渲染层随容器重算）
+    assert_eq!(
+        doc.session.scene.get_item(&bound).unwrap().transform,
+        Item::new_text_in("label".into(), 10.0, 10.0, 14.0, [0, 0, 0, 255], a).transform
+    );
+
+    // 只给绑定文字 → 无可旋转目标
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "rotate", "ids": [bound.to_string()], "angle": 30.0}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("no rotatable targets"));
+    assert_eq!(undo_len(&doc), before);
+
+    // 一条 undo 同时回滚两个形状
+    assert!(undo(&mut doc));
+    let ia = doc.session.scene.get_item(&a).unwrap();
+    assert!(approx(ia.canvas_center().x, 50.0) && approx(ia.canvas_center().y, 25.0));
+    assert!(approx(ia.transform.rotation, 0.0));
+}
+
+#[test]
+fn rotate_free_text_is_allowed_but_scale_keeps_one() {
+    let mut doc = TestDoc::new();
+    let t = add_text(&mut doc, "hello", 100.0, 100.0, 20.0);
+    let center = doc.session.scene.get_item(&t).unwrap().canvas_center();
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "rotate", "ids": [t.to_string()], "angle": 45.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let item = doc.session.scene.get_item(&t).unwrap();
+    assert!(approx(item.transform.rotation.to_degrees(), 45.0));
+    assert!(approx(item.canvas_center().x, center.x));
+    assert_eq!(item.transform.scale.x, 1.0);
+}
+
+// ─────────────────────────── scale ───────────────────────────
+
+#[test]
+fn scale_shape_and_multiple_around_common_center() {
+    let mut doc = TestDoc::new();
+    let id = add_shape_at(&mut doc, 10.0, 20.0, 100.0, 50.0); // 中心 (60,45)
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "scale", "ids": [id.to_string()], "factor": 2.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["scaled"], 1);
+    assert_eq!(resp["factor"], 2.0);
+    let item = doc.session.scene.get_item(&id).unwrap();
+    assert!(approx(item.transform.scale.x, 2.0));
+    assert!(approx(item.transform.scale.y, 2.0));
+    // P' = C + f (P - C) = (60,45) + 2*(-50,-25) = (-40,-5)
+    assert!(approx(item.transform.pos.x, -40.0));
+    assert!(approx(item.transform.pos.y, -5.0));
+    assert!(approx(item.canvas_center().x, 60.0) && approx(item.canvas_center().y, 45.0));
+
+    // factor=1：无变化、不入栈
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "scale", "ids": [id.to_string()], "factor": 1.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["scaled"], 0);
+    assert_eq!(undo_len(&doc), before);
+
+    assert!(undo(&mut doc));
+    let item = doc.session.scene.get_item(&id).unwrap();
+    assert!(approx(item.transform.scale.x, 1.0));
+    assert!(approx(item.transform.pos.x, 10.0));
+
+    // 多目标：公共中心不动，中心间距按 factor 放大
+    let mut doc = TestDoc::new();
+    let a = add_shape_at(&mut doc, 0.0, 0.0, 100.0, 50.0);
+    let b = add_shape_at(&mut doc, 200.0, 0.0, 100.0, 50.0);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "scale", "ids": [a.to_string(), b.to_string()], "factor": 2.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["scaled"], 2);
+    let ia = doc.session.scene.get_item(&a).unwrap();
+    let ib = doc.session.scene.get_item(&b).unwrap();
+    // 公共中心 (150,25)；a 中心 (50,25) → (150,25)+2*(-100,0)=(-50,25)
+    assert!(approx(ia.canvas_center().x, -50.0) && approx(ia.canvas_center().y, 25.0));
+    assert!(approx(ib.canvas_center().x, 350.0) && approx(ib.canvas_center().y, 25.0));
+    assert!(approx(ia.transform.scale.x, 2.0));
+
+    // factor <= 0 / 缺失 ids
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "scale", "ids": [a.to_string()], "factor": 0.0}),
+    );
+    assert_eq!(resp["ok"], false);
+    let resp = call(&mut doc, json!({"cmd": "scale", "ids": [], "factor": 2.0}));
+    assert_eq!(resp["ok"], false);
+}
+
+#[test]
+fn scale_free_text_changes_font_size_and_clamps() {
+    let mut doc = TestDoc::new();
+    let t = add_text(&mut doc, "hello", 100.0, 100.0, 20.0);
+    let before = doc.session.scene.get_item(&t).unwrap().canvas_center();
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "scale", "ids": [t.to_string()], "factor": 2.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["scaled"], 1);
+    let item = doc.session.scene.get_item(&t).unwrap();
+    let ItemKind::Text { font_size, .. } = &item.kind else {
+        panic!("text");
+    };
+    assert!(approx(*font_size, 40.0));
+    assert_eq!(item.transform.scale.x, 1.0, "文字 transform.scale 恒为 1");
+    assert!(approx(item.canvas_center().x, before.x));
+    assert!(approx(item.canvas_center().y, before.y));
+
+    // 一条 undo 同时回滚字号与位置
+    assert!(undo(&mut doc));
+    let item = doc.session.scene.get_item(&t).unwrap();
+    let ItemKind::Text { font_size, .. } = &item.kind else {
+        panic!("text");
+    };
+    assert!(approx(*font_size, 20.0));
+    assert!(approx(item.transform.pos.x, 100.0));
+
+    // 字号上限夹到 TEXT_FONT_SIZE_MAX
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "scale", "ids": [t.to_string()], "factor": 100.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let item = doc.session.scene.get_item(&t).unwrap();
+    let ItemKind::Text { font_size, .. } = &item.kind else {
+        panic!("text");
+    };
+    assert!(approx(*font_size, crate::item::TEXT_FONT_SIZE_MAX));
+}
+
+#[test]
+fn scale_skips_bound_text_but_scales_container() {
+    let mut doc = TestDoc::new();
+    let shape = add_shape_at(&mut doc, 0.0, 0.0, 100.0, 50.0);
+    let bound = add_bound_text(&mut doc, shape, 10.0, 10.0);
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "scale",
+            "ids": [shape.to_string(), bound.to_string()],
+            "factor": 2.0
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["scaled"], 1);
+    assert!(approx(
+        doc.session
+            .scene
+            .get_item(&shape)
+            .unwrap()
+            .transform
+            .scale
+            .x,
+        2.0
+    ));
+    let bound_item = doc.session.scene.get_item(&bound).unwrap();
+    let ItemKind::Text { font_size, .. } = &bound_item.kind else {
+        panic!("text");
+    };
+    assert!(approx(*font_size, 14.0), "绑定文字字号不随缩放变化");
+
+    // 只给绑定文字 → 无可缩放目标
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "scale", "ids": [bound.to_string()], "factor": 2.0}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("no scalable targets"));
+}
+
+// ─────────────────────────── flip ───────────────────────────
+
+#[test]
+fn flip_toggles_axis_skips_text_and_undoes() {
+    let mut doc = TestDoc::new();
+    let shape = add_shape_at(&mut doc, 0.0, 0.0, 100.0, 50.0);
+    let text = add_text(&mut doc, "hi", 10.0, 10.0, 16.0);
+
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "flip",
+            "ids": [shape.to_string(), text.to_string()],
+            "axis": "horizontal"
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["flipped"], 1);
+    assert_eq!(resp["axis"], "horizontal");
+    assert!(doc.session.scene.get_item(&shape).unwrap().transform.flip_h);
+    assert!(!doc.session.scene.get_item(&shape).unwrap().transform.flip_v);
+    assert!(!doc.session.scene.get_item(&text).unwrap().transform.flip_h);
+
+    // 同一操作再执行 = 切换关闭（toggle）
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "flip", "ids": [shape.to_string()], "axis": "horizontal"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert!(!doc.session.scene.get_item(&shape).unwrap().transform.flip_h);
+
+    // 垂直翻转 + undo（FlipItems 自反：undo 再翻一次回到翻转前）
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "flip", "ids": [shape.to_string()], "axis": "vertical"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert!(doc.session.scene.get_item(&shape).unwrap().transform.flip_v);
+    assert!(undo(&mut doc));
+    assert!(!doc.session.scene.get_item(&shape).unwrap().transform.flip_v);
+
+    // 只有文字 → 报错且不入栈
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "flip", "ids": [text.to_string()], "axis": "horizontal"}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("no flippable targets"));
+    assert_eq!(undo_len(&doc), before);
+
+    // 非法 axis / 缺 axis
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "flip", "ids": [shape.to_string()], "axis": "diagonal"}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"].as_str().unwrap().contains("supported"));
+    let resp = call(&mut doc, json!({"cmd": "flip", "ids": [shape.to_string()]}));
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"].as_str().unwrap().contains("missing 'axis'"));
+}
+
+// ─────────────────────────── crop ───────────────────────────
+
+#[test]
+fn crop_op_matches_update_and_validates_before_writing() {
+    let mut doc = TestDoc::new();
+    let pix = add_pixmap(&mut doc, 100, 50, 0.0, 0.0);
+    let crop = json!({"x": 10.0, "y": 5.0, "width": 40.0, "height": 20.0});
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "crop", "ids": [pix.to_string()], "crop": crop}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["cropped"], 1);
+    let item = doc.session.scene.get_item(&pix).unwrap();
+    let ItemKind::Pixmap { crop: got, .. } = &item.kind else {
+        panic!("pixmap");
+    };
+    assert_eq!(*got, Some(CropRect::new(10.0, 5.0, 40.0, 20.0)));
+    assert!(approx(item.unrotated_top_left().x, 10.0));
+    assert!(approx(item.unrotated_top_left().y, 5.0));
+    assert!(approx(item.base_size().x * item.transform.scale.x, 40.0));
+
+    // 同值幂等
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "crop", "ids": [pix.to_string()], "crop": crop}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["cropped"], 0);
+    assert_eq!(undo_len(&doc), before);
+
+    // 与 update.crop 同语义（另一个文档同样参数）
+    let mut other = TestDoc::new();
+    let pix2 = add_pixmap(&mut other, 100, 50, 0.0, 0.0);
+    let resp = call(
+        &mut other,
+        json!({"cmd": "update", "ids": [pix2.to_string()], "crop": crop}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let a = doc.session.scene.get_item(&pix).unwrap();
+    let b = other.session.scene.get_item(&pix2).unwrap();
+    assert_eq!(a.transform, b.transform);
+    assert_eq!(
+        serde_json::to_value(&a.kind).unwrap(),
+        serde_json::to_value(&b.kind).unwrap()
+    );
+
+    // 整图矩形归一为无裁剪 → 无变化
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "crop", "ids": [pix.to_string()], "crop": null}),
+    );
+    assert_eq!(resp["cropped"], 1);
+    let html = call(
+        &mut doc,
+        json!({
+            "cmd": "crop",
+            "ids": [pix.to_string()],
+            "crop": {"x": 0.0, "y": 0.0, "width": 100.0, "height": 50.0}
+        }),
+    );
+    assert_eq!(html["ok"], true, "{html}");
+    assert_eq!(html["cropped"], 0, "整图矩形归一为 null（已是 null）");
+
+    // 越界报错且不改文档
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "crop",
+            "ids": [pix.to_string()],
+            "crop": {"x": 80.0, "y": 0.0, "width": 30.0, "height": 10.0}
+        }),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("exceeds image bounds"));
+    assert_eq!(undo_len(&doc), before);
+
+    // 多目标：第二个越界 → 整批失败，第一个也不得被改
+    let p1 = add_pixmap(&mut doc, 100, 50, 0.0, 0.0);
+    let p2 = add_pixmap(&mut doc, 10, 10, 0.0, 0.0);
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "crop",
+            "ids": [p1.to_string(), p2.to_string()],
+            "crop": {"x": 0.0, "y": 0.0, "width": 20.0, "height": 10.0}
+        }),
+    );
+    assert_eq!(resp["ok"], false, "{resp}");
+    assert_eq!(undo_len(&doc), before);
+    let ItemKind::Pixmap { crop: c1, .. } = &doc.session.scene.get_item(&p1).unwrap().kind else {
+        panic!("pixmap");
+    };
+    assert_eq!(*c1, None, "校验失败不得留下部分写入");
+
+    // 非 Pixmap 跳过；全非 Pixmap 报错
+    let shape = add_shape_at(&mut doc, 0.0, 0.0, 10.0, 10.0);
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "crop",
+            "ids": [shape.to_string(), p1.to_string()],
+            "crop": {"x": 0.0, "y": 0.0, "width": 20.0, "height": 10.0}
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["cropped"], 1);
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "crop",
+            "ids": [shape.to_string()],
+            "crop": {"x": 0.0, "y": 0.0, "width": 20.0, "height": 10.0}
+        }),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("no pixmap targets"));
+
+    // 一条 undo 回滚
+    assert!(undo(&mut doc));
+    let ItemKind::Pixmap { crop: c1, .. } = &doc.session.scene.get_item(&p1).unwrap().kind else {
+        panic!("pixmap");
+    };
+    assert_eq!(*c1, None);
+}
+
+// ─────────────────────────── normalize ───────────────────────────
+
+#[test]
+fn normalize_pixmaps_default_and_explicit_target() {
+    let mut doc = TestDoc::new();
+    let p1 = add_pixmap(&mut doc, 100, 50, 0.0, 0.0);
+    let p2 = add_pixmap(&mut doc, 200, 100, 300.0, 0.0);
+    let shape = add_shape_at(&mut doc, 0.0, 200.0, 10.0, 10.0);
+
+    // target 缺省 = 首个目标当前宽度（p1 = 100）；shape 跳过
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "normalize",
+            "ids": [shape.to_string(), p1.to_string(), p2.to_string()],
+            "mode": "width"
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["normalized"], 1);
+    assert_eq!(resp["target"], 100.0);
+    let i1 = doc.session.scene.get_item(&p1).unwrap();
+    let i2 = doc.session.scene.get_item(&p2).unwrap();
+    assert!(approx(i1.transform.scale.x, 1.0));
+    assert!(approx(i2.transform.scale.x, 0.5));
+    assert!(approx(i2.transform.scale.y, 0.5), "等比缩放");
+    assert!(approx(i2.transform.pos.x, 300.0), "位置不变");
+
+    // 再跑同一操作 → 无变化、不入栈
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "normalize",
+            "ids": [p1.to_string(), p2.to_string()],
+            "mode": "width"
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["normalized"], 0);
+    assert_eq!(undo_len(&doc), before);
+
+    assert!(undo(&mut doc));
+    assert!(approx(
+        doc.session.scene.get_item(&p2).unwrap().transform.scale.x,
+        1.0
+    ));
+
+    // 显式 target 可用于单个 pixmap
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "normalize",
+            "ids": [p1.to_string()],
+            "mode": "height",
+            "target": 25.0
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["normalized"], 1);
+    assert_eq!(resp["target"], 25.0);
+    assert!(approx(
+        doc.session.scene.get_item(&p1).unwrap().transform.scale.x,
+        0.5
+    ));
+
+    // 面积模式：显式 target = 20000 → 100×50 图 factor 2
+    let mut doc2 = TestDoc::new();
+    let q = add_pixmap(&mut doc2, 100, 50, 0.0, 0.0);
+    let resp = call(
+        &mut doc2,
+        json!({
+            "cmd": "normalize",
+            "ids": [q.to_string()],
+            "mode": "area",
+            "target": 20000.0
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert!(approx(
+        doc2.session.scene.get_item(&q).unwrap().transform.scale.x,
+        2.0
+    ));
+
+    // 选区回退：选区按 z 升序取首个（q1 先加入 → z 更低）
+    let mut doc3 = TestDoc::new();
+    let q1 = add_pixmap(&mut doc3, 100, 50, 0.0, 0.0);
+    let q2 = add_pixmap(&mut doc3, 200, 100, 300.0, 0.0);
+    call(
+        &mut doc3,
+        json!({"cmd": "select", "ids": [q1.to_string(), q2.to_string()]}),
+    );
+    let resp = call(&mut doc3, json!({"cmd": "normalize", "mode": "area"}));
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["target"], 5000.0, "首个目标（z 升序）面积 100×50");
+    assert_eq!(resp["normalized"], 1);
+    assert!(approx(
+        doc3.session.scene.get_item(&q2).unwrap().transform.scale.x,
+        0.5
+    ));
+}
+
+#[test]
+fn normalize_validation_errors() {
+    let mut doc = TestDoc::new();
+    let p1 = add_pixmap(&mut doc, 100, 50, 0.0, 0.0);
+
+    // 单个 pixmap 且无 target
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "normalize", "ids": [p1.to_string()], "mode": "width"}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("at least 2 pixmap targets"));
+    // target <= 0
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "normalize", "ids": [p1.to_string()], "mode": "width", "target": 0.0}),
+    );
+    assert_eq!(resp["ok"], false);
+    // 非 pixmap
+    let shape = add_shape_at(&mut doc, 0.0, 0.0, 10.0, 10.0);
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "normalize", "ids": [shape.to_string()], "mode": "width"}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("no pixmap targets"));
+    // 非法 mode
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "normalize", "ids": [p1.to_string()], "mode": "depth"}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"].as_str().unwrap().contains("supported"));
+    assert_eq!(undo_len(&doc), before, "no-op 操作也不得入 undo");
+}
+
+// ─────────────────────────── group / z_order ───────────────────────────
+
+#[test]
+fn group_and_ungroup_ops_share_update_semantics() {
+    let mut doc = TestDoc::new();
+    let a = add_shape_at(&mut doc, 0.0, 0.0, 10.0, 10.0);
+    let b = add_shape_at(&mut doc, 20.0, 0.0, 10.0, 10.0);
+    let c = add_shape_at(&mut doc, 40.0, 0.0, 10.0, 10.0);
+
+    // 默认 action = group
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "group", "ids": [a.to_string(), b.to_string()]}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["grouped"], 2);
+    let ga = doc.session.scene.get_item(&a).unwrap().group_id;
+    let gb = doc.session.scene.get_item(&b).unwrap().group_id;
+    assert!(ga.is_some());
+    assert_eq!(ga, gb);
+    assert_eq!(doc.session.scene.get_item(&c).unwrap().group_id, None);
+
+    // 换组：b 与 c 编新组，a 的旧组关闭
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "group", "ids": [b.to_string(), c.to_string()], "action": "group"}),
+    );
+    assert_eq!(resp["grouped"], 2);
+    let gb2 = doc.session.scene.get_item(&b).unwrap().group_id;
+    let gc = doc.session.scene.get_item(&c).unwrap().group_id;
+    assert!(gb2.is_some() && gb2 != ga);
+    assert_eq!(gb2, gc);
+    assert_eq!(doc.session.scene.get_item(&a).unwrap().group_id, ga);
+
+    // 一条 undo 回到 b 在旧组
+    assert!(undo(&mut doc));
+    assert_eq!(doc.session.scene.get_item(&b).unwrap().group_id, ga);
+    assert_eq!(doc.session.scene.get_item(&c).unwrap().group_id, None);
+
+    // ungroup 只影响已编组目标；未编组的忽略且无变化不入栈
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "group", "ids": [a.to_string(), c.to_string()], "action": "ungroup"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["ungrouped"], 1);
+    assert_eq!(doc.session.scene.get_item(&a).unwrap().group_id, None);
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "group", "ids": [c.to_string()], "action": "ungroup"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["ungrouped"], 0);
+    assert_eq!(undo_len(&doc), before);
+
+    // 单目标 grouping → 报错且不改文档
+    let resp = call(&mut doc, json!({"cmd": "group", "ids": [c.to_string()]}));
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"].as_str().unwrap().contains("at least 2"));
+    assert_eq!(undo_len(&doc), before);
+
+    // 与 update.group 同语义（组 id 随机，但行为形态一致）
+    let mut other = TestDoc::new();
+    let oa = add_shape_at(&mut other, 0.0, 0.0, 10.0, 10.0);
+    let ob = add_shape_at(&mut other, 20.0, 0.0, 10.0, 10.0);
+    let resp = call(
+        &mut other,
+        json!({"cmd": "update", "ids": [oa.to_string(), ob.to_string()], "group": true}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["updated"], 2);
+    assert!(other
+        .session
+        .scene
+        .get_item(&oa)
+        .unwrap()
+        .group_id
+        .is_some());
+    assert_eq!(
+        other.session.scene.get_item(&oa).unwrap().group_id,
+        other.session.scene.get_item(&ob).unwrap().group_id
+    );
+}
+
+#[test]
+fn z_order_op_front_back_forward_backward_and_frames_excluded() {
+    let mut doc = TestDoc::new();
+    let a = add_shape_at(&mut doc, 0.0, 0.0, 10.0, 10.0);
+    let b = add_shape_at(&mut doc, 20.0, 0.0, 10.0, 10.0);
+    let c = add_shape_at(&mut doc, 40.0, 0.0, 10.0, 10.0);
+    // 初始 z 升序：a < b < c
+    assert!(doc.session.scene.get_item(&a).unwrap().z < doc.session.scene.get_item(&b).unwrap().z);
+    assert!(doc.session.scene.get_item(&b).unwrap().z < doc.session.scene.get_item(&c).unwrap().z);
+
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "z_order", "ids": [a.to_string()], "mode": "front"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["reordered"], 1);
+    assert_eq!(resp["mode"], "front");
+    assert!(doc.session.scene.get_item(&a).unwrap().z > doc.session.scene.get_item(&c).unwrap().z);
+
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "z_order", "ids": [a.to_string()], "mode": "backward"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    // 上移一层：a 与紧邻非选中的 c 交换
+    let za = doc.session.scene.get_item(&a).unwrap().z;
+    let zc = doc.session.scene.get_item(&c).unwrap().z;
+    assert!(zc > za, "backward 后 a 应在 c 之下");
+
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "z_order", "ids": [b.to_string()], "mode": "front"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert!(doc.session.scene.get_item(&b).unwrap().z > zc);
+
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "z_order", "ids": [b.to_string()], "mode": "back"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert!(doc.session.scene.get_item(&b).unwrap().z < za);
+
+    // 一条 undo 恢复 b 在前
+    assert!(undo(&mut doc));
+    assert!(doc.session.scene.get_item(&b).unwrap().z > zc);
+
+    // 多目标先按当前 z 排序；Frame 不参与
+    let frame = add_frame(&mut doc, 1, 800.0, 600.0, 100.0, 100.0);
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "z_order",
+            "ids": [frame.to_string(), c.to_string(), a.to_string()],
+            "mode": "front"
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["reordered"], 2);
+    assert!(
+        doc.session.scene.get_item(&c).unwrap().z > doc.session.scene.get_item(&a).unwrap().z,
+        "按当前 z 升序依次前置，相对顺序保持"
+    );
+    assert!(
+        doc.session.scene.get_item(&a).unwrap().z > doc.session.scene.get_item(&frame).unwrap().z,
+        "Frame 不参与，留在底部"
+    );
+
+    // 只给 Frame → 报错且不入栈
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "z_order", "ids": [frame.to_string()], "mode": "front"}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("no reorderable targets"));
+    assert_eq!(undo_len(&doc), before);
+
+    // 非法 mode
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "z_order", "ids": [c.to_string()], "mode": "sideways"}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"].as_str().unwrap().contains("supported"));
+}
+
+// ─────────────────────────── frame_preset / frame_renumber ───────────────────────────
+
+#[test]
+fn frame_preset_ratio_paper_follow_and_undo() {
+    let mut doc = TestDoc::new();
+    let frame = add_frame(&mut doc, 1, 200.0, 100.0, 0.0, 0.0);
+    // 新画框默认 follow_global_ratio = true
+    assert!(doc
+        .session
+        .scene
+        .get_item(&frame)
+        .unwrap()
+        .frame_follows_global_ratio());
+
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "frame_preset", "ids": [frame.to_string()], "preset": "16:9"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["applied"], 1);
+    assert_eq!(resp["preset"], "16:9");
+    let item = doc.session.scene.get_item(&frame).unwrap();
+    let ItemKind::Frame { base_size, .. } = &item.kind else {
+        panic!("frame");
+    };
+    // 有效长边 200 保持；短边 = 200 * 9 / 16 = 112.5；中心 (100,50) 不动
+    assert!(approx(base_size.0, 200.0));
+    assert!(approx(base_size.1, 112.5));
+    assert!(approx(item.transform.scale.x, 1.0));
+    assert!(approx(item.transform.pos.x, 0.0));
+    assert!(approx(item.transform.pos.y, -6.25));
+    assert!(
+        !item.frame_follows_global_ratio(),
+        "套用预设 = 解除跟随全局"
+    );
+
+    // 同预设再套一次 → 无变化、不入栈
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "frame_preset", "ids": [frame.to_string()], "preset": "16:9"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["applied"], 0);
+    assert_eq!(undo_len(&doc), before);
+
+    // 一条 undo 还原几何 + follow 状态
+    assert!(undo(&mut doc));
+    let item = doc.session.scene.get_item(&frame).unwrap();
+    let ItemKind::Frame { base_size, .. } = &item.kind else {
+        panic!("frame");
+    };
+    assert!(approx(base_size.0, 200.0) && approx(base_size.1, 100.0));
+    assert!(approx(item.transform.pos.y, 0.0));
+    assert!(item.frame_follows_global_ratio());
+
+    // 纸张预设：A4 竖 = 794×1123，中心锚定
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "frame_preset", "ids": [frame.to_string()], "preset": "a4_portrait"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let item = doc.session.scene.get_item(&frame).unwrap();
+    let ItemKind::Frame { base_size, .. } = &item.kind else {
+        panic!("frame");
+    };
+    assert!(approx(base_size.0, 794.0) && approx(base_size.1, 1123.0));
+    // 原中心 (100,50) → pos = (100-397, 50-561.5)
+    assert!(approx(item.transform.pos.x, -297.0));
+    assert!(approx(item.transform.pos.y, -511.5));
+
+    // 非 Frame 跳过；全非 Frame 报错；非法 preset 报错
+    let shape = add_shape_at(&mut doc, 0.0, 0.0, 10.0, 10.0);
+    let resp = call(
+        &mut doc,
+        json!({
+            "cmd": "frame_preset",
+            "ids": [shape.to_string(), frame.to_string()],
+            "preset": "1:1"
+        }),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["applied"], 1, "只统计 Frame 目标");
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "frame_preset", "ids": [shape.to_string()], "preset": "1:1"}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"].as_str().unwrap().contains("frame target"));
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "frame_preset", "ids": [frame.to_string()], "preset": "21:9"}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"].as_str().unwrap().contains("supported"));
+
+    // scale≠1 的旧几何按有效尺寸计算（100×100 @ scale 2 → 有效 200×200）
+    let mut doc2 = TestDoc::new();
+    let f2 = push_item(&mut doc2, {
+        let mut f = Item::new_frame(1, (100.0, 100.0), 0.0, 0.0, None);
+        f.transform.scale = crate::spaces::CanvasVector::new(2.0, 2.0);
+        f
+    });
+    let resp = call(
+        &mut doc2,
+        json!({"cmd": "frame_preset", "ids": [f2.to_string()], "preset": "16:9"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let item = doc2.session.scene.get_item(&f2).unwrap();
+    let ItemKind::Frame { base_size, .. } = &item.kind else {
+        panic!("frame");
+    };
+    assert!(approx(base_size.0, 200.0) && approx(base_size.1, 112.5));
+    assert!(approx(item.transform.scale.x, 1.0));
+}
+
+#[test]
+fn frame_renumber_shifts_conflicts_and_validates() {
+    let mut doc = TestDoc::new();
+    let f1 = add_frame(&mut doc, 1, 100.0, 100.0, 0.0, 0.0);
+    let f2 = add_frame(&mut doc, 2, 100.0, 100.0, 200.0, 0.0);
+    let f3 = add_frame(&mut doc, 3, 100.0, 100.0, 400.0, 0.0);
+
+    // 同号：无操作、不入栈
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "frame_renumber", "ids": [f2.to_string()], "number": 2}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["renumbered"], 0);
+    assert_eq!(resp["shifted"], 0);
+    assert_eq!(undo_len(&doc), before);
+
+    // f1 → 2：f2(2) → 3，f3(3) → 4（顺移），f1 → 2
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "frame_renumber", "ids": [f1.to_string()], "number": 2}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["renumbered"], 1);
+    assert_eq!(resp["number"], 2);
+    assert_eq!(resp["shifted"], 2);
+    assert_eq!(
+        doc.session.scene.get_item(&f1).unwrap().frame_number(),
+        Some(2)
+    );
+    assert_eq!(
+        doc.session.scene.get_item(&f2).unwrap().frame_number(),
+        Some(3)
+    );
+    assert_eq!(
+        doc.session.scene.get_item(&f3).unwrap().frame_number(),
+        Some(4)
+    );
+
+    // 一条 undo 全部还原
+    assert!(undo(&mut doc));
+    assert_eq!(
+        doc.session.scene.get_item(&f1).unwrap().frame_number(),
+        Some(1)
+    );
+    assert_eq!(
+        doc.session.scene.get_item(&f2).unwrap().frame_number(),
+        Some(2)
+    );
+    assert_eq!(
+        doc.session.scene.get_item(&f3).unwrap().frame_number(),
+        Some(3)
+    );
+
+    // 选区回退（恰好一个 Frame）
+    call(&mut doc, json!({"cmd": "select", "ids": [f3.to_string()]}));
+    let resp = call(&mut doc, json!({"cmd": "frame_renumber", "number": 1}));
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["shifted"], 2);
+    assert_eq!(
+        doc.session.scene.get_item(&f3).unwrap().frame_number(),
+        Some(1)
+    );
+
+    // 多个目标 / 非 Frame / 非法 number 报错且不改文档
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "frame_renumber", "ids": [f1.to_string(), f2.to_string()], "number": 5}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("exactly one frame target"));
+    assert_eq!(undo_len(&doc), before);
+    let shape = add_shape_at(&mut doc, 0.0, 0.0, 10.0, 10.0);
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "frame_renumber", "ids": [shape.to_string()], "number": 5}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"].as_str().unwrap().contains("not a frame"));
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "frame_renumber", "ids": [f1.to_string()], "number": 0}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"].as_str().unwrap().contains("positive integer"));
+    assert_eq!(undo_len(&doc), before);
+}
+
+// ─────────────────────────── arrange（迁移回归）───────────────────────────
+
+#[test]
+fn arrange_migrated_behavior_and_validation() {
+    let mut doc = TestDoc::new();
+    let a = add_shape_at(&mut doc, 0.0, 0.0, 50.0, 50.0);
+    let b = add_shape_at(&mut doc, 200.0, 0.0, 50.0, 50.0);
+    let bound = add_bound_text(&mut doc, a, 5.0, 5.0);
+
+    // 默认 optimal 整场景（排除绑定文本）：两个形状排成不重叠结果，至少一个移动
+    let resp = call(&mut doc, json!({"cmd": "arrange", "spacing": 10.0}));
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert!(resp["arranged"].as_u64().unwrap() >= 1);
+
+    // 显式 ids 顺序保持；不存在的 id 报错
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "arrange", "ids": [a.to_string(), b.to_string()], "mode": "linear", "x": 0.0, "y": 0.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let before = undo_len(&doc);
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "arrange", "ids": [ItemId::new_v4().to_string()]}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"].as_str().unwrap().contains("no item with id"));
+    assert_eq!(undo_len(&doc), before);
+
+    // 只给绑定文本 → nothing to arrange
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "arrange", "ids": [bound.to_string()]}),
+    );
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("nothing to arrange"));
+
+    // 非法 spacing / mode
+    let resp = call(&mut doc, json!({"cmd": "arrange", "spacing": -1.0}));
+    assert_eq!(resp["ok"], false);
+    let resp = call(&mut doc, json!({"cmd": "arrange", "mode": "spiral"}));
+    assert_eq!(resp["ok"], false);
+}
