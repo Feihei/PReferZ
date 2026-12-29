@@ -2,7 +2,8 @@
 
 > 状态：现行契约（2026-12-29 复审立稿，M1–M4 已全部落地；同日增补 §6 通用 `update` 工具、
 > §7 操作注册表、§7.4 X1 `export` 导出工具、§7.5 X2 `viewport` / `present` 视口与演示控制、
-> §7.6 S4 会话/文件命令入表与 `select` 补全（含 V5 `additive`）、§7.7 X3 `copy` / `paste` 剪贴板工具）
+> §7.6 S4 会话/文件命令入表与 `select` 补全（含 V5 `additive`）、§7.7 X3 `copy` / `paste` 剪贴板工具；
+> §6.3 V4 绑定字段：`label` / `start_binding` / `end_binding` / `container_id`）
 > 依据：MCP 官方规范 `2026-07-28`（schema / basic/index / basic/versioning /
 > basic/transports/stdio / server/discover / server/tools / server/utilities/caching）
 > 代码锚点：`crates/preferz-core/src/rpc/mcp.rs`（协议核心，宿主无关）、
@@ -158,6 +159,9 @@
 | `chart_type` | `"bar"\|"line"` | Chart | 图表类型 |
 | `labels` | string[] | Chart | 类别标签（与 `values` 一一对应）；最终 `labels` 与 `values` 必须等长且至少 1 项；只改一侧时长度须与另一侧现状一致，要改数据点数需同请求同时给 `labels` 与 `values` |
 | `values` | number[]（有限数，可负） | Chart | 单系列数值；约束同 `labels` |
+| `label` | string \| null | 线性 Shape（Polyline / Elbow） | 边标签；string 写入（空串归一为 `None`）、null 清除；落在当前线段中点，随端点/路由跟随。矩形族 / 闭合矩形类不支持（给了报不适用） |
+| `start_binding` / `end_binding` | `null` \| `"<uuid>"` \| `{"target":"<uuid>","anchor"?:[x,y]}` | 线性 Shape（Polyline / Elbow） | 起点 / 终点绑定；`null` 解绑（端点位置留在原地）；UUID 字符串或 `{target}` 为自动锚点（离另一端最近轮廓点，解析后固化为局部锚点）；`anchor: [x,y]` 为目标局部坐标显式锚点 |
+| `container_id` | string(UUID) \| null | Text | 绑定到封闭形状容器（`shape_can_host_text`：矩形/椭圆/菱形或 `closed` 的 Polyline；Elbow 不可）或解绑为自由文本（null）。只改 `container_id` |
 
 - fillable Shape = Rectangle / Ellipse / Diamond，或 `closed=true` 的 Polyline；Elbow 与开放
   Polyline 不可填。同请求 `{closed: true, fill: ...}` 按**最终**闭合态判定适用。
@@ -192,13 +196,79 @@
   `SetSloppiness`、`SetRoundness`、`SetClosed`、`SetCurveType`、`SetArrowHeads`、
   `SetTextStyle`、`EditTextContent`、`SetFreedrawStyle`、`SetPixmapStyle`、`SetChart`、
   `SetFrameNumber`、`SetFrameName`、`SetFrameSize`、`SetFrameFollowGlobal`、
+  `SetShapeLabel`、`SetTextContainer`、`EditShapePoints`（V4，`preview_applied=false`）、
   `ReorderItems`/`ReorderRelative`、`SetGroup` 装入一条 `MultiCommand`。
-- 仍明确未覆盖（后续批次见 `plan.md` §MCP 命令注册表迁移与操作补全）：端点绑定/边标签/
-  容器绑定（V4）、Frame `follow_global_ratio` 开关（V3 暂缓）。绘制类型的**创建**已由 C1 的
+- 仍明确未覆盖（后续批次见 `plan.md` §MCP 命令注册表迁移与操作补全）：Frame
+  `follow_global_ratio` 开关（V3 暂缓，不实现）。绘制类型的**创建**已由 C1 的
   `add_line` / `add_elbow` / `add_polygon` / `add_freedraw` 覆盖；`update` 仍不改 `points`
   等内部几何，创建参数与 `update` 字段表的全面对齐（样式/link）留给 C2。Pixmap normalize、
   PNG/SVG 导出与视口/演示控制分别由独立的 `normalize`（§7.2）、`export`（§7.4）、
   `viewport` / `present`（§7.5）工具覆盖，不重复塞进 `update` 字段（V5 随 X3 闭环）。
+
+### 6.3 V4 绑定字段细则（2026-12-29）
+
+> 三类绑定字段沿用 §6.1 的**先完整校验、单 `MultiCommand` 一条 undo、不适用字段在无目标支持时
+> 报错**语义。端点绑定与 `container_id` 不适用时混选处理与现有字段一致（只作用于支持的 kind 子集，
+> 支持的子集内若目标 id 不合法则整次报错且不改文档）。`props::field_specs` 驱动 schema。
+
+- **`label`（`SetShapeLabel`）**：
+  - 仅 `ShapeType::Polyline`（直线/箭头/折线均为 Polyline）与 `ShapeType::Elbow` 支持——与
+    GUI `draw_edge_label` 渲染条件一致；矩形族不适用（全矩形族目标报
+    `field 'label' does not apply to the target items (kinds: shape)`）。
+  - 值 `string`（写入，若为空串 `""` 归一为 `None`）或 `null`（清除）；其它类型报
+    `field 'label' must be a string or null`。仅清/写实际有差异的项入 `SetShapeLabel::new_batch`
+    （新增命令，普通快照 redo/undo，`skip_first_redo` 默认 false）。
+- **`start_binding` / `end_binding`（端点绑定，复用 `EditShapePoints`）**：
+  - 参数解析（`BindingInput { target: ItemId, anchor: Option<(f32,f32)> }`，存于
+    `Option<Option<BindingInput>>` 以区分「未给」与「`null` 解绑」）：
+    - `null` → 解绑（清对应绑定字段，**端点当前位置不动**）；
+    - string → 目标 UUID 简写，等价 `{"target": s}`（非法 UUID 报错）；
+    - object：仅允许 `target`（必填 string UUID）与 `anchor`（可选 `[x, y]` 有限数二元数组或
+      `null`），未知 key / 缺 `target` / `target` 非字符串 / `anchor` 非 2 元有限数数组均报错；
+    - 其它 JSON 类型报错（错误消息带字段名 `'start_binding'` 或 `'end_binding'`）。
+  - 适用 kind：仅 `Polyline` / `Elbow`（`points` 长度需 ≥2，否则跳过该目标）。
+  - 目标资格（与 GUI `binding_target` 完全同源，复用 `snap::is_bindable` 且非 `is_bound_text`）：
+    `Rectangle` / `Ellipse` / `Diamond` 形状、`Pixmap`、`Frame`、`Chart`、**未绑定的自由 `Text`**
+    可作绑定目标；`Polyline` / `Elbow` 连接器、`Freedraw`、已挂在容器上的绑定文字均不可作目标。
+    目标不存在报 `no item with id <uuid>`；目标不可绑定报含目标 id 与 `not a valid binding target`
+    的错误。因不可作目标的 kind 不含线类，自绑定天然被排除。
+  - 锚点坐标与端点几何（**单独设计的核心口径**）：
+    - `anchor` 的单位是**目标局部坐标**（`Item::local_to_canvas` 的输入空间，与 `EndpointBinding.anchor`
+      字段及 `Scene::resolve_bindings` 完全一致；例如未缩放 100×60 矩形右边缘中点为 `[100, 30]`），
+      映射到画布用 `target.local_point_to_canvas((ax, ay))`（随目标平移/缩放/旋转联动）。
+    - 显式 `anchor` 不强制裁剪到轮廓内，原样存储 `anchor: Some((ax, ay))`；未给 `anchor`（或 `null`）
+      时以**该线另一端点当前画布位置**为查询点，用 `snap::nearest_outline_point(target, query)` 求
+      最近轮廓点 `np`，并把 `target.canvas_to_local_point(np)` 固化为 `anchor: Some(local)`（与 GUI
+      拖拽落绑存 `Some(local)` 一致，避免目标移动时沿边滑动）。
+    - 线端点的线局部新坐标用 `line.canvas_to_local_point(np)` 计算（在局部 `Scene` 克隆 `sim` 上
+      先写绑定再改 `points[idx]` 并调 `set_line_points` 同步 `base_size`，Elbow 调
+      `sim.refresh_elbow_axis`）。同请求同时给 `start_binding` 与 `end_binding` 时在 `sim` 上按先起点后
+      终点顺序在同一副本上依次应用，再统一取回最终快照，保证一条线只占一条点集快照命令。
+    - 命令快照：`EditShapePoints::new(id, old_points, new_points)` + `with_binding_change(old_s, new_s, old_e, new_e)`
+      + `with_elbow_axis_change(old_axis, new_axis)` + **新增 `with_preview_applied(false)`**
+      （`EditShapePoints` 新增 `preview_already_applied` 字段，默认 `true` 保持 GUI 预览拖拽路径行为
+      不变；RPC 传 `false` 让 push 正常 `redo` 应用）。redo 写新 points（同步 `base_size`）/新绑定/新
+      axis，undo 对称还原旧 points/旧绑定/旧 axis，与几何、标签等其它 update 命令同进一条 `MultiCommand`。
+  - 与其它字段联动：若同请求对**绑定目标本身**做了移动（如先更新矩形 `x`，再对它绑定线），`plan`
+    内端点解析基于**调用前**的场景坐标计算快照；`session.push` 时 `MultiCommand` 内若 `TransformItem`
+    在其后执行，其内部 `apply_transform` 会调 `scene.resolve_bindings` 自动把已绑定端点推到新锚点位置
+    （`resolve_bindings` 中锚点分支幂等），最终画布端点仍落在目标新位置的同一锚点上。
+- **`container_id`（`SetTextContainer`）**：
+  - 仅 `Text` 支持（`container_id` 字段本身只在 `ItemKind::Text` 上）；值为 string UUID 或 `null`，
+    非字符串非 null 报 `field 'container_id' must be an item UUID string or null`，非法 UUID 报错。
+  - 目标容器必须存在（不存在报 `no item with id <uuid>`）且满足 `target.shape_can_host_text()`
+    （矩形 / 椭圆 / 菱形，或 `closed == true` 的 `Polyline`；开放 `Polyline` 与 `Elbow` 不满足），
+    否则报含 `cannot host text` 的错误。文本不能作容器（`shape_can_host_text` 恒 false），无自指风险。
+  - 只改 `container_id`（不改 `transform.pos` / `color` / `follow_stroke` / 对齐）：绑定后由渲染器按
+    容器包围盒 + `align_h`/`align_v` 自动排版；解绑后自由文本按既有 `transform.pos` 落位。值无变化不入命令。
+  - 新增 `SetTextContainer::new_batch`（快照 `(id, old_cid, new_cid)`，`Item::set_container_id` 写回）。
+- **回读与 schema**：
+  - `list` 摘要（`ops/session.rs` `summarize_item`）对非空 `label` / `start_binding` / `end_binding`
+    在 Shape 摘要中附带输出（绑定序列化为 `{"target": "<uuid>", "anchor": [x, y] | null}`）；Text 摘要
+    已有 `container` 字段。`list(full: true)` 的完整 JSON 亦含 `kind` 内原始字段。
+  - `update` 工具 `description` 增加 edge labels / endpoint bindings / text container binding，并删去
+    「not supported yet」尾句；`field_specs` 新增 4 个字段名（`label` 与既有 `labels` 互不影响），
+    `tools.rs` 字段集合断言同步补入这 4 个名字。
 
 ## 7. 操作注册表 `ops` 与文档操作命令（S2，2026-12-29）
 
@@ -542,4 +612,13 @@ pub struct OpSpec {
   `creation_ops_end_to_end`、`export_headless_reports_structured_error`、`viewport_tool_controls_session_view`、
   `present_headless_reports_structured_error`、`clipboard_and_select_modes_end_to_end` 与
   headless `save` 冲突错误码透传）。
+- V4 绑定字段锚点：`props.rs` 单测 `v4_label_and_container_fields`（`label` 线性适用/空串归一/矩形族
+  不适用、`container_id` 绑定/解绑/不可作容器目标报错且原子不变、`SetShapeLabel`/`SetTextContainer`
+  undo/redo）与 `v4_endpoint_bindings_anchor_and_undo`（UUID 简写自动最近轮廓锚点固化、对象 `anchor`
+  显式局部坐标、两端同时绑定、解绑保持端点位置、不可绑定目标（线类/绑定文字/Frame 外自由文本对照
+  或非 bindable kind）与未知 key/坏 anchor 报错且 `changed:false` 原子、目标移动后 `resolve_bindings`
+  锚点跟随、一次 `update` 一条 undo 完整还原 points/绑定/axis、`EditShapePoints` 默认
+  `skip_first_redo=true` 与 RPC 传 `false` 兼容）；schema 集合含 4 个新字段；`list` 摘要回读绑定与标签；
+  集成 `tests/mcp.rs` 新增 `v4_binding_fields_end_to_end`（`tools/call` 建矩形与连线 → 绑定端点 → 移动
+  矩形端点跟随 → 设置/清空边标签 → 文字绑定 `container_id` → 一步 undo 还原）。
 - 契约一旦变更，先改本文件再改代码与测试。
