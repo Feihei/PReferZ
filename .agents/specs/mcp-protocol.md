@@ -70,9 +70,12 @@
 
 ## 5. 工具表与 schema 约定
 
-- 19 个工具：`add_chart` `add_image` `add_item` `add_mermaid` `add_shape` `add_text`
-  `arrange` `delete` `list` `move` `new` `open` `redo` `save` `screenshot` `select`
-  `stats` `undo` `update`，按名称字典序；`readOnlyHint` 只给只读工具，`destructiveHint` 只给 `delete`。
+- 28 个工具（S2 后）：17 个手写非注册表工具（`add_chart` `add_image` `add_item`
+  `add_mermaid` `add_shape` `add_text` `delete` `list` `new` `open` `redo` `save`
+  `screenshot` `select` `stats` `undo` `update`）+ 11 个 ops 注册表工具（`arrange`
+  `crop` `flip` `frame_preset` `frame_renumber` `group` `move` `normalize` `rotate`
+  `scale` `z_order`），合并后按名称字典序输出；`readOnlyHint` 只给只读工具，
+  `destructiveHint` 只给 `delete`。
 - 工具 schema 必须与实际接受参数一致：`add_shape` 的 `inputSchema` 已声明实现接受的全部
   别名——`shape.enum = ["rectangle","rect","ellipse","circle","diamond"]`，
   `width`/`height` 作为显式属性声明，`required: ["shape"]` + `anyOf` 要求
@@ -80,6 +83,8 @@
   单测逐项回投 `dispatch` 验证 schema 与实现一致。`update` 接受的全部字段（见 §6）同样
   逐一在 `inputSchema.properties` 中声明，未知字段由 dispatch 拒绝。
 - `tools/call` 直投 `rpc::dispatch`：`name` 当 `cmd`，`arguments` 当请求体，共享 undo 通道。
+  注册表工具（§7）的 `description` / `inputSchema` / `annotations` 直接取自
+  `ops::all()`，与 dispatch 查表执行同源，不再在 `tools.rs` 手写。
 - `screenshot` 在 GUI 侧被提前拦截（`mcp_serve.rs::parse_screenshot_intent`），拦截前调用
   与主路径同源的 `rpc::precheck`：无 `id` 通知与 `notifications/*` 交回 `handle_message`
   静默丢弃（空串回包、不写协议帧）；版本错 / 缺现代 `_meta` 必填 / `id:null` 交回主路径回
@@ -163,7 +168,68 @@
   Pixmap normalize（V5）、Frame 名称/尺寸/比例（V3）、端点绑定/边标签/容器绑定（V4）、
   新增绘制类型 line/elbow/polygon/freedraw（C1）、PNG/SVG 导出与视口/演示控制（X1/X2）。
 
-## 7. 回归测试锚点
+## 7. 操作注册表 `ops` 与文档操作命令（S2，2026-12-29）
+
+> 借鉴「操作注册表」思路：把无交互状态、参数平铺、对应一条 undo 的文档操作收进
+> core L1 的单一描述表 `preferz-core/src/ops/`（egui-free）。`OpsSpec` 同时携带面向
+> LLM 的 `description` 与 `inputSchema`，并直接挂执行函数；`rpc::dispatch` 在 `run`
+> 开头查表执行，MCP `tools/list` 从同一张表生成——**schema 与实现不再双写**。
+> 核心 `Command` 仍是撤销原语；GUI 的拖拽预览/模态 UI 不进注册表。
+
+```rust
+pub struct OpSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub input_schema: serde_json::Value,
+    pub read_only: bool,
+    pub destructive: bool,
+    pub execute: fn(&mut Session, &serde_json::Value) -> Result<serde_json::Value, String>,
+}
+// preferz_core::ops::{all, find}
+```
+
+### 7.1 通用规则
+
+| 规则 | 行为 |
+|---|---|
+| 目标解析 | `ids` 缺省/null 回退当前选区；显式 `[]` 或空选区 → 错误；重复 id 去重保序；显式 id 中任一不存在 → 错误 `no item with id <uuid>`。例外：`arrange` 的 `ids` 缺省表示**整场景**（排除绑定文本，与 GUI 一致） |
+| 适用性 | 操作按 kind 跳过不适用目标（混选合法）；若某操作对全部目标都不适用 → 错误（不静默 no-op）。`arrange` 无目标时保持旧错误 `nothing to arrange` |
+| 先校验后应用 | 参数类型/范围、目标存在性、crop 越界、preset 名称等在写入前校验完毕；任一错误不改文档、不入 undo |
+| 单条 undo | 一次调用至多一条命令（多命令类操作装入一条 `MultiCommand`）；无实际变化不入栈，计数返回 0 |
+| 与 update 同源 | `group` / `z_order` / `crop` 与 `update` 对应字段共用 `props::plan_group` / `props::plan_z_order` / `props::plan_crop_change`；画框预设几何与 GUI 共用 `item::frame_preset_spec` / `item::frame_geom_for_preset` |
+
+### 7.2 操作清单
+
+| op | 参数 | 语义 | 返回 |
+|---|---|---|---|
+| `move` | `ids?`、`dx`、`dy`（必填有限数） | 沿画布向量平移；与旧 `move` 等价（迁移） | `{moved, dx, dy}` |
+| `rotate` | `ids?`、`angle`（度，必填有限数） | 相对旋转增量（屏幕坐标顺时针为正）；绕全部参与目标视觉包围盒（AABB 并集）中心的**公共中心**刚体旋转（单目标即绕自身视觉中心）；自由 Text 可旋转；绑定文字随容器 → 跳过 | `{rotated, angle}` |
+| `scale` | `ids?`、`factor`（>0 有限数） | 等比缩放，绕参与目标公共视觉中心：普通项 `scale *= factor` 且 `pos` 绕中心缩放；自由 Text 改 `font_size`（夹在 `TEXT_FONT_SIZE_MIN..MAX`）并随中心缩放位置；绑定文字跳过；`factor=1` 不入栈 | `{scaled, factor}` |
+| `flip` | `ids?`、`axis: horizontal\|vertical` | 切换目标翻转开关（绝对布尔见 `update.flip_h/flip_v`）；Text 无镜像语义 → 跳过，全为 Text 时报错；实现走 `FlipItems`（undo 自反） | `{flipped, axis}` |
+| `crop` | `ids?`、`crop: {x,y,width,height} \| null`（必填键） | 与 `update.crop` 同语义（原图像素坐标、越界报错、整图归一 null、保持可见区原位）；仅作用于 Pixmap 目标，跳过其余；每项 `CropItems` 装入一条 `MultiCommand` | `{cropped}` |
+| `normalize` | `ids?`、`mode: width\|height\|area`、`target?`（>0） | 仅作用于 Pixmap 目标（跳过其余；无 Pixmap 报错）；`target` 缺省取首个目标当前宽度/高度/面积（显式 `ids` 按给出顺序，选区按 z 升序取首个），此时需 ≥2 个 Pixmap 目标；用 `NormalizeItems`（等比缩放、不改位置）；无变化不入栈 | `{normalized, target}` |
+| `arrange` | `ids?`、`mode?: linear\|grid\|optimal`（默认 optimal）、`spacing?`（默认 16）、`x?`、`y?` | 同旧 `arrange`（迁移）：`ids` 缺省整场景且排除绑定文本；`x`/`y` 任一给出时布局左上角落在该点（缺省轴按 0），都不给保持参与项当前包围盒左上角；位移小于 1e-4 不记 | `{arranged}` |
+| `group` | `ids?`、`action?: group\|ungroup`（默认 group） | `group`：全部目标编为一组（需 ≥2 目标，新组 id；已属别组则换组）；`ungroup`：仅解组已编组目标（其余忽略，无可解组则不入栈）；与 `update.group` 共用 `props::plan_group` | `{grouped}` 或 `{ungrouped}` |
+| `z_order` | `ids?`、`mode: front\|back\|forward\|backward`（必填） | 与 `update.z_order` 共用 `props::plan_z_order`：多目标先按当前 z 排序；Frame 恒底层不参与（跳过；全为 Frame 报错） | `{reordered, mode}` |
+| `frame_preset` | `ids?`、`preset` | `preset ∈ 16:9 / 16:10 / 4:3 / 3:2 / 1:1 / a4_portrait / a4_landscape`；仅作用于 Frame 目标（跳过其余；无 Frame 报错）。比例预设保持当前有效长边、中心锚定、scale 归 1；纸张预设固定像素（A4 按 96 DPI：794×1123 / 1123×794）；同时解除「跟随全局比例」（`follow_global=false`），与 GUI `apply_frame_preset` 同语义；整批 `SetFrameSize` + `SetFrameFollowGlobal` 一条 `MultiCommand`；无变化不入栈 | `{applied, preset}` |
+| `frame_renumber` | `ids?`、`number`（整数 ≥1，必填） | 目标必须恰好一个 Frame（否则报错）；与当前编号相同不入栈；否则走 `Scene::plan_frame_renumber` + `RenumberFrame`（编号冲突时其余画框顺移 +1，同 GUI 编号角标编辑） | `{renumbered, number, shifted}` |
+
+- 未在本批迁移：`delete`、创建类 `add_*`（S3/C1）、会话/文件类 `open`/`save`/`list`/`select`（S4）、协议控制类
+  `undo`/`redo`/`ping`/`screenshot` 等（不迁移，见 `plan.md`）。
+- `update` 仍是多字段批量编辑的入口；独立 ops 是其对应能力的单一操作便捷入口（单参数、单条命令）。
+- Frame 参与 `rotate` / `scale`（几何缩放一致；成员归属不重算）。
+- 数值合法性：`angle`/`factor`/`dx`/`dy` 等非有限数报错；`factor <= 0` 报错。
+
+### 7.3 回归测试锚点（S2）
+
+- `ops` 单测：注册表名称唯一且字典序、每个 op 的 schema 为 object 且 `description` 非空、
+  `dispatch` 能命中每个 op 名；各 op 行为（含 `ids` 回退选区、去重、缺失 id 报错、
+  混选跳过、全不适用报错、单条 undo 回滚、无变化不入栈、错误不改文档）。
+- schema↔实现一致性：`tools.rs` 遍历 ops 生成工具，断言 `tools/list` 含全部注册表 op 且
+  与 `ops::all()` 一一对应。
+- 集成 `crates/preferz/tests/mcp.rs`：新 op 经 `tools/call` 端到端（至少 `rotate`/`crop`/`z_order`）。
+
+## 8. 回归测试锚点
 
 - 单测（core）：`preferz-core/src/rpc/mcp.rs` tests（版本协商、通知静默、ping 分栈、
   discover、`-32022` 及 `error.data`、现代 `_meta` 校验、`precheck_classifies_requests`、
