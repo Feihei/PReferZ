@@ -140,7 +140,7 @@ impl Scene {
     /// 旧存档 / 历史版本可能把一条线写成 `target`（吸附候选曾包含线类）。这类
     /// 脏绑定一律按「无绑定」处理：线类 `base_size()` 是两点包围盒、anchor 又
     /// 可能落在派生路由之外，用它解析 heading / elbow 取向会得到 90° 翻转。
-    fn binding_target(&self, id: &ItemId) -> Option<&Item> {
+    pub(crate) fn binding_target(&self, id: &ItemId) -> Option<&Item> {
         self.get_item(id)
             .filter(|it| snap::is_bindable(it) && !self.is_bound_text(it))
     }

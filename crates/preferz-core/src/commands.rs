@@ -153,6 +153,9 @@ pub struct EditShapePoints {
     /// 与绑定同理由 UI 预览直改、随点集同占一条 undo——否则 undo 还原端点后
     /// 残留新取向，路由与拖拽前不一致（视觉跳变）。
     axis_change: Option<(Option<ElbowAxis>, Option<ElbowAxis>)>,
+    /// 交互预览路径默认 `true`（UI 已直改 item，push 跳过首次 redo）；RPC 规划路径
+    /// 用 [`Self::with_preview_applied`] 传 `false` 让 push 正常应用新快照。
+    preview_already_applied: bool,
 }
 
 impl EditShapePoints {
@@ -168,7 +171,14 @@ impl EditShapePoints {
             old_closed: None,
             new_closed: None,
             axis_change: None,
+            preview_already_applied: true,
         }
+    }
+
+    /// 声明首次 redo 是否可跳过（默认 `true` 对应 GUI 预览直改；RPC `update` 传 `false`）。
+    pub fn with_preview_applied(mut self, applied: bool) -> Self {
+        self.preview_already_applied = applied;
+        self
     }
 
     /// 记录端点绑定变更（plan #5 吸附）。`*_old` / `*_new` 为 `Some(binding)` 或
@@ -263,7 +273,7 @@ impl Command for EditShapePoints {
     }
 
     fn skip_first_redo(&self) -> bool {
-        true
+        self.preview_already_applied
     }
 }
 
@@ -1275,6 +1285,80 @@ impl Command for SetFrameName {
         let items = std::mem::take(&mut self.items);
         Self::apply(scene, &items, false);
         self.items = items;
+    }
+}
+
+// ─────────────────────────── Set shape label / text container（V4） ───────────────────────────
+
+/// 批量设置 Shape 边标签（仅 Polyline / Elbow 由调用方 `props::plan` 保证）。
+pub struct SetShapeLabel {
+    items: Vec<(ItemId, Option<String>, Option<String>)>,
+}
+
+impl SetShapeLabel {
+    pub fn new(item_id: ItemId, old: Option<String>, new: Option<String>) -> Self {
+        Self {
+            items: vec![(item_id, old, new)],
+        }
+    }
+
+    pub fn new_batch(items: Vec<(ItemId, Option<String>, Option<String>)>) -> Self {
+        Self { items }
+    }
+
+    fn apply(scene: &mut Scene, items: &[(ItemId, Option<String>, Option<String>)], new: bool) {
+        for (id, old, new_label) in items {
+            let value = if new { new_label } else { old };
+            if let Some(item) = scene.get_item_mut(id) {
+                item.set_label(value.clone());
+            }
+        }
+    }
+}
+
+impl Command for SetShapeLabel {
+    fn redo(&mut self, scene: &mut Scene) {
+        Self::apply(scene, &self.items, true);
+    }
+
+    fn undo(&mut self, scene: &mut Scene) {
+        Self::apply(scene, &self.items, false);
+    }
+}
+
+/// 批量设置 Text 的 `container_id`（绑定到容器 / 解绑为自由文本，V4）。
+pub struct SetTextContainer {
+    items: Vec<(ItemId, Option<ItemId>, Option<ItemId>)>,
+}
+
+impl SetTextContainer {
+    pub fn new(item_id: ItemId, old: Option<ItemId>, new: Option<ItemId>) -> Self {
+        Self {
+            items: vec![(item_id, old, new)],
+        }
+    }
+
+    pub fn new_batch(items: Vec<(ItemId, Option<ItemId>, Option<ItemId>)>) -> Self {
+        Self { items }
+    }
+
+    fn apply(scene: &mut Scene, items: &[(ItemId, Option<ItemId>, Option<ItemId>)], new: bool) {
+        for (id, old, new_cid) in items {
+            let value = if new { *new_cid } else { *old };
+            if let Some(item) = scene.get_item_mut(id) {
+                item.set_container_id(value);
+            }
+        }
+    }
+}
+
+impl Command for SetTextContainer {
+    fn redo(&mut self, scene: &mut Scene) {
+        Self::apply(scene, &self.items, true);
+    }
+
+    fn undo(&mut self, scene: &mut Scene) {
+        Self::apply(scene, &self.items, false);
     }
 }
 

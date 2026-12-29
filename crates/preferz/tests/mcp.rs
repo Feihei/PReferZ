@@ -1657,3 +1657,119 @@ fn clipboard_and_select_modes_end_to_end() {
     let _ = p.child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// V4：`update` 的 `label` / `start_binding` / `end_binding` / `container_id` 端到端与绑定跟随。
+#[test]
+fn v4_binding_fields_end_to_end() {
+    let mut p = McpProc::spawn(&["--mcp"]);
+    p.send(&rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    ));
+    assert_eq!(p.read()["result"]["protocolVersion"], "2025-06-18");
+    p.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    p.send(&rpc(2, "tools/list", json!({})));
+    let tools = p.read()["result"]["tools"].as_array().unwrap().clone();
+    let upd = tools.iter().find(|t| t["name"] == "update").unwrap();
+    for k in ["label", "start_binding", "end_binding", "container_id"] {
+        assert!(
+            upd["inputSchema"]["properties"].get(k).is_some(),
+            "update schema 缺少 {k}"
+        );
+    }
+
+    let (_, a) = tool_call(
+        &mut p,
+        3,
+        "add_shape",
+        json!({"shape": "rect", "x": 0, "y": 0, "w": 100, "h": 60}),
+    );
+    let aid = a["id"].as_str().unwrap().to_string();
+    let (_, b) = tool_call(
+        &mut p,
+        4,
+        "add_shape",
+        json!({"shape": "rect", "x": 300, "y": 0, "w": 100, "h": 60}),
+    );
+    let bid = b["id"].as_str().unwrap().to_string();
+    let (e, l) = tool_call(
+        &mut p,
+        5,
+        "add_line",
+        json!({"points": [[150, 30], [220, 30]]}),
+    );
+    assert!(!e, "{l}");
+    let lid = l["id"].as_str().unwrap().to_string();
+
+    let (e, r) = tool_call(
+        &mut p,
+        6,
+        "update",
+        json!({
+            "ids": [lid],
+            "start_binding": aid,
+            "end_binding": {"target": bid, "anchor": [0, 30]},
+            "label": "flow"
+        }),
+    );
+    assert!(!e && r["changed"] == true, "{r}");
+    let (_, listed) = tool_call(&mut p, 7, "list", json!({"ids": [lid]}));
+    let summary = &listed["items"][0];
+    assert_eq!(summary["label"], "flow");
+    assert_eq!(summary["start_binding"]["target"], aid);
+    assert_eq!(summary["end_binding"]["anchor"], json!([0.0, 30.0]));
+
+    // 移动目标 A 后连线仍保留绑定
+    let (e, _) = tool_call(&mut p, 8, "update", json!({"ids": [aid], "x": 40}));
+    assert!(!e);
+    let (_, full_a) = tool_call(&mut p, 9, "list", json!({"ids": [lid], "full": true}));
+    assert_eq!(
+        full_a["items"][0]["kind"]["Shape"]["start_binding"]["target"],
+        aid
+    );
+
+    // 容器文字绑定 → undo → 解绑
+    let (_, t) = tool_call(&mut p, 10, "add_text", json!({"text": "in box"}));
+    let tid = t["id"].as_str().unwrap().to_string();
+    let (e, _) = tool_call(
+        &mut p,
+        11,
+        "update",
+        json!({"ids": [tid], "container_id": bid}),
+    );
+    assert!(!e);
+    let (_, lt) = tool_call(&mut p, 12, "list", json!({"ids": [tid]}));
+    assert_eq!(lt["items"][0]["container"], bid);
+
+    let (e, _) = tool_call(&mut p, 13, "undo", json!({}));
+    assert!(!e);
+    let (_, lt) = tool_call(&mut p, 14, "list", json!({"ids": [tid]}));
+    assert!(
+        lt["items"][0].get("container").is_none(),
+        "undo 解绑容器文字: {lt}"
+    );
+
+    let (e, _) = tool_call(
+        &mut p,
+        15,
+        "update",
+        json!({"ids": [tid], "container_id": bid}),
+    );
+    assert!(!e);
+    let (e, _) = tool_call(
+        &mut p,
+        16,
+        "update",
+        json!({"ids": [tid], "container_id": null}),
+    );
+    assert!(!e);
+    let (e, _) = tool_call(&mut p, 17, "update", json!({"ids": [lid], "label": ""}));
+    assert!(!e);
+    let (_, listed) = tool_call(&mut p, 18, "list", json!({"ids": [lid]}));
+    assert!(listed["items"][0].get("label").is_none());
+
+    p.close_stdin();
+    let _ = p.child.wait();
+}

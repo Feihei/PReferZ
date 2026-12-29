@@ -820,6 +820,23 @@ impl Item {
         self
     }
 
+    /// 设置线性对象的边标签（`None` 或空串清除；非 Shape 无副作用）。
+    pub fn set_label(&mut self, label: Option<String>) {
+        if let ItemKind::Shape { label: l, .. } = &mut self.kind {
+            *l = label.filter(|s| !s.is_empty());
+        }
+    }
+
+    /// 设置文本绑定的容器 id（仅 Text 生效；`None` 解绑为自由文本）。
+    pub fn set_container_id(&mut self, container_id: Option<ItemId>) {
+        if let ItemKind::Text {
+            container_id: c, ..
+        } = &mut self.kind
+        {
+            *c = container_id;
+        }
+    }
+
     /// 线性对象的边标签（非 Shape / 无标签返回 `None`）。
     pub fn label(&self) -> Option<&str> {
         match &self.kind {

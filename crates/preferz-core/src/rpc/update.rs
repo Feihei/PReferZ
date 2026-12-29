@@ -1571,4 +1571,385 @@ mod tests {
         };
         assert_eq!(*base_size, (300.0, 100.0));
     }
+
+    fn add_text_item(doc: &mut TestDoc, text: &str) -> ItemId {
+        let r = dispatch(doc, &json!({"cmd": "add_text", "text": text}));
+        assert_eq!(r["ok"], true, "{r}");
+        id_from(&r)
+    }
+
+    fn add_line_item(doc: &mut TestDoc, a: (f32, f32), b: (f32, f32)) -> ItemId {
+        let r = dispatch(
+            doc,
+            &json!({"cmd": "add_line", "points": [[a.0, a.1], [b.0, b.1]]}),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        id_from(&r)
+    }
+
+    fn move_to(doc: &mut TestDoc, id: ItemId, x: f32, y: f32) {
+        let r = dispatch(
+            doc,
+            &json!({"cmd": "update", "ids": [id.to_string()], "x": x, "y": y}),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+    }
+
+    fn canvas_endpoints(doc: &TestDoc, id: ItemId) -> ((f32, f32), (f32, f32)) {
+        let it = doc.session.scene.get_item(&id).unwrap();
+        let ItemKind::Shape { points, .. } = &it.kind else {
+            panic!("shape")
+        };
+        let s = it.local_point_to_canvas(*points.first().unwrap());
+        let e = it.local_point_to_canvas(*points.last().unwrap());
+        ((s.x, s.y), (e.x, e.y))
+    }
+
+    #[test]
+    fn v4_label_and_container_fields() {
+        use crate::commands::Command;
+
+        let mut doc = TestDoc::new();
+        let r = add_shape(&mut doc, "rectangle", 100.0, 60.0);
+        let r2 = add_shape(&mut doc, "rectangle", 100.0, 60.0);
+        move_to(&mut doc, r2, 400.0, 200.0);
+        let open_poly = add_line_item(&mut doc, (0.0, 0.0), (20.0, 20.0));
+        let line = add_line_item(&mut doc, (0.0, 0.0), (100.0, 0.0));
+
+        // label：设置、摘要回读、空串归一清除、null 清除、非字符串报错、矩形族不适用
+        let r_resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [line.to_string()], "label": "flow A"}),
+        );
+        assert_eq!(r_resp["ok"], true, "{r_resp}");
+        let listed = dispatch(&mut doc, &json!({"cmd": "list", "ids": [line.to_string()]}));
+        assert_eq!(listed["items"][0]["label"], "flow A");
+
+        let r_resp = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [line.to_string()], "label": ""}),
+        );
+        assert_eq!(r_resp["changed"], true);
+        assert_eq!(doc.session.scene.get_item(&line).unwrap().label(), None);
+        let listed = dispatch(&mut doc, &json!({"cmd": "list", "ids": [line.to_string()]}));
+        assert!(listed["items"][0].get("label").is_none());
+
+        dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [line.to_string()], "label": "keep"}),
+        );
+        let undo_before = undo_len(&mut doc);
+        assert_eq!(
+            dispatch(
+                &mut doc,
+                &json!({"cmd": "update", "ids": [line.to_string()], "label": "keep"})
+            )["changed"],
+            false
+        );
+        assert_eq!(undo_len(&mut doc), undo_before, "同值 label 不入 undo");
+        dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [line.to_string()], "label": null}),
+        );
+        assert_eq!(doc.session.scene.get_item(&line).unwrap().label(), None);
+
+        let bad = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [line.to_string()], "label": 42}),
+        );
+        assert_eq!(bad["ok"], false);
+        assert!(bad["error"]
+            .as_str()
+            .unwrap()
+            .contains("field 'label' must be a string or null"));
+        let rect_label = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [r.to_string()], "label": "no"}),
+        );
+        assert_eq!(rect_label["ok"], false);
+        assert!(rect_label["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not apply"));
+
+        // container_id：绑定矩形 → 改绑另一容器 → 一条 undo 回滚 → 解绑
+        let t = add_text_item(&mut doc, "inside");
+        let before_cid_undo = undo_len(&mut doc);
+        let c1 = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [t.to_string()], "container_id": r.to_string()}),
+        );
+        assert_eq!(c1["ok"], true, "{c1}");
+        assert_eq!(c1["updated"], 1);
+        assert_eq!(undo_len(&mut doc), before_cid_undo + 1);
+        assert_eq!(doc.session.scene.texts_bound_to(r), vec![t]);
+        let listed = dispatch(&mut doc, &json!({"cmd": "list", "ids": [t.to_string()]}));
+        assert_eq!(listed["items"][0]["container"], r.to_string());
+
+        let c2 = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [t.to_string()], "container_id": r2.to_string()}),
+        );
+        assert_eq!(c2["ok"], true);
+        assert!(dispatch(&mut doc, &json!({"cmd": "undo"}))["performed"] == true);
+        assert_eq!(
+            doc.session.scene.texts_bound_to(r),
+            vec![t],
+            "undo 恢复旧容器"
+        );
+        assert!(dispatch(&mut doc, &json!({"cmd": "redo"}))["performed"] == true);
+        assert_eq!(
+            doc.session.scene.texts_bound_to(r2),
+            vec![t],
+            "redo 恢复新容器"
+        );
+
+        // 不合法容器 / 参数全部原子失败（不改 container_id、不入 undo）
+        let undo_before = undo_len(&mut doc);
+        let bad_cases = [
+            json!({"cmd": "update", "ids": [t.to_string()], "container_id": open_poly.to_string()}),
+            json!({"cmd": "update", "ids": [t.to_string()], "container_id": line.to_string()}),
+            json!({"cmd": "update", "ids": [t.to_string()], "container_id": ItemId::new_v4().to_string()}),
+            json!({"cmd": "update", "ids": [t.to_string()], "container_id": "not-uuid"}),
+            json!({"cmd": "update", "ids": [t.to_string()], "container_id": 123}),
+        ];
+        for req in bad_cases {
+            let r_err = dispatch(&mut doc, &req);
+            assert_eq!(r_err["ok"], false, "{req}: {r_err}");
+            if req["container_id"] == line.to_string()
+                || req["container_id"] == open_poly.to_string()
+            {
+                assert!(
+                    r_err["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("cannot host text"),
+                    "{r_err}"
+                );
+            }
+            assert_eq!(undo_len(&mut doc), undo_before);
+            assert_eq!(text_cid(&doc, t), Some(r2), "失败不改容器");
+        }
+        let wrong_kind = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [r.to_string()], "container_id": r2.to_string()}),
+        );
+        assert_eq!(wrong_kind["ok"], false);
+        assert!(wrong_kind["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not apply"));
+
+        let unbind = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [t.to_string()], "container_id": null}),
+        );
+        assert_eq!(unbind["ok"], true);
+        assert_eq!(text_cid(&doc, t), None);
+
+        // Elbow 也支持 label
+        let mut el = doc.session.scene.get_item(&line).unwrap().clone();
+        if let ItemKind::Shape { shape_type, .. } = &mut el.kind {
+            *shape_type = ShapeType::Elbow;
+        }
+        let el_id = push_item(&mut doc, el);
+        let er = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [el_id.to_string()], "label": "elbow"}),
+        );
+        assert_eq!(er["ok"], true, "{er}");
+        assert_eq!(
+            doc.session.scene.get_item(&el_id).unwrap().label(),
+            Some("elbow")
+        );
+
+        // EditShapePoints 默认保持 GUI skip_first_redo=true，with_preview_applied(false) 可覆盖
+        use crate::commands::EditShapePoints;
+        assert!(EditShapePoints::new(line, vec![], vec![]).skip_first_redo());
+        assert!(!EditShapePoints::new(line, vec![], vec![])
+            .with_preview_applied(false)
+            .skip_first_redo());
+    }
+
+    #[test]
+    fn v4_endpoint_bindings_anchor_and_undo() {
+        let mut doc = TestDoc::new();
+        let r1 = add_shape(&mut doc, "rectangle", 100.0, 60.0);
+        let r2 = add_shape(&mut doc, "rectangle", 100.0, 60.0);
+        move_to(&mut doc, r1, 200.0, 100.0); // 200..300, 100..160
+        move_to(&mut doc, r2, 500.0, 100.0); // 500..600, 100..160
+        let line = add_line_item(&mut doc, (20.0, 130.0), (120.0, 130.0));
+        let free_t = add_text_item(&mut doc, "free label target");
+
+        // 1) UUID 简写自动最近轮廓锚点（线左端远离 r1 左侧 → 落在 x=200 左边上）
+        let undo_before = undo_len(&mut doc);
+        let r = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update", "ids": [line.to_string()], "start_binding": r1.to_string()
+            }),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["changed"], true);
+        assert_eq!(undo_len(&mut doc), undo_before + 1);
+        let (s1, e1) = canvas_endpoints(&doc, line);
+        assert!(
+            approx(s1.0, 200.0) && s1.1 >= 100.0 && s1.1 <= 160.0,
+            "自动锚点落在左轮廓: {s1:?}"
+        );
+        assert!(
+            approx(e1.0, 120.0) && approx(e1.1, 130.0),
+            "起点绑定不应移动终点: {e1:?}"
+        );
+        let b_s = doc
+            .session
+            .scene
+            .get_item(&line)
+            .unwrap()
+            .start_binding()
+            .unwrap();
+        assert_eq!(b_s.target, r1);
+        assert!(b_s.anchor.is_some(), "自动锚点固化为局部 Some");
+
+        // 2) 显式 anchor [0, 30] 在 r2 左边缘中点 → 画布 (500, 130)
+        let r = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update", "ids": [line.to_string()],
+                "end_binding": {"target": r2.to_string(), "anchor": [0.0, 30.0]}
+            }),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        let (_, e2) = canvas_endpoints(&doc, line);
+        assert!(
+            approx(e2.0, 500.0) && approx(e2.1, 130.0),
+            "显式锚点端点: {e2:?}"
+        );
+        let listed = dispatch(&mut doc, &json!({"cmd": "list", "ids": [line.to_string()]}));
+        assert_eq!(listed["items"][0]["end_binding"]["target"], r2.to_string());
+        assert_eq!(
+            listed["items"][0]["start_binding"]["target"],
+            r1.to_string()
+        );
+
+        // 3) 目标矩形移动后已绑定端点跟随锚点
+        move_to(&mut doc, r1, 350.0, 100.0);
+        let (s3, _) = canvas_endpoints(&doc, line);
+        assert!(approx(s3.0, 350.0), "目标移动后锚点跟随: {s3:?}");
+
+        // 4) 自由 Text 可作绑定目标；绑定后的容器文字不可作绑定目标
+        let r = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update", "ids": [line.to_string()], "end_binding": free_t.to_string()
+            }),
+        );
+        assert_eq!(r["ok"], true, "自由文本可作目标: {r}");
+        let bound_txt = add_text_item(&mut doc, "bound");
+        dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [bound_txt.to_string()], "container_id": r2.to_string()}),
+        );
+        let bad_bound = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update", "ids": [line.to_string()], "end_binding": bound_txt.to_string()
+            }),
+        );
+        assert_eq!(bad_bound["ok"], false);
+        assert!(bad_bound["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a valid binding target"));
+
+        // 5) 同时设置两端 + label 合成一条 undo；undo 精确还原旧 points/绑定/标签，redo 恢复
+        let line_before = doc.session.scene.get_item(&line).unwrap().clone();
+        let undo_before = undo_len(&mut doc);
+        let r = dispatch(
+            &mut doc,
+            &json!({
+                "cmd": "update", "ids": [line.to_string()],
+                "start_binding": {"target": r1.to_string(), "anchor": [100.0, 0.0]},
+                "end_binding": {"target": r2.to_string(), "anchor": [0.0, 60.0]},
+                "label": "connected"
+            }),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(undo_len(&mut doc), undo_before + 1);
+        assert_eq!(
+            doc.session.scene.get_item(&line).unwrap().label(),
+            Some("connected")
+        );
+        let (s_c, e_c) = canvas_endpoints(&doc, line);
+        assert!(approx(s_c.0, 450.0) && approx(s_c.1, 100.0), "{s_c:?}");
+        assert!(approx(e_c.0, 500.0) && approx(e_c.1, 160.0), "{e_c:?}");
+
+        assert!(dispatch(&mut doc, &json!({"cmd": "undo"}))["performed"] == true);
+        let after_undo = doc.session.scene.get_item(&line).unwrap().clone();
+        assert!(
+            shape_pts_eq(&after_undo, &line_before),
+            "一条 undo 还原全部 points"
+        );
+        assert_eq!(after_undo.start_binding(), line_before.start_binding());
+        assert_eq!(after_undo.end_binding(), line_before.end_binding());
+        assert_eq!(after_undo.label(), line_before.label());
+
+        assert!(dispatch(&mut doc, &json!({"cmd": "redo"}))["performed"] == true);
+        let after_redo = doc.session.scene.get_item(&line).unwrap();
+        assert_eq!(after_redo.label(), Some("connected"));
+        let (s_re, _) = canvas_endpoints(&doc, line);
+        assert!(approx(s_re.0, 450.0) && approx(s_re.1, 100.0));
+
+        // 6) null 解绑：端点位置保持原地
+        let (s_pre_unbind, _) = canvas_endpoints(&doc, line);
+        let r = dispatch(
+            &mut doc,
+            &json!({"cmd": "update", "ids": [line.to_string()], "start_binding": null}),
+        );
+        assert_eq!(r["ok"], true);
+        assert_eq!(
+            doc.session.scene.get_item(&line).unwrap().start_binding(),
+            None
+        );
+        let (s_post_unbind, _) = canvas_endpoints(&doc, line);
+        assert!(approx(s_pre_unbind.0, s_post_unbind.0) && approx(s_pre_unbind.1, s_post_unbind.1));
+
+        // 7) 参数/目标错误全部原子失败
+        let cur = doc.session.scene.get_item(&line).unwrap().clone();
+        let undo_before = undo_len(&mut doc);
+        let bad_reqs = [
+            json!({"cmd": "update", "ids": [line.to_string()], "start_binding": line.to_string()}), // 绑定线类（含自绑定）非法
+            json!({"cmd": "update", "ids": [line.to_string()], "end_binding": ItemId::new_v4().to_string()}),
+            json!({"cmd": "update", "ids": [line.to_string()], "start_binding": 123}),
+            json!({"cmd": "update", "ids": [line.to_string()], "start_binding": {"target": "bad"}}),
+            json!({"cmd": "update", "ids": [line.to_string()], "start_binding": {"target": r2.to_string(), "anchor": [1.0]}}),
+            json!({"cmd": "update", "ids": [line.to_string()], "start_binding": {"target": r2.to_string(), "extra": 1}}),
+            json!({"cmd": "update", "ids": [line.to_string()], "start_binding": {"anchor": [0, 0]}}),
+        ];
+        for req in bad_reqs {
+            let r_err = dispatch(&mut doc, &req);
+            assert_eq!(r_err["ok"], false, "{req}: {r_err}");
+            assert_eq!(undo_len(&mut doc), undo_before);
+            let now = doc.session.scene.get_item(&line).unwrap();
+            assert!(
+                shape_pts_eq(now, &cur)
+                    && now.start_binding() == cur.start_binding()
+                    && now.end_binding() == cur.end_binding()
+            );
+        }
+    }
+
+    fn text_cid(doc: &TestDoc, id: ItemId) -> Option<ItemId> {
+        match &doc.session.scene.get_item(&id).unwrap().kind {
+            ItemKind::Text { container_id, .. } => *container_id,
+            _ => None,
+        }
+    }
+
+    fn shape_pts_eq(a: &Item, b: &Item) -> bool {
+        match (&a.kind, &b.kind) {
+            (ItemKind::Shape { points: pa, .. }, ItemKind::Shape { points: pb, .. }) => pa == pb,
+            _ => false,
+        }
+    }
 }

@@ -17,13 +17,13 @@ use std::sync::LazyLock;
 use serde_json::{json, Value};
 
 use crate::commands::{
-    ArrowHeads, ChartState, Command, CropItems, EditTextContent, FillState, FrameGeom,
-    FreedrawStyle, ReorderItems, ReorderRelative, SetArrowHeads, SetChart, SetClosed, SetCurveType,
-    SetFrameFollowGlobal, SetFrameName, SetFrameNumber, SetFrameSize, SetFreedrawStyle, SetGroup,
-    SetLink, SetPixmapStyle, SetRoundness, SetShapeFill, SetSloppiness, SetStrokeStyle,
-    SetTextStyle, TransformItem,
+    ArrowHeads, ChartState, Command, CropItems, EditShapePoints, EditTextContent, FillState,
+    FrameGeom, FreedrawStyle, ReorderItems, ReorderRelative, SetArrowHeads, SetChart, SetClosed,
+    SetCurveType, SetFrameFollowGlobal, SetFrameName, SetFrameNumber, SetFrameSize,
+    SetFreedrawStyle, SetGroup, SetLink, SetPixmapStyle, SetRoundness, SetShapeFill, SetShapeLabel,
+    SetSloppiness, SetStrokeStyle, SetTextContainer, SetTextStyle, TransformItem,
 };
-use crate::item::{sanitize_link, ChartType, CropRect, Item, ItemId, ItemKind};
+use crate::item::{sanitize_link, ChartType, CropRect, EndpointBinding, Item, ItemId, ItemKind};
 use crate::scene::Scene;
 use crate::shape::{
     ArrowHeadStyle, CurveType, DashStyle, FillStyle, FontFamily, PixmapStyle, ShapeType,
@@ -388,9 +388,62 @@ pub fn field_specs() -> &'static [FieldSpec] {
                     "description": "Frame effective height in canvas px (top-left anchored, keeps the unrotated box top-left; base_size is written and scale reset to 1; turns off follow-global-ratio)"
                 }),
             },
+            FieldSpec {
+                name: "label",
+                schema: json!({
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "description": "Edge label on a linear connector (Polyline/Elbow line or arrow); rendered at the segment midpoint and follows routing. String sets it (empty string clears), null clears. Rectangle/Ellipse/Diamond do not support labels."
+                }),
+            },
+            FieldSpec {
+                name: "start_binding",
+                schema: binding_field_schema("start"),
+            },
+            FieldSpec {
+                name: "end_binding",
+                schema: binding_field_schema("end"),
+            },
+            FieldSpec {
+                name: "container_id",
+                schema: json!({
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "description": "Bind this Text item into a closed-shape container (its item UUID: Rectangle, Ellipse, Diamond or closed Polyline), or null to unbind into a free text at its current transform position. Text lays out inside the container bounds; style fields are unchanged."
+                }),
+            },
         ]
     });
     &SPECS
+}
+
+fn binding_field_schema(side: &str) -> Value {
+    json!({
+        "anyOf": [
+            {"type": "null"},
+            {"type": "string"},
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "target": {"type": "string"},
+                    "anchor": {
+                        "anyOf": [
+                            {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                            {"type": "null"}
+                        ]
+                    }
+                },
+                "required": ["target"]
+            }
+        ],
+        "description": format!(
+            "Bind the {side} endpoint to a target item. Value: null (unbind, endpoint stays in place), \
+    a target item UUID string (auto anchor = nearest outline point to the other endpoint), or an object \
+    {{\"target\": \"<uuid>\", \"anchor\"?: [x, y]}} where anchor is in target local coordinates (Item::local_to_canvas \
+    space, e.g. [100, 30] for the right edge of an unscaled 100x60 shape; omit or null anchor for automatic nearest \
+    outline point). Target must be bindable: Rectangle/Ellipse/Diamond, Pixmap, Frame, Chart or unbound free Text. \
+    Applies to Polyline (including line/arrow) and Elbow only."
+        )
+    })
 }
 
 /// 报错提示用：逗号分隔的受支持字段名列表。
@@ -526,6 +579,19 @@ pub struct PropPatch {
     chart_type: Option<ChartType>,
     labels: Option<Vec<String>>,
     values: Option<Vec<f32>>,
+    /// 外层 Some 表示出现；内层 None = null 或空串（清除边标签）。
+    label: Option<Option<String>>,
+    /// 外层 Some 表示出现；内层 None = null（解绑端点）。
+    start_binding: Option<Option<EndpointBindingInput>>,
+    end_binding: Option<Option<EndpointBindingInput>>,
+    /// 外层 Some 表示出现；内层 None = null（解绑为自由文本）。
+    container_id: Option<Option<ItemId>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct EndpointBindingInput {
+    target: ItemId,
+    anchor: Option<(f32, f32)>,
 }
 
 impl PropPatch {
@@ -833,7 +899,81 @@ impl PropPatch {
             }
             f.values = Some(values);
         }
+        if let Some(v) = req.get("label") {
+            f.present.push("label");
+            f.label = Some(match v {
+                Value::Null => None,
+                Value::String(s) if s.is_empty() => None,
+                Value::String(s) => Some(s.clone()),
+                _ => return Err("field 'label' must be a string or null".to_string()),
+            });
+        }
+        if let Some(v) = req.get("start_binding") {
+            f.present.push("start_binding");
+            f.start_binding = Some(parse_binding_input(v, "start_binding")?);
+        }
+        if let Some(v) = req.get("end_binding") {
+            f.present.push("end_binding");
+            f.end_binding = Some(parse_binding_input(v, "end_binding")?);
+        }
+        if let Some(v) = req.get("container_id") {
+            f.present.push("container_id");
+            f.container_id = Some(match v {
+                Value::Null => None,
+                Value::String(s) => Some(parse_item_uuid(s, "container_id")?),
+                _ => {
+                    return Err(
+                        "field 'container_id' must be an item UUID string or null".to_string()
+                    )
+                }
+            });
+        }
         Ok(f)
+    }
+}
+
+fn parse_item_uuid(s: &str, key: &str) -> Result<ItemId, String> {
+    ItemId::parse_str(s.trim()).map_err(|_| format!("field '{key}' has invalid UUID '{s}'"))
+}
+
+fn parse_binding_input(v: &Value, key: &str) -> Result<Option<EndpointBindingInput>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(EndpointBindingInput {
+            target: parse_item_uuid(s, key)?,
+            anchor: None,
+        })),
+        Value::Object(obj) => {
+            for k in obj.keys() {
+                if k != "target" && k != "anchor" {
+                    return Err(format!(
+                        "field '{key}' binding object only accepts 'target' and 'anchor' (unknown key '{k}')"
+                    ));
+                }
+            }
+            let target_str = obj
+                .get("target")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("field '{key}' requires a string 'target' UUID"))?;
+            let target = parse_item_uuid(target_str, key)?;
+            let anchor = match obj.get("anchor") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(arr)) if arr.len() == 2 => {
+                    let x = parse_number(&arr[0], "anchor")?;
+                    let y = parse_number(&arr[1], "anchor")?;
+                    Some((x, y))
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "field '{key}'.anchor must be a [x, y] array of two finite numbers or null"
+                    ))
+                }
+            };
+            Ok(Some(EndpointBindingInput { target, anchor }))
+        }
+        _ => Err(format!(
+            "field '{key}' must be null, a target UUID string, or {{\"target\": uuid, \"anchor\"?: [x, y]}}"
+        )),
     }
 }
 
@@ -1618,6 +1758,112 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
         }
     }
 
+    // V4：边标签、端点绑定、文本容器绑定。端点在局部 sim 上按先起点后终点依次解析，
+    // 任一目标/参数错误直接 Err，真实场景与 undo 完全不变。
+    let mut shape_labels: Vec<(ItemId, Option<String>, Option<String>)> = Vec::new();
+    let mut text_containers: Vec<(ItemId, Option<ItemId>, Option<ItemId>)> = Vec::new();
+    let mut v4_endpoint_cmds: Vec<Box<dyn Command>> = Vec::new();
+
+    if patch.label.is_some() || patch.start_binding.is_some() || patch.end_binding.is_some() {
+        let mut sim = if patch.start_binding.is_some() || patch.end_binding.is_some() {
+            Some(scene.clone())
+        } else {
+            None
+        };
+        for &id in targets {
+            let Some(item) = scene.get_item(&id) else {
+                continue;
+            };
+            if !matches!(
+                &item.kind,
+                ItemKind::Shape {
+                    shape_type: ShapeType::Polyline | ShapeType::Elbow,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            if let Some(new_label) = &patch.label {
+                supported.insert("label");
+                let old_label = item.label().map(str::to_string);
+                if *new_label != old_label {
+                    shape_labels.push((id, old_label, new_label.clone()));
+                    changed_ids.insert(id);
+                }
+            }
+            if (patch.start_binding.is_some() || patch.end_binding.is_some())
+                && matches!(&item.kind, ItemKind::Shape { points, .. } if points.len() >= 2)
+            {
+                let sim = sim.as_mut().expect("sim built when bindings present");
+                if let Some(sb) = &patch.start_binding {
+                    supported.insert("start_binding");
+                    let cur = sim.get_item(&id).and_then(Item::start_binding);
+                    let resolved = resolve_binding_input(sim, sb, id, true)?;
+                    if resolved != cur {
+                        apply_endpoint_on_sim(sim, id, true, resolved)?;
+                    }
+                }
+                if let Some(eb) = &patch.end_binding {
+                    supported.insert("end_binding");
+                    let cur = sim.get_item(&id).and_then(Item::end_binding);
+                    let resolved = resolve_binding_input(sim, eb, id, false)?;
+                    if resolved != cur {
+                        apply_endpoint_on_sim(sim, id, false, resolved)?;
+                    }
+                }
+                let new_item = sim.get_item(&id).expect("line in sim");
+                let old_pts = shape_points(item);
+                let new_pts = shape_points(new_item);
+                let old_s = item.start_binding();
+                let new_s = new_item.start_binding();
+                let old_e = item.end_binding();
+                let new_e = new_item.end_binding();
+                let old_axis = item_elbow_axis(item);
+                let new_axis = item_elbow_axis(new_item);
+                if new_pts != old_pts || new_s != old_s || new_e != old_e || new_axis != old_axis {
+                    v4_endpoint_cmds.push(Box::new(
+                        EditShapePoints::new(id, old_pts, new_pts)
+                            .with_binding_change(old_s, new_s, old_e, new_e)
+                            .with_elbow_axis_change(old_axis, new_axis)
+                            .with_preview_applied(false),
+                    ));
+                    changed_ids.insert(id);
+                }
+            }
+        }
+    }
+
+    if let Some(cid_opt) = &patch.container_id {
+        for &id in targets {
+            let Some(item) = scene.get_item(&id) else {
+                continue;
+            };
+            let ItemKind::Text {
+                container_id: old_cid,
+                ..
+            } = &item.kind
+            else {
+                continue;
+            };
+            supported.insert("container_id");
+            let new_cid = *cid_opt;
+            if let Some(tid) = new_cid {
+                let target = scene
+                    .get_item(&tid)
+                    .ok_or_else(|| format!("no item with id {tid}"))?;
+                if !target.shape_can_host_text() {
+                    return Err(format!(
+                        "container_id target {tid} cannot host text (must be Rectangle/Ellipse/Diamond or a closed Polyline)"
+                    ));
+                }
+            }
+            if *old_cid != new_cid {
+                text_containers.push((id, *old_cid, new_cid));
+                changed_ids.insert(id);
+            }
+        }
+    }
+
     if patch.group.is_some() {
         supported.insert("group");
     }
@@ -1664,7 +1910,9 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
         upsert_text_style(&mut text_styles, tid, old_style, new_style);
     }
 
-    let mut cmds: Vec<Box<dyn Command>> = Vec::new();
+    // V4 端点命令排在 transforms 之前：若同请求移动了绑定目标，后续 TransformItem 的
+    // `apply_transform` 会调 `resolve_bindings` 把已绑定端点按锚点推到目标新位置。
+    let mut cmds: Vec<Box<dyn Command>> = v4_endpoint_cmds;
     for (id, old_content, new_content) in text_contents {
         cmds.push(Box::new(EditTextContent::new(id, old_content, new_content)));
     }
@@ -1726,6 +1974,12 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
     if !links.is_empty() {
         cmds.push(Box::new(SetLink::new_batch(links)));
     }
+    if !shape_labels.is_empty() {
+        cmds.push(Box::new(SetShapeLabel::new_batch(shape_labels)));
+    }
+    if !text_containers.is_empty() {
+        cmds.push(Box::new(SetTextContainer::new_batch(text_containers)));
+    }
     if let Some(z) = patch.z_order {
         if let Some(cmd) = plan_z_order(scene, &z_ids, z) {
             cmds.push(cmd);
@@ -1743,6 +1997,136 @@ pub fn plan(scene: &Scene, targets: &[ItemId], patch: &PropPatch) -> Result<Plan
         commands: cmds,
         changed_ids,
     })
+}
+
+fn shape_points(item: &Item) -> Vec<(f32, f32)> {
+    match &item.kind {
+        ItemKind::Shape { points, .. } => points.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn item_elbow_axis(item: &Item) -> Option<crate::shape::ElbowAxis> {
+    match &item.kind {
+        ItemKind::Shape { elbow_axis, .. } => *elbow_axis,
+        _ => None,
+    }
+}
+
+/// 把解析后的绑定输入（UUID/对象 → `BindingInput`）换算为落绑的 `EndpointBinding`：
+/// 未给 `anchor` 时以线另一端当前画布位置求最近轮廓点，并固化为目标局部锚点 `Some(local)`。
+fn resolve_binding_input(
+    sim: &Scene,
+    input: &Option<EndpointBindingInput>,
+    line_id: ItemId,
+    is_start: bool,
+) -> Result<Option<EndpointBinding>, String> {
+    let Some(inp) = input else {
+        return Ok(None);
+    };
+    if sim.get_item(&inp.target).is_none() {
+        return Err(format!("no item with id {}", inp.target));
+    }
+    let shape = sim.binding_target(&inp.target).ok_or_else(|| {
+        format!(
+            "binding target {} is not a valid binding target (must be Rectangle/Ellipse/Diamond, \
+             Pixmap, Frame, Chart or unbound free Text)",
+            inp.target
+        )
+    })?;
+    if inp.anchor.is_some() {
+        return Ok(Some(EndpointBinding {
+            target: inp.target,
+            anchor: inp.anchor,
+        }));
+    }
+    let line = sim
+        .get_item(&line_id)
+        .ok_or_else(|| format!("no item with id {line_id}"))?;
+    let pts = shape_points(line);
+    let other_idx = if is_start {
+        pts.len().saturating_sub(1)
+    } else {
+        0
+    };
+    let other_local = pts.get(other_idx).copied().unwrap_or((0.0, 0.0));
+    let other_canvas = line.local_point_to_canvas(other_local);
+    let np = crate::snap::nearest_outline_point(shape, other_canvas);
+    Ok(Some(EndpointBinding {
+        target: inp.target,
+        anchor: shape.canvas_to_local_point(np),
+    }))
+}
+
+fn apply_endpoint_on_sim(
+    sim: &mut Scene,
+    line_id: ItemId,
+    is_start: bool,
+    binding: Option<EndpointBinding>,
+) -> Result<(), String> {
+    let line = sim
+        .get_item(&line_id)
+        .ok_or_else(|| format!("no item with id {line_id}"))?;
+    let pts_len = shape_points(line).len();
+    let idx = if is_start {
+        0
+    } else {
+        pts_len.saturating_sub(1)
+    };
+
+    if let Some(b) = &binding {
+        let np = {
+            let shape = sim.binding_target(&b.target).ok_or_else(|| {
+                format!("binding target {} is not a valid binding target", b.target)
+            })?;
+            match b.anchor {
+                Some((ax, ay)) => shape.local_point_to_canvas((ax, ay)),
+                None => {
+                    let pts = shape_points(line);
+                    let other_idx = if is_start {
+                        pts.len().saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    let other_local = pts.get(other_idx).copied().unwrap_or((0.0, 0.0));
+                    let other_c = line.local_point_to_canvas(other_local);
+                    crate::snap::nearest_outline_point(shape, other_c)
+                }
+            }
+        };
+        let local_np = line
+            .canvas_to_local_point(np)
+            .ok_or_else(|| format!("line {line_id} transform cannot be inverted"))?;
+        let next_pts = {
+            let line = sim
+                .get_item_mut(&line_id)
+                .ok_or_else(|| format!("no item with id {line_id}"))?;
+            if let ItemKind::Shape { points, .. } = &mut line.kind {
+                if let Some(p) = points.get_mut(idx) {
+                    *p = local_np;
+                }
+                points.clone()
+            } else {
+                return Err(format!("item {line_id} is not a shape"));
+            }
+        };
+        if let Some(line) = sim.get_item_mut(&line_id) {
+            line.kind.set_line_points(next_pts);
+            if is_start {
+                line.set_start_binding(binding);
+            } else {
+                line.set_end_binding(binding);
+            }
+        }
+    } else if let Some(line) = sim.get_item_mut(&line_id) {
+        if is_start {
+            line.set_start_binding(None);
+        } else {
+            line.set_end_binding(None);
+        }
+    }
+    sim.refresh_elbow_axis(line_id);
+    Ok(())
 }
 
 fn upsert_text_style(
@@ -1793,6 +2177,10 @@ mod tests {
             "name",
             "width",
             "height",
+            "label",
+            "start_binding",
+            "end_binding",
+            "container_id",
         ] {
             assert!(supported_fields().contains(expected), "缺少字段 {expected}");
         }

@@ -284,6 +284,9 @@ fn summarize_item(session: &crate::session::Session, item: &Item) -> Value {
             base_size,
             points,
             closed,
+            label,
+            start_binding,
+            end_binding,
             ..
         } => {
             map.insert("shape".to_string(), json!(format!("{shape_type:?}")));
@@ -291,6 +294,15 @@ fn summarize_item(session: &crate::session::Session, item: &Item) -> Value {
             map.insert("h".to_string(), json!(base_size.1));
             map.insert("points".to_string(), json!(points.len()));
             map.insert("closed".to_string(), json!(closed));
+            if label.as_deref().is_some_and(|s| !s.is_empty()) {
+                map.insert("label".to_string(), json!(label));
+            }
+            if let Some(b) = start_binding {
+                map.insert("start_binding".to_string(), json!(b));
+            }
+            if let Some(b) = end_binding {
+                map.insert("end_binding".to_string(), json!(b));
+            }
         }
         ItemKind::Text {
             content,
