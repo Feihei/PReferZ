@@ -239,7 +239,7 @@ fn new_stack_discover_and_meta_validation() {
     // discover（新栈入口，无需握手）
     p.send(&rpc(1, "server/discover", json!({})));
     let resp = p.read();
-    assert_eq!(resp["result"]["protocolVersions"], json!(["2026-07-28"]));
+    assert_eq!(resp["result"]["supportedVersions"], json!(["2026-07-28"]));
     assert_eq!(resp["result"]["resultType"], "complete");
 
     // 新栈 tools/call（带 _meta 版本）成功

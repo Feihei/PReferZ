@@ -134,9 +134,14 @@ pub fn handle_message(doc: &mut impl RpcDoc, line: &str) -> Option<Value> {
             }
         }
         "server/discover" => Ok(json!({
-            "protocolVersions": [PROTOCOL_VERSION],
+            "supportedVersions": [PROTOCOL_VERSION],
             "capabilities": { "tools": {} },
             "serverInfo": server_info(),
+            "instructions": "Single-document PReferZ canvas. Tools act on the \
+            current document directly (new/open/save manage files; list reads state; \
+            add_* / delete / move / undo / redo mutate through the undo stack).",
+            "ttlMs": 60000,
+            "cacheScope": "private",
             "resultType": "complete",
         })),
         "tools/list" => {
@@ -271,7 +276,7 @@ mod tests {
         .unwrap();
         let result = result_of(&resp);
         assert_eq!(
-            result["protocolVersions"],
+            result["supportedVersions"],
             json!([PROTOCOL_VERSION]),
             "{result}"
         );
