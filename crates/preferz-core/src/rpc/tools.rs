@@ -1,12 +1,12 @@
-//! MCP 工具表：33 个工具的 schema（`tools/list` 返回值）。
+//! MCP 工具表：35 个工具的 schema（`tools/list` 返回值）。
 //!
 //! 设计约定：
 //! - 表按名称**字典序排列**（2026-07-28 spec 要求工具列表确定性排序）；合并手写
 //!   非注册表工具与 `ops` 注册表（S2）后统一排序。
-//! - 注册表工具（`ops::all()` 的 22 个：S2 的 11 个文档操作 + S3 迁移的 6 个创建类 +
-//!   C1 新增的 4 个创建类 + X1 的 `export`）的 `description` / `inputSchema` /
-//!   annotations 直接取自 [`crate::ops::all`]，与 dispatch 查表执行同源；其余 11 个
-//!   工具在此手写。
+//! - 注册表工具（`ops::all()` 的 24 个：S2 的 11 个文档操作 + S3 迁移的 6 个创建类 +
+//!   C1 新增的 4 个创建类 + X1 的 `export` + X2 的 `present` / `viewport`）的
+//!   `description` / `inputSchema` / annotations 直接取自 [`crate::ops::all`]，与
+//!   dispatch 查表执行同源；其余 11 个工具在此手写。
 //! - 工具与 JSONL 命令一一对应：`tools/call` 把 `name` 当 `cmd`、`arguments`
 //!   当请求体直接转投 [`crate::rpc::dispatch`]，两套入口共享同一套语义与
 //!   undo 通道，不另写映射层。
@@ -265,14 +265,14 @@ mod tests {
     }
 
     #[test]
-    fn has_thirty_three_tools_unique_and_sorted() {
+    fn has_thirty_five_tools_unique_and_sorted() {
         assert_eq!(manual_tools().len(), 11);
-        assert_eq!(crate::ops::all().len(), 22);
-        assert_eq!(tools().len(), 33);
+        assert_eq!(crate::ops::all().len(), 24);
+        assert_eq!(tools().len(), 35);
         let mut names: Vec<&str> = tools().iter().map(|t| t.name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 33, "工具名必须唯一");
+        assert_eq!(names.len(), 35, "工具名必须唯一");
     }
 
     /// 注册表 ops 必须逐一出现在工具表里，且 description / schema / annotations 同源。

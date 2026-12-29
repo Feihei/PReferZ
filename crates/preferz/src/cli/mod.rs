@@ -16,7 +16,7 @@
 //! 被占时，写操作返回结构化 `{"ok": false, "code": "document_busy", ...}`。
 //!
 //! MCP 模式：stdio JSON-RPC，双栈协议——新栈 2026-07-28 无状态 spec 与旧栈
-//! （≤2025-11-25 `initialize` 握手）按请求特征分流；33 个工具与 JSONL 命令
+//! （≤2025-11-25 `initialize` 握手）按请求特征分流；35 个工具与 JSONL 命令
 //! 一一对应，共享同一 undo 通道。协议核心在 preferz-core 的 `rpc` 模块，
 //! 代理与 headless 两种模式共享同一套语义。stdout 只走协议帧，日志走 stderr。
 //!
@@ -72,7 +72,8 @@ COMMANDS:
     add_shape, add_text, add_item, add_mermaid, add_chart, add_image,
     add_line, add_polygon, add_elbow, add_freedraw,
     update, move, rotate, scale, flip, crop, normalize, arrange,
-    group, z_order, frame_preset, frame_renumber, export
+    group, z_order, frame_preset, frame_renumber, export,
+    viewport, present
 
 NOTES:
     - list: {\"ids\": [..]} filters, \"full\": true returns full item JSON
@@ -102,6 +103,19 @@ NOTES:
       default 2, 0 < scale <= 8). Needs the GUI renderer, so headless mode
       returns a structured error; run it through the MCP proxy while a GUI
       window is open. See mcp-protocol.md §7.4.
+    - viewport: {\"action\": \"zoom\"|\"center\"|\"fit\"|\"reset\"} controls the
+      canvas view (view state only: no undo step, no document change).
+      \"zoom\" is absolute (1 = 100%, clamped to 0.1-10); \"center\" moves the
+      viewport center to canvas (\"x\", \"y\"); \"fit\" fits content with 90%
+      fill (\"target\": \"all\"|\"selection\"|\"ids\", \"ids\" implying target
+      \"ids\"); \"reset\" returns to 100% at the origin. Works headless too,
+      but the effect is only visible in the GUI window; while presenting,
+      the viewport follows the current slide. See mcp-protocol.md §7.5.
+    - present: {\"action\": \"start\"|\"exit\"|\"next\"|\"prev\"|\"goto\"|\"status\"}
+      drives the slide presentation (\"goto\" takes a 1-based \"index\").
+      Slides are frames ordered by number (each at least 10x10 canvas px).
+      GUI only: headless mode returns a structured error; run it through
+      the MCP proxy while a GUI window is open. See mcp-protocol.md §7.5.
     - select with an empty ids array deselects everything; select_all is a
       convenience wrapper.
     - The first process that opens a document holds its exclusive write

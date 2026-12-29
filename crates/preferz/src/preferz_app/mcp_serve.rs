@@ -40,8 +40,8 @@ use std::time::{Duration, Instant};
 
 use egui::{ColorImage, Context};
 use preferz_core::rpc::{
-    attach_server_info, handle_message, precheck, ExportReply, ExportRequest, Precheck, RpcDoc,
-    RpcError, RpcImage, ScreenshotReply,
+    attach_server_info, handle_message, precheck, ExportReply, ExportRequest, Precheck,
+    PresentAction, PresentReply, RpcDoc, RpcError, RpcImage, ScreenshotReply,
 };
 use preferz_fileio::{PrzFile, ViewportMeta};
 use serde_json::{json, Value};
@@ -742,6 +742,14 @@ impl RpcDoc for GuiDoc<'_> {
         let ctx = self.ctx.clone();
         self.app
             .export_image_to_file(&ctx, req)
+            .map_err(RpcError::new)
+    }
+
+    /// X2 `present`：演示模式与翻页（全屏切换、逐页适配都在 GUI 窗口里）。
+    fn present_control(&mut self, action: PresentAction) -> Result<PresentReply, RpcError> {
+        let ctx = self.ctx.clone();
+        self.app
+            .present_control(&ctx, action)
             .map_err(RpcError::new)
     }
 }

@@ -132,11 +132,11 @@ fn legacy_stack_full_session() {
         "preferz"
     );
 
-    // 3) tools/list：33 个工具 + 缓存元数据
+    // 3) tools/list：35 个工具 + 缓存元数据
     p.send(&rpc(3, "tools/list", json!({})));
     let resp = p.read();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 33);
+    assert_eq!(tools.len(), 35);
     assert!(tools.iter().any(|t| t["name"] == "add_mermaid"));
     assert!(tools.iter().any(|t| t["name"] == "add_chart"));
     assert!(tools.iter().any(|t| t["name"] == "add_image"));
@@ -157,6 +157,8 @@ fn legacy_stack_full_session() {
         "add_elbow",
         "add_freedraw",
         "export",
+        "viewport",
+        "present",
     ] {
         assert!(
             tools.iter().any(|t| t["name"] == op),
@@ -1318,6 +1320,164 @@ fn export_headless_reports_structured_error() {
     let stats: Value =
         serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(stats["items"], 1, "{stats}");
+
+    p.close_stdin();
+    let status = p.child.wait().expect("wait after EOF");
+    assert!(status.success());
+}
+
+/// X2 `viewport`：headless 也直接改会话视口（view state，不走 undo、不改 items），
+/// 与 `stats.viewport` 同口径；参数 / 空内容校验先于任何写入。
+#[test]
+fn viewport_tool_controls_session_view() {
+    let mut p = McpProc::spawn(&["--mcp"]);
+    p.send(&rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    ));
+    assert_eq!(p.read()["result"]["protocolVersion"], "2025-06-18");
+    p.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let call = |p: &mut McpProc, id: i64, name: &str, args: Value| -> Value {
+        p.send(&rpc(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": args}),
+        ));
+        let resp = p.read();
+        assert_eq!(resp["result"]["isError"], false, "{name}: {resp}");
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    // 空画布 fit → 校验错误
+    p.send(&rpc(
+        2,
+        "tools/call",
+        json!({"name": "viewport", "arguments": {"action": "fit"}}),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    assert!(resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("nothing to fit"));
+
+    // 两个形状（undo_depth = 2，viewport 不应再增加）
+    call(
+        &mut p,
+        3,
+        "add_shape",
+        json!({"shape": "rect", "x": 0, "y": 0, "w": 100, "h": 100}),
+    );
+    call(
+        &mut p,
+        4,
+        "add_shape",
+        json!({"shape": "rect", "x": 300, "y": 100, "w": 100, "h": 100}),
+    );
+
+    // zoom：绝对缩放（100% = 1），返回生效值
+    let out = call(
+        &mut p,
+        5,
+        "viewport",
+        json!({"action": "zoom", "zoom": 2.0}),
+    );
+    assert_eq!(out["action"], "zoom");
+    assert_eq!(out["zoom"], 2.0, "{out}");
+
+    // center：改视口中心
+    let out = call(
+        &mut p,
+        6,
+        "viewport",
+        json!({"action": "center", "x": 120, "y": -80}),
+    );
+    assert_eq!(out["pan_x"], 120.0, "{out}");
+    assert_eq!(out["pan_y"], -80.0, "{out}");
+
+    // fit 全部 → 视口变化，且与 stats 同口径
+    let fitted = call(&mut p, 7, "viewport", json!({"action": "fit"}));
+    let stats = call(&mut p, 8, "stats", json!({}));
+    assert_eq!(
+        stats["viewport"]["zoom"], fitted["zoom"],
+        "{stats} {fitted}"
+    );
+    assert_eq!(
+        stats["viewport"]["pan_x"], fitted["pan_x"],
+        "{stats} {fitted}"
+    );
+    // view state 不入 undo：仍是两条 add_shape
+    assert_eq!(stats["undo_depth"], 2, "{stats}");
+
+    // reset → 100% / 原点
+    let out = call(&mut p, 9, "viewport", json!({"action": "reset"}));
+    assert_eq!(out["zoom"], 1.0, "{out}");
+    assert_eq!(out["pan_x"], 0.0, "{out}");
+
+    // 非法参数在 core 拒绝（不杀会话）
+    p.send(&rpc(
+        10,
+        "tools/call",
+        json!({"name": "viewport", "arguments": {"action": "pan"}}),
+    ));
+    assert_eq!(p.read()["result"]["isError"], true);
+
+    p.close_stdin();
+    let status = p.child.wait().expect("wait after EOF");
+    assert!(status.success());
+}
+
+/// X2 `present`：headless 无窗口 → 任何动作都由默认宿主返回结构化 isError（GUI 指引）；
+/// 参数错误更早被 core 拒绝；会话存活。
+#[test]
+fn present_headless_reports_structured_error() {
+    let mut p = McpProc::spawn(&["--mcp"]);
+    p.send(&rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    ));
+    assert_eq!(p.read()["result"]["protocolVersion"], "2025-06-18");
+    p.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    let fail = |p: &mut McpProc, id: i64, args: Value| -> String {
+        p.send(&rpc(
+            id,
+            "tools/call",
+            json!({"name": "present", "arguments": args}),
+        ));
+        let resp = p.read();
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        let inner: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        inner["error"].as_str().unwrap_or_default().to_string()
+    };
+
+    // status 也走宿主（headless 无 AppMode）→ GUI 指引
+    let err = fail(&mut p, 2, json!({"action": "status"}));
+    assert!(
+        err.contains("presentation requires a running GUI instance"),
+        "{err}"
+    );
+
+    // 非法 action / 缺页码 / 页码 < 1 更早被 core 拒绝
+    let err = fail(&mut p, 3, json!({"action": "pause"}));
+    assert!(err.contains("invalid 'action'"), "{err}");
+    let err = fail(&mut p, 4, json!({"action": "goto"}));
+    assert!(err.contains("missing 'index'"), "{err}");
+    let err = fail(&mut p, 5, json!({"action": "goto", "index": 0}));
+    assert!(err.contains("must be an integer >= 1"), "{err}");
+
+    // 会话存活
+    p.send(&rpc(
+        6,
+        "tools/call",
+        json!({"name": "stats", "arguments": {}}),
+    ));
+    let resp = p.read();
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
 
     p.close_stdin();
     let status = p.child.wait().expect("wait after EOF");

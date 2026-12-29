@@ -3,7 +3,7 @@ use crate::commands::AddItem;
 use crate::item::{CropRect, Item, ItemKind};
 use crate::rpc::dispatch;
 use crate::rpc::test_support::TestDoc;
-use crate::rpc::{ExportKind, ExportReply, RpcImage};
+use crate::rpc::{ExportKind, ExportReply, PresentAction, PresentReply, RpcImage};
 use crate::shape::{ArrowHeadStyle, CurveType, ShapeType};
 use std::path::PathBuf;
 
@@ -73,7 +73,7 @@ fn registry_is_sorted_unique_and_every_op_is_dispatchable() {
     let mut unique = names.clone();
     unique.dedup();
     assert_eq!(unique.len(), names.len(), "操作名必须唯一");
-    assert_eq!(all().len(), 22);
+    assert_eq!(all().len(), 24);
     for op in all() {
         assert_eq!(op.input_schema["type"], "object", "{}", op.name);
         assert!(!op.description.is_empty(), "{} 缺少 description", op.name);
@@ -1795,4 +1795,262 @@ fn export_validates_before_calling_host_and_enforces_pixel_cap() {
         .as_str()
         .unwrap()
         .contains("export is not available in core tests"));
+}
+
+// ─────────────────────────── viewport / present（X2） ───────────────────────────
+
+#[test]
+fn viewport_zoom_center_fit_reset_and_validation() {
+    let mut doc = TestDoc::new();
+    // 视口面板默认占位 800×600（ViewportState::default）；这些 op 不改它。
+    let screen = doc.session.viewport.screen_rect;
+
+    // 空场景 fit all → nothing to fit，视口不变
+    let resp = call(&mut doc, json!({"cmd": "viewport", "action": "fit"}));
+    assert_eq!(resp["ok"], false, "{resp}");
+    assert!(resp["error"].as_str().unwrap().contains("nothing to fit"));
+    assert!(approx(doc.session.viewport.zoom, 1.0));
+
+    // zoom：绝对缩放（视口中心不动），返回生效值
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "viewport", "action": "zoom", "zoom": 2.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["action"], "zoom");
+    assert!(approx(resp["zoom"].as_f64().unwrap() as f32, 2.0));
+    assert!(approx(doc.session.viewport.zoom, 2.0));
+
+    // 超上限 → 钳到 max_zoom，返回钳制后的值
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "viewport", "action": "ZOOM", "zoom": 50.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert!(approx(
+        resp["zoom"].as_f64().unwrap() as f32,
+        doc.session.viewport.max_zoom
+    ));
+
+    // center：改视口中心（pan），不改 zoom
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "viewport", "action": "center", "x": 120.0, "y": -80.0}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["pan_x"], 120.0);
+    assert_eq!(resp["pan_y"], -80.0);
+    assert!(approx(doc.session.viewport.pan.x, 120.0));
+    assert!(approx(doc.session.viewport.pan.y, -80.0));
+    assert!(approx(
+        doc.session.viewport.zoom,
+        doc.session.viewport.max_zoom
+    ));
+
+    // 两个形状：fit 全部 = 内容 AABB，90% 填充、不钳 min/max
+    let a = add_shape_at(&mut doc, 0.0, 0.0, 100.0, 100.0);
+    let b = add_shape_at(&mut doc, 300.0, 100.0, 100.0, 100.0);
+    let content = doc.session.scene.content_bounding_rect().unwrap();
+    let expect = (screen.width() / content.width()).min(screen.height() / content.height()) * 0.9;
+    let resp = call(&mut doc, json!({"cmd": "viewport", "action": "fit"}));
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert!(
+        approx(doc.session.viewport.zoom, expect),
+        "zoom {} != {}",
+        doc.session.viewport.zoom,
+        expect
+    );
+    assert!(approx(doc.session.viewport.pan.x, content.center().x));
+    assert!(approx(doc.session.viewport.pan.y, content.center().y));
+
+    // fit selection：只装选中项
+    call(&mut doc, json!({"cmd": "select", "ids": [a.to_string()]}));
+    let sel = doc.session.scene.selection_bounding_rect().unwrap();
+    let expect_sel = (screen.width() / sel.width()).min(screen.height() / sel.height()) * 0.9;
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "viewport", "action": "fit", "target": "selection"}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert!(approx(doc.session.viewport.zoom, expect_sel));
+    assert!(approx(doc.session.viewport.pan.x, sel.center().x));
+
+    // fit ids：显式目标（给了 ids 便默认 target=ids，与选区无关）
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "viewport", "action": "fit", "ids": [b.to_string()]}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let bb = doc.session.scene.get_item(&b).unwrap().bounding_rect();
+    assert!(approx(doc.session.viewport.pan.x, bb.center().x));
+    assert!(approx(doc.session.viewport.pan.y, bb.center().y));
+
+    // reset：回 100% / 原点
+    let resp = call(&mut doc, json!({"cmd": "viewport", "action": "reset"}));
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert!(approx(doc.session.viewport.zoom, 1.0));
+    assert!(approx(doc.session.viewport.pan.x, 0.0));
+    assert!(approx(doc.session.viewport.pan.y, 0.0));
+
+    // 错误：任一校验失败都不改视口
+    call(&mut doc, json!({"cmd": "deselect"}));
+    let before = (doc.session.viewport.zoom, doc.session.viewport.pan);
+    let cases = [
+        (json!({"cmd": "viewport"}), "missing 'action'"),
+        (
+            json!({"cmd": "viewport", "action": "pan"}),
+            "invalid 'action' value 'pan'",
+        ),
+        (
+            json!({"cmd": "viewport", "action": "zoom"}),
+            "missing 'zoom'",
+        ),
+        (
+            json!({"cmd": "viewport", "action": "zoom", "zoom": 0}),
+            "'zoom' must be a positive number",
+        ),
+        (
+            json!({"cmd": "viewport", "action": "zoom", "zoom": -1}),
+            "'zoom' must be a positive number",
+        ),
+        (
+            json!({"cmd": "viewport", "action": "center", "x": 1}),
+            "missing 'y'",
+        ),
+        (
+            json!({"cmd": "viewport", "action": "fit", "target": "selection"}),
+            "nothing to fit (the selection is empty)",
+        ),
+        (
+            json!({"cmd": "viewport", "action": "fit", "ids": []}),
+            "'ids' must not be empty",
+        ),
+        (
+            json!({
+                "cmd": "viewport",
+                "action": "fit",
+                "target": "ids",
+                "ids": [ItemId::new_v4().to_string()]
+            }),
+            "nothing to fit",
+        ),
+        (
+            json!({
+                "cmd": "viewport",
+                "action": "fit",
+                "target": "all",
+                "ids": [a.to_string()]
+            }),
+            "field 'ids' only applies to 'target': 'ids'",
+        ),
+        (
+            json!({"cmd": "viewport", "action": "fit", "target": "page"}),
+            "invalid 'target' value 'page'",
+        ),
+    ];
+    for (req, needle) in cases {
+        let resp = call(&mut doc, req);
+        assert_eq!(resp["ok"], false, "{resp}");
+        let err = resp["error"].as_str().unwrap_or_default();
+        assert!(err.contains(needle), "expected '{needle}' in '{err}'");
+        assert!(
+            approx(doc.session.viewport.zoom, before.0)
+                && approx(doc.session.viewport.pan.x, before.1.x)
+                && approx(doc.session.viewport.pan.y, before.1.y),
+            "validation failure must not move the viewport: {err}"
+        );
+    }
+}
+
+#[test]
+fn present_actions_route_to_host_and_validate() {
+    let mut doc = TestDoc::new();
+
+    // 无 GUI 宿主（测试宿主）→ 结构化错误，动作仍到达宿主
+    // （真实 headless 的「requires a running GUI instance」提示在 `tests/mcp.rs` 覆盖）
+    let resp = call(&mut doc, json!({"cmd": "present", "action": "status"}));
+    assert_eq!(resp["ok"], false, "{resp}");
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("present is not available in core tests"));
+    assert_eq!(doc.last_present, Some(PresentAction::Status));
+
+    // 预置宿主状态 → 原样回 {active, index, count}
+    doc.canned_present = Some(PresentReply {
+        active: true,
+        index: 2,
+        count: 5,
+    });
+    let resp = call(&mut doc, json!({"cmd": "present", "action": "next"}));
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(resp["active"], true);
+    assert_eq!(resp["index"], 2);
+    assert_eq!(resp["count"], 5);
+    assert_eq!(doc.last_present, Some(PresentAction::Next));
+
+    // 其余动作走同一通道（大小写不敏感）
+    for (action, expected) in [
+        ("START", PresentAction::Start),
+        ("exit", PresentAction::Exit),
+        ("Prev", PresentAction::Prev),
+        ("status", PresentAction::Status),
+    ] {
+        let resp = call(&mut doc, json!({"cmd": "present", "action": action}));
+        assert_eq!(resp["ok"], true, "{action}: {resp}");
+        assert_eq!(doc.last_present, Some(expected), "{action}");
+    }
+
+    // goto：1 基页码
+    let resp = call(
+        &mut doc,
+        json!({"cmd": "present", "action": "goto", "index": 3}),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert_eq!(doc.last_present, Some(PresentAction::Goto(3)));
+
+    // 参数错误：不调宿主（越界页码由宿主按实际页数报错）
+    doc.last_present = None;
+    let cases = [
+        (json!({"cmd": "present"}), "missing 'action'"),
+        (
+            json!({"cmd": "present", "action": "pause"}),
+            "invalid 'action' value 'pause'",
+        ),
+        (
+            json!({"cmd": "present", "action": "goto"}),
+            "missing 'index'",
+        ),
+        (
+            json!({"cmd": "present", "action": "goto", "index": 0}),
+            "'index' must be an integer >= 1",
+        ),
+        (
+            json!({"cmd": "present", "action": "goto", "index": -2}),
+            "'index' must be an integer >= 1",
+        ),
+        (
+            json!({"cmd": "present", "action": "goto", "index": 1.5}),
+            "'index' must be an integer >= 1",
+        ),
+    ];
+    for (req, needle) in cases {
+        let resp = call(&mut doc, req);
+        assert_eq!(resp["ok"], false, "{resp}");
+        let err = resp["error"].as_str().unwrap_or_default();
+        assert!(err.contains(needle), "expected '{needle}' in '{err}'");
+        assert!(
+            doc.last_present.is_none(),
+            "validation failure must not call host: {err}"
+        );
+    }
+
+    // 宿主错误原样透传（「未激活 / 页码越界」由 GUI 宿主给具体消息）
+    doc.canned_present = None;
+    let resp = call(&mut doc, json!({"cmd": "present", "action": "next"}));
+    assert_eq!(resp["ok"], false);
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("present is not available in core tests"));
 }

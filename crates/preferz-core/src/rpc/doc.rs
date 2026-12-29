@@ -118,6 +118,31 @@ pub struct ExportReply {
     pub bytes: usize,
 }
 
+/// 演示模式控制动作（X2 `present` app-op）：GUI 会话态，不入 undo、不改文档。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentAction {
+    /// 进入演示（从第 1 页开始）。
+    Start,
+    /// 退出演示并恢复进入前的视口。
+    Exit,
+    /// 下一页（末页无操作）。
+    Next,
+    /// 上一页（首页无操作）。
+    Prev,
+    /// 跳到指定页（**1 基**页码，越界由宿主按实际页数报错）。
+    Goto(usize),
+    /// 只查询状态，不改任何东西。
+    Status,
+}
+
+/// 演示模式状态：`index` 为当前页码（1 基，未激活为 0），`count` 为可用幻灯片数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentReply {
+    pub active: bool,
+    pub index: usize,
+    pub count: usize,
+}
+
 /// dispatch 只认这层接口，不关心宿主是 CLI 进程还是 GUI 窗口。
 ///
 /// 实现方负责"当前文件是谁"这层薄状态与持久化（复用 preferz-fileio），
@@ -159,11 +184,20 @@ pub trait RpcDoc {
              open the PReferZ GUI first and call again through the proxy bridge",
         ))
     }
+
+    /// 演示模式控制（X2 `present`）。全屏切换、逐页适配与翻页过渡都在 GUI 窗口里，
+    /// headless 无窗口，默认实现返回结构化错误（与 [`RpcDoc::export_image`] 同策略）。
+    fn present_control(&mut self, _action: PresentAction) -> Result<PresentReply, RpcError> {
+        Err(RpcError::new(
+            "presentation requires a running GUI instance (headless mode has no window); \
+             open the PReferZ GUI first and call again through the proxy bridge",
+        ))
+    }
 }
 
 /// 所有 [`RpcDoc`] 自动成为 [`crate::ops::OpsHost`]：注册表操作经 `doc.session()`
 /// 改文档、经 `doc.load_image()` 要宿主解码图片、经 `doc.export_image()` 要宿主
-/// 导出图像（`RpcError` 取 message 文本）。
+/// 导出图像、经 `doc.present_control()` 要宿主切换演示模式（`RpcError` 取 message 文本）。
 impl<T: RpcDoc + ?Sized> crate::ops::OpsHost for T {
     fn session(&mut self) -> &mut Session {
         RpcDoc::session(self)
@@ -175,5 +209,9 @@ impl<T: RpcDoc + ?Sized> crate::ops::OpsHost for T {
 
     fn export_image(&mut self, req: &ExportRequest) -> Result<ExportReply, String> {
         RpcDoc::export_image(self, req).map_err(|e| e.message)
+    }
+
+    fn present_control(&mut self, action: PresentAction) -> Result<PresentReply, String> {
+        RpcDoc::present_control(self, action).map_err(|e| e.message)
     }
 }

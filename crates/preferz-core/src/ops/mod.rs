@@ -12,10 +12,13 @@
 //!
 //! 注册表收「无交互状态、参数平铺、至多对应一条 undo」的文档操作；协议控制
 //! （`undo`/`redo`/`ping`/`screenshot`）、会话/文件类（`open`/`save`/`list`/`select`，
-//! S4）暂不在表内。创建类 `add_*` 自 S3/C1 起在表内（见 [`create`]），X1 的
-//! `export` 是表内唯一不改文档、不入 undo 的导出 op（见 [`export`]）。契约见
-//! `.agents/specs/mcp-protocol.md` §7。
+//! S4）暂不在表内。创建类 `add_*` 自 S3/C1 起在表内（见 [`create`]）。表内的
+//! 会话态 app-op 不改文档内容：X1 的 `export` 不入 undo（见 [`export`]），X2 的
+//! `viewport`（视口，core 直接改 `Session.viewport`）与 `present`（演示模式，
+//! 经 `OpsHost::present_control` 交宿主）也不入 undo（见 [`app`]）。
+//! 契约见 `.agents/specs/mcp-protocol.md` §7。
 
+mod app;
 mod create;
 mod export;
 mod frame;
@@ -31,7 +34,7 @@ use std::sync::LazyLock;
 use serde_json::{json, Value};
 
 use crate::item::ItemId;
-use crate::rpc::{ExportReply, ExportRequest, RpcImage};
+use crate::rpc::{ExportReply, ExportRequest, PresentReply, RpcImage};
 use crate::session::Session;
 
 /// 操作执行宿主：文档会话 + 少量需要宿主环境的能力（解码图片、导出图像等）。
@@ -50,6 +53,19 @@ pub trait OpsHost {
     /// `RpcDoc` blanket impl 转投 `RpcDoc::export_image`（headless 默认返回结构化错误）。
     fn export_image(&mut self, _req: &ExportRequest) -> Result<ExportReply, String> {
         Err("export is not supported by this host".to_string())
+    }
+
+    /// 演示模式控制（`present` 用；X2）。默认不支持（headless 无窗口）；
+    /// `RpcDoc` blanket impl 转投 `RpcDoc::present_control`。
+    fn present_control(
+        &mut self,
+        _action: crate::rpc::PresentAction,
+    ) -> Result<PresentReply, String> {
+        Err(
+            "presentation requires a running GUI instance (headless mode has no window); \
+             open the PReferZ GUI first and call again through the proxy bridge"
+                .to_string(),
+        )
     }
 }
 
@@ -77,6 +93,7 @@ static OPS: LazyLock<Vec<OpSpec>> = LazyLock::new(|| {
     ops.extend(organize::specs());
     ops.extend(create::specs());
     ops.extend(export::specs());
+    ops.extend(app::specs());
     ops.sort_by_key(|op| op.name);
     ops
 });

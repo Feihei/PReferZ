@@ -4,7 +4,10 @@
 
 use std::path::{Path, PathBuf};
 
-use super::doc::{ExportReply, ExportRequest, RpcDoc, RpcError, RpcImage, ScreenshotReply};
+use super::doc::{
+    ExportReply, ExportRequest, PresentAction, PresentReply, RpcDoc, RpcError, RpcImage,
+    ScreenshotReply,
+};
 use crate::rpc::protocol::ERR_DOCUMENT_BUSY;
 use crate::session::Session;
 
@@ -20,6 +23,10 @@ pub(crate) struct TestDoc {
     pub canned_export: Option<ExportReply>,
     /// export 测试用：最近一次传给宿主的导出请求（校验 op 解析结果）。
     pub last_export: Option<ExportRequest>,
+    /// present 测试用：预置的演示状态；None 时 present_control 报错。
+    pub canned_present: Option<PresentReply>,
+    /// present 测试用：最近一次传给宿主的动作（校验 op 解析结果）。
+    pub last_present: Option<PresentAction>,
     /// save 测试用：true 时模拟写锁被占，返回结构化 busy 错误。
     pub busy_save: bool,
 }
@@ -33,6 +40,8 @@ impl TestDoc {
             canned_screenshot: None,
             canned_export: None,
             last_export: None,
+            canned_present: None,
+            last_present: None,
             busy_save: false,
         }
     }
@@ -93,5 +102,12 @@ impl RpcDoc for TestDoc {
         self.last_export = Some(req.clone());
         self.canned_export
             .ok_or_else(|| RpcError::new("export is not available in core tests"))
+    }
+
+    /// core 测试用：预置状态 + 记录动作（真实 GUI 语义的检查在 binary 层）。
+    fn present_control(&mut self, action: PresentAction) -> Result<PresentReply, RpcError> {
+        self.last_present = Some(action);
+        self.canned_present
+            .ok_or_else(|| RpcError::new("present is not available in core tests"))
     }
 }

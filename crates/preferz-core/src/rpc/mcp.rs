@@ -505,14 +505,14 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
         )
         .unwrap();
-        assert_eq!(result_of(&resp)["tools"].as_array().unwrap().len(), 33);
+        assert_eq!(result_of(&resp)["tools"].as_array().unwrap().len(), 35);
         // 旧栈 _meta（仅 progressToken）不触发现代校验
         let resp = handle_message(
             &mut doc,
             r#"{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{"_meta":{"progressToken":"t1"}}}"#,
         )
         .unwrap();
-        assert_eq!(result_of(&resp)["tools"].as_array().unwrap().len(), 33);
+        assert_eq!(result_of(&resp)["tools"].as_array().unwrap().len(), 35);
         // server/discover 缺现代 _meta → -32602（现代专属方法）
         let resp = handle_message(
             &mut doc,
@@ -546,7 +546,7 @@ mod tests {
         .unwrap();
         let result = result_of(&resp);
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 33);
+        assert_eq!(tools.len(), 35);
         let mut names: Vec<&str> = tools
             .iter()
             .map(|t| t["name"].as_str().expect("tool name"))
