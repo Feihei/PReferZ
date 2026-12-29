@@ -235,44 +235,61 @@ fn legacy_stack_full_session() {
 #[test]
 fn new_stack_discover_and_meta_validation() {
     let mut p = McpProc::spawn(&["--mcp"]);
+    let pv = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
 
-    // discover（新栈入口，无需握手）
-    p.send(&rpc(1, "server/discover", json!({})));
+    // discover（新栈入口，无需握手；必须带现代 _meta）
+    p.send(&rpc(1, "server/discover", json!({"_meta": pv.clone()})));
     let resp = p.read();
     assert_eq!(resp["result"]["supportedVersions"], json!(["2026-07-28"]));
     assert_eq!(resp["result"]["resultType"], "complete");
 
-    // 新栈 tools/call（带 _meta 版本）成功
-    let pv = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28"});
+    // 缺 _meta 的 discover → -32602（现代专属方法）
+    p.send(&rpc(2, "server/discover", json!({})));
+    let resp = p.read();
+    assert_eq!(error_code(&resp), -32602);
+
+    // 新栈 tools/call（带完整 _meta）成功
     p.send(&rpc(
-        2,
+        3,
         "tools/call",
-        json!({"_meta": pv, "name": "add_shape", "arguments": {"shape": "ellipse", "w": 40, "h": 40}}),
+        json!({"_meta": pv.clone(), "name": "add_shape", "arguments": {"shape": "ellipse", "w": 40, "h": 40}}),
     ));
     let resp = p.read();
     assert_eq!(resp["result"]["isError"], false, "{}", resp);
     assert_eq!(resp["result"]["resultType"], "complete");
 
-    // 不认识的 _meta 版本 → -32022
+    // 不认识的 _meta 版本 → -32022，且 error.data 带 supported/requested
     p.send(&rpc(
-        3,
+        4,
         "tools/call",
         json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2025-11-25"}, "name": "stats", "arguments": {}}),
     ));
     let resp = p.read();
     assert_eq!(error_code(&resp), -32022);
+    assert_eq!(
+        resp["error"]["data"],
+        json!({"supported": ["2026-07-28"], "requested": "2025-11-25"})
+    );
 
     // 新栈 ping 已移除 → -32601
-    p.send(&rpc(
-        4,
-        "ping",
-        json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}),
-    ));
+    p.send(&rpc(5, "ping", json!({"_meta": pv.clone()})));
     let resp = p.read();
     assert_eq!(error_code(&resp), -32601);
 
+    // 未知工具是协议错误 -32602，而非 isError result
+    p.send(&rpc(
+        6,
+        "tools/call",
+        json!({"_meta": pv.clone(), "name": "nope", "arguments": {}}),
+    ));
+    let resp = p.read();
+    assert_eq!(error_code(&resp), -32602);
+
     // 未知 method → -32601
-    p.send(&rpc(5, "resources/list", json!({})));
+    p.send(&rpc(7, "resources/list", json!({"_meta": pv.clone()})));
     let resp = p.read();
     assert_eq!(error_code(&resp), -32601);
 }

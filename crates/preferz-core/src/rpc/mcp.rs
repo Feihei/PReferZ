@@ -6,11 +6,15 @@
 //!
 //! **双栈协议**（按请求特征分流，无共享握手状态）：
 //! - 新栈（2026-07-28 无状态 spec）：无 initialize 握手；`server/discover` 声明
-//!   能力；每个请求的 `params._meta["io.modelcontextprotocol/protocolVersion"]`
-//!   必须是本服务器认识的版本，否则回 -32022；`ping` 已移除（回 -32601）；
-//!   所有 result 带 `resultType: "complete"`。
+//!   能力；每个请求的 `params._meta` 必须带
+//!   `io.modelcontextprotocol/protocolVersion` 与
+//!   `io.modelcontextprotocol/clientCapabilities`；版本不认识回 -32022
+//!   （`error.data = {supported, requested}`），缺必填元数据回 -32602；`ping` 已移除
+//!   （回 -32601）；所有 result 带 `resultType: "complete"`。
 //! - 旧栈（≤2025-11-25 兜底）：`initialize` + `notifications/initialized` 握手、
-//!   `ping` 回空对象、不校验 `_meta`。
+//!   `ping` 回空对象、不校验 `_meta`（完全不带 `_meta` 的请求按旧栈兼容）。
+//!
+//! 契约见 `.agents/specs/mcp-protocol.md`。
 //!
 //! 传输循环（stdin→stdout 或 TCP→TCP）在宿主侧（`preferz-cli` 的 stdio 循环、
 //! GUI 的 TCP 连接线程）；本模块只做"一行进、一行出（可空）"的纯协议处理。
@@ -25,15 +29,12 @@ pub const PROTOCOL_VERSION: &str = "2026-07-28";
 /// 旧栈握手兜底版本（客户端报未知版本时协商到此）。
 pub(crate) const LEGACY_FALLBACK_VERSION: &str = "2025-11-25";
 /// 旧栈认识的版本集合（`initialize` 时可原样回显）。
-const LEGACY_KNOWN_VERSIONS: &[&str] = &[
-    "2024-11-05",
-    "2025-03-26",
-    "2025-06-18",
-    "2025-11-25",
-    PROTOCOL_VERSION,
-];
+/// 不含 2026-07-28：现代栈无握手，旧客户端声明该版本应协商回落。
+const LEGACY_KNOWN_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
 const META_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const META_CLIENT_CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_RESERVED_PREFIX: &str = "io.modelcontextprotocol/";
 
 // JSON-RPC 2.0 保留错误码 + 2026-07-28 spec 保留段（-32020..-32099）。
 pub(crate) const PARSE_ERROR: i64 = -32700;
@@ -74,54 +75,95 @@ pub fn handle_message(doc: &mut impl RpcDoc, line: &str) -> Option<Value> {
             "request must be a JSON object",
         ));
     }
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let raw_id = req.get("id");
+    let id = raw_id.cloned().unwrap_or(Value::Null);
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         return Some(error_response(id, INVALID_REQUEST, "missing 'method'"));
     };
     // 通知（无 id 字段）与通知方法一律不回包——协议版本不匹配的通知同样静默
-    // 丢弃（服务器无从向通知方协商）。
-    if method.starts_with("notifications/") || req.get("id").is_none() {
+    // 丢弃（服务器无从向通知方协商）。JSON-RPC 2.0 无 id 请求按通知处理。
+    if method.starts_with("notifications/") || raw_id.is_none() {
         return None;
+    }
+    // MCP 要求请求 id 为 string 或 integer，MUST NOT 为 null。
+    if !id.is_string() && !id.is_number() {
+        return Some(error_response(
+            Value::Null,
+            INVALID_REQUEST,
+            "request 'id' must be a string or a number",
+        ));
     }
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    // 新栈 _meta 协议版本校验：带了该字段即视为新栈客户端。
-    let meta_version = params
-        .get("_meta")
+    // 双栈判定（顺序固定）：版本值校验 → 现代必填字段 → 半现代 _meta 拒绝 → 旧栈兼容。
+    // 带了 protocolVersion 即视为新栈客户端。
+    let meta = params.get("_meta");
+    let meta_version = meta
         .and_then(|m| m.get(META_VERSION_KEY))
         .and_then(Value::as_str);
-    if let Some(v) = meta_version {
+    let new_style = if let Some(v) = meta_version {
         if v != PROTOCOL_VERSION {
-            return Some(error_response(
+            return Some(error_response_with_data(
                 id,
                 UNSUPPORTED_PROTOCOL_VERSION,
                 &format!("unsupported protocol version '{v}' (server speaks '{PROTOCOL_VERSION}')"),
+                json!({ "supported": [PROTOCOL_VERSION], "requested": v }),
             ));
         }
-    }
-    let new_style = meta_version.is_some();
+        let caps_ok = meta
+            .and_then(|m| m.get(META_CLIENT_CAPABILITIES_KEY))
+            .is_some_and(Value::is_object);
+        if !caps_ok {
+            return Some(error_response(
+                id,
+                INVALID_PARAMS,
+                "missing or invalid 'params._meta[\"io.modelcontextprotocol/clientCapabilities\"]'",
+            ));
+        }
+        true
+    } else {
+        // 没有 protocolVersion：若 _meta 仍出现 io.modelcontextprotocol/* 键，是畸形现代请求
+        // （缺必填协议版本）→ -32602；否则（无 _meta 或仅 progressToken 等旧栈键）走旧栈兼容。
+        let partial_modern = meta
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.keys().any(|k| k.starts_with(META_RESERVED_PREFIX)));
+        if partial_modern {
+            return Some(error_response(
+                id,
+                INVALID_PARAMS,
+                "missing 'params._meta[\"io.modelcontextprotocol/protocolVersion\"]'",
+            ));
+        }
+        false
+    };
 
     let result = match method {
-        // 旧栈握手。新栈客户端不会调 initialize（无状态 spec 已移除）；
-        // 即便带 _meta 调用也按握手响应处理（宽松兜底）。
+        // 旧栈握手。现代栈无 initialize：带现代 _meta 调用按未知方法处理（-32601）。
         "initialize" => {
-            let client_version = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or(LEGACY_FALLBACK_VERSION);
-            let negotiated = if LEGACY_KNOWN_VERSIONS.contains(&client_version) {
-                client_version
+            if new_style {
+                Err((
+                    METHOD_NOT_FOUND,
+                    "initialize was removed in the 2026-07-28 protocol".to_string(),
+                ))
             } else {
-                LEGACY_FALLBACK_VERSION
-            };
-            Ok(json!({
-                "protocolVersion": negotiated,
-                "capabilities": { "tools": {} },
-                "serverInfo": server_info(),
-                "instructions": "Single-document PReferZ canvas. Tools act on the \
-            current document directly (new/open/save manage files; list reads state; \
-            add_* / delete / move / undo / redo mutate through the undo stack).",
-            }))
+                let client_version = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or(LEGACY_FALLBACK_VERSION);
+                let negotiated = if LEGACY_KNOWN_VERSIONS.contains(&client_version) {
+                    client_version
+                } else {
+                    LEGACY_FALLBACK_VERSION
+                };
+                Ok(json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": server_info(),
+                    "instructions": "Single-document PReferZ canvas. Tools act on the \
+                current document directly (new/open/save manage files; list reads state; \
+                add_* / delete / move / undo / redo mutate through the undo stack).",
+                }))
+            }
         }
         "ping" => {
             if new_style {
@@ -133,17 +175,29 @@ pub fn handle_message(doc: &mut impl RpcDoc, line: &str) -> Option<Value> {
                 Ok(json!({}))
             }
         }
-        "server/discover" => Ok(json!({
-            "supportedVersions": [PROTOCOL_VERSION],
-            "capabilities": { "tools": {} },
-            "serverInfo": server_info(),
-            "instructions": "Single-document PReferZ canvas. Tools act on the \
-            current document directly (new/open/save manage files; list reads state; \
-            add_* / delete / move / undo / redo mutate through the undo stack).",
-            "ttlMs": 60000,
-            "cacheScope": "private",
-            "resultType": "complete",
-        })),
+        // server/discover 是现代专属方法，必须带现代 _meta（缺失/半现代已在前置判定拒绝）。
+        "server/discover" => {
+            if !new_style {
+                Err((
+                    INVALID_PARAMS,
+                    "server/discover requires 2026-07-28 request metadata \
+                     (params._meta protocolVersion + clientCapabilities)"
+                        .to_string(),
+                ))
+            } else {
+                Ok(json!({
+                    "supportedVersions": [PROTOCOL_VERSION],
+                    "capabilities": { "tools": {} },
+                    "serverInfo": server_info(),
+                    "instructions": "Single-document PReferZ canvas. Tools act on the \
+                current document directly (new/open/save manage files; list reads state; \
+                add_* / delete / move / undo / redo mutate through the undo stack).",
+                    "ttlMs": 60000,
+                    "cacheScope": "private",
+                    "resultType": "complete",
+                }))
+            }
+        }
         "tools/list" => {
             let mut result = tools::tools_list_result();
             if let Value::Object(map) = &mut result {
@@ -162,12 +216,16 @@ pub fn handle_message(doc: &mut impl RpcDoc, line: &str) -> Option<Value> {
 }
 
 /// `tools/call`：`name` 当 `cmd`、`arguments` 当请求体直接转投 dispatch。
-/// 工具级失败（未知工具 / 参数错误 / 领域错误）按 MCP 惯例回
-/// `isError: true` 的 result，而非 JSON-RPC error——会话不被单次调用杀死。
+/// 未知工具（未在 `tools/list` 声明）与畸形请求回 JSON-RPC `-32602`（协议错误）；
+/// 已声明工具的参数错误 / 领域错误回 `isError: true` 的 result（工具执行错误，
+/// 会话不死，模型可自纠）。
 fn tools_call(doc: &mut impl RpcDoc, params: &Value) -> Result<Value, (i64, String)> {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return Err((INVALID_PARAMS, "missing 'name'".to_string()));
     };
+    if !tools::tools().iter().any(|t| t.name == name) {
+        return Err((INVALID_PARAMS, format!("Unknown tool: {name}")));
+    }
     let args = params
         .get("arguments")
         .cloned()
@@ -206,6 +264,16 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
+/// 带 `error.data` 的错误响应（`-32022 UnsupportedProtocolVersionError` 的
+/// `data: {supported, requested}` 为 schema 必填）。
+fn error_response_with_data(id: Value, code: i64, message: &str, data: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message, "data": data },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +305,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result_of(&resp)["protocolVersion"], LEGACY_FALLBACK_VERSION);
+        // 现代版本不能经旧握手协商（旧栈无 2026-07-28）→ 同样回落兜底版本
+        let resp = handle_message(
+            &mut doc,
+            r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2026-07-28"}}"#,
+        )
+        .unwrap();
+        assert_eq!(result_of(&resp)["protocolVersion"], LEGACY_FALLBACK_VERSION);
     }
 
     #[test]
@@ -257,10 +332,10 @@ mod tests {
         // 旧栈：回空对象
         let resp = handle_message(&mut doc, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).unwrap();
         assert_eq!(result_of(&resp), &json!({}));
-        // 新栈（带 _meta 版本）：ping 已移除 → -32601
+        // 新栈（带完整 _meta）：ping 已移除 → -32601
         let resp = handle_message(
             &mut doc,
-            r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
         )
         .unwrap();
         assert_eq!(error_code_of(&resp), METHOD_NOT_FOUND);
@@ -271,7 +346,7 @@ mod tests {
         let mut doc = TestDoc::new();
         let resp = handle_message(
             &mut doc,
-            r#"{"jsonrpc":"2.0","id":1,"method":"server/discover"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
         )
         .unwrap();
         let result = result_of(&resp);
@@ -285,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn meta_version_mismatch_is_rejected() {
+    fn meta_version_mismatch_is_rejected_with_data() {
         let mut doc = TestDoc::new();
         let resp = handle_message(
             &mut doc,
@@ -293,6 +368,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(error_code_of(&resp), UNSUPPORTED_PROTOCOL_VERSION);
+        // -32022 的 error.data {supported, requested} 是 schema 必填
+        assert_eq!(
+            resp["error"]["data"],
+            json!({ "supported": [PROTOCOL_VERSION], "requested": "2025-11-25" })
+        );
+    }
+
+    #[test]
+    fn modern_meta_validation_rejects_malformed_requests() {
+        let mut doc = TestDoc::new();
+        // 带现代版本但缺 clientCapabilities → -32602
+        let resp = handle_message(
+            &mut doc,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(error_code_of(&resp), INVALID_PARAMS);
+        // clientCapabilities 非对象 → -32602
+        let resp = handle_message(
+            &mut doc,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":[]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(error_code_of(&resp), INVALID_PARAMS);
+        // 半现代 _meta（只带 clientInfo，缺 protocolVersion）→ -32602
+        let resp = handle_message(
+            &mut doc,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/clientInfo":{"name":"x","version":"1"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(error_code_of(&resp), INVALID_PARAMS);
+        // 合法现代请求 → 正常
+        let resp = handle_message(
+            &mut doc,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(result_of(&resp)["tools"].as_array().unwrap().len(), 18);
+        // 旧栈 _meta（仅 progressToken）不触发现代校验
+        let resp = handle_message(
+            &mut doc,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{"_meta":{"progressToken":"t1"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(result_of(&resp)["tools"].as_array().unwrap().len(), 18);
+        // server/discover 缺现代 _meta → -32602（现代专属方法）
+        let resp = handle_message(
+            &mut doc,
+            r#"{"jsonrpc":"2.0","id":6,"method":"server/discover","params":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(error_code_of(&resp), INVALID_PARAMS);
+        // 现代 _meta 的 initialize → -32601（现代栈无握手）
+        let resp = handle_message(
+            &mut doc,
+            r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(error_code_of(&resp), METHOD_NOT_FOUND);
+        // id: null 违反 MCP（id 必须为 string/number）→ -32600
+        let resp = handle_message(
+            &mut doc,
+            r#"{"jsonrpc":"2.0","id":null,"method":"tools/list"}"#,
+        )
+        .unwrap();
+        assert_eq!(error_code_of(&resp), INVALID_REQUEST);
     }
 
     #[test]
@@ -342,13 +483,24 @@ mod tests {
         .unwrap();
         assert_eq!(result_of(&resp)["isError"], true);
 
-        // 未知工具：同样 isError（会话不死）
+        // 未知工具：协议级错误 -32602（不伪装成 isError result）
         let resp = handle_message(
             &mut doc,
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#,
         )
         .unwrap();
-        assert_eq!(result_of(&resp)["isError"], true);
+        assert_eq!(error_code_of(&resp), INVALID_PARAMS);
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown tool: nope"));
+        // 未在工具表暴露的内部命令（如 version）同样按未知工具拒绝
+        let resp = handle_message(
+            &mut doc,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"version","arguments":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(error_code_of(&resp), INVALID_PARAMS);
 
         // 缺 name → JSON-RPC -32602
         let resp = handle_message(
