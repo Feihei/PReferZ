@@ -97,7 +97,10 @@ NOTES:
       add_freedraw take \"points\" as [x, y] canvas coordinates (add_line >= 2,
       closed needs >= 3; add_polygon >= 3; add_elbow exactly 2; add_freedraw
       >= 2 with optional per-point \"pressures\" in (0,1]); points are
-      normalized to the item's bounding box. See mcp-protocol.md §7.3.
+      normalized to the item's bounding box. Applicable creation ops also take
+      update-aligned fields directly (link, style fields, line label/bindings);
+      on shape/line creation 'color' aliases 'stroke' (pass only one).
+      See mcp-protocol.md §7.3 and §7.10.
     - export: {\"format\": \"png\"|\"svg\", \"path\": \"out.png\"} renders the
       selected items (or the whole canvas when nothing is selected) to a
       file; optional \"ids\", \"transparent\", and \"scale\" (PNG only,

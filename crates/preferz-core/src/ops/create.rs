@@ -19,7 +19,43 @@ use crate::commands::{AddItem, AddItems};
 use crate::item::{ChartType, Item, ItemKind};
 use crate::props;
 use crate::rpc::protocol::{opt_f32, opt_str, req_f32, req_str};
+use crate::scene::Scene;
 use crate::shape::{ArrowHeadStyle, CurveType, FontFamily, ShapeType, Sloppiness, StrokeStyle};
+
+/// C2：各创建 op 复用 `update` 字段表的共享字段白名单（`props::field_specs` 中的名字）。
+const SHAPE_UPDATE_FIELDS: &[&str] = &[
+    "link",
+    "color",
+    "dash",
+    "fill_style",
+    "sloppiness",
+    "roundness",
+];
+const TEXT_UPDATE_FIELDS: &[&str] = &["link", "background", "font_family", "align_h", "align_v"];
+const LINE_UPDATE_FIELDS: &[&str] = &[
+    "link",
+    "color",
+    "dash",
+    "fill_style",
+    "sloppiness",
+    "label",
+    "start_binding",
+    "end_binding",
+];
+const POLYGON_UPDATE_FIELDS: &[&str] =
+    &["link", "color", "dash", "fill_style", "sloppiness", "label"];
+const ELBOW_UPDATE_FIELDS: &[&str] = &[
+    "link",
+    "color",
+    "dash",
+    "sloppiness",
+    "label",
+    "start_binding",
+    "end_binding",
+];
+const FREEDRAW_UPDATE_FIELDS: &[&str] = &["link"];
+const CHART_UPDATE_FIELDS: &[&str] = &["link", "color", "stroke_width", "sloppiness"];
+const IMAGE_UPDATE_FIELDS: &[&str] = &["link", "opacity", "grayscale", "crop"];
 
 pub(super) fn specs() -> Vec<OpSpec> {
     vec![
@@ -36,38 +72,119 @@ pub(super) fn specs() -> Vec<OpSpec> {
     ]
 }
 
+/// C2：把共享字段的 JSON Schema 直接 clone 自 `props::field_specs()`，与 `update` 同源。
+fn shared_schema(mut schema: Value, fields: &[&str], color_alias_of_stroke: bool) -> Value {
+    let obj = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .expect("create schema properties object");
+    for &name in fields {
+        let spec = props::field_specs()
+            .iter()
+            .find(|s| s.name == name)
+            .expect("C2 field present in props::field_specs");
+        let mut field_schema = spec.schema.clone();
+        if color_alias_of_stroke && name == "color" {
+            if let Some(desc) = field_schema
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                field_schema["description"] = Value::String(format!(
+                    "{desc} Here it aliases 'stroke' on creation (pass only one of 'stroke' and 'color')."
+                ));
+            }
+        }
+        obj.insert(name.to_string(), field_schema);
+    }
+    schema
+}
+
+fn has_non_null(req: &Value, key: &str) -> bool {
+    req.get(key).is_some_and(|v| !v.is_null())
+}
+
+/// 创建参数 `stroke` 与 `update` 对齐字段 `color` 同指描边色，同时非 null 给出视为冲突。
+fn check_stroke_color_conflict(req: &Value) -> Result<(), String> {
+    if has_non_null(req, "stroke") && has_non_null(req, "color") {
+        return Err("fields 'stroke' and 'color' are aliases here; pass only one".to_string());
+    }
+    Ok(())
+}
+
+/// C2 核心：把白名单内出现的字段交给 `PropPatch::parse` + `props::plan` 在临时 `Scene`
+/// 上预演，回读新 item 的最终快照；真实场景仍只 push 一条 `AddItem`，一条 undo 撤回全部。
+/// 白名单字段未出现时直接返回原 item（不克隆场景），保证不传新参数时行为逐字节不变。
+fn apply_update_fields(
+    scene: &Scene,
+    item: Item,
+    req: &Value,
+    allowed: &[&str],
+) -> Result<Item, String> {
+    let mut map = serde_json::Map::new();
+    for &name in allowed {
+        if let Some(v) = req.get(name) {
+            map.insert(name.to_string(), v.clone());
+        }
+    }
+    if map.is_empty() {
+        return Ok(item);
+    }
+    let patch = props::PropPatch::parse(&Value::Object(map))?;
+    let id = item.id;
+    let z = item.z;
+    let mut tmp = scene.clone();
+    tmp.add_item(item);
+    let plan = props::plan(&tmp, &[id], &patch)?;
+    for mut cmd in plan.into_commands() {
+        cmd.redo(&mut tmp);
+    }
+    let mut final_item = tmp
+        .get_item(&id)
+        .cloned()
+        .ok_or_else(|| "staged item missing after applying shared fields".to_string())?;
+    final_item.z = z;
+    Ok(final_item)
+}
+
 fn add_shape_op() -> OpSpec {
     OpSpec {
         name: "add_shape",
         description: "Create a basic shape (rectangle / ellipse / diamond) at (x, y) with \
 size w×h. Aliases accepted: 'rect' for 'rectangle', 'circle' for 'ellipse', and \
-'width'/'height' for 'w'/'h'. One undo step. Returns the new item id.",
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "shape": {
-                    "type": "string",
-                    "enum": ["rectangle", "rect", "ellipse", "circle", "diamond"],
-                    "description": "Shape kind ('rect' = rectangle, 'circle' = ellipse)"
+'width'/'height' for 'w'/'h'. Also accepts update-aligned fields: link, color (alias of \
+'stroke'; pass only one), dash, fill_style, sloppiness, roundness (rectangle only). \
+One undo step. Returns the new item id.",
+        input_schema: shared_schema(
+            json!({
+                "type": "object",
+                "properties": {
+                    "shape": {
+                        "type": "string",
+                        "enum": ["rectangle", "rect", "ellipse", "circle", "diamond"],
+                        "description": "Shape kind ('rect' = rectangle, 'circle' = ellipse)"
+                    },
+                    "x": {"type": "number", "description": "Top-left x, default 0"},
+                    "y": {"type": "number", "description": "Top-left y, default 0"},
+                    "w": {"type": "number", "description": "Width (alternative: 'width')"},
+                    "h": {"type": "number", "description": "Height (alternative: 'height')"},
+                    "width": {"type": "number", "description": "Alias of 'w'"},
+                    "height": {"type": "number", "description": "Alias of 'h'"},
+                    "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
+                    "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
+                    "fill": {"type": "string", "description": "Fill color; omit for no fill"}
                 },
-                "x": {"type": "number", "description": "Top-left x, default 0"},
-                "y": {"type": "number", "description": "Top-left y, default 0"},
-                "w": {"type": "number", "description": "Width (alternative: 'width')"},
-                "h": {"type": "number", "description": "Height (alternative: 'height')"},
-                "width": {"type": "number", "description": "Alias of 'w'"},
-                "height": {"type": "number", "description": "Alias of 'h'"},
-                "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
-                "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
-                "fill": {"type": "string", "description": "Fill color; omit for no fill"}
-            },
-            "required": ["shape"],
-            "anyOf": [
-                {"required": ["w", "h"]},
-                {"required": ["w", "height"]},
-                {"required": ["width", "h"]},
-                {"required": ["width", "height"]}
-            ]
-        }),
+                "required": ["shape"],
+                "anyOf": [
+                    {"required": ["w", "h"]},
+                    {"required": ["w", "height"]},
+                    {"required": ["width", "h"]},
+                    {"required": ["width", "height"]}
+                ]
+            }),
+            SHAPE_UPDATE_FIELDS,
+            true,
+        ),
         read_only: false,
         destructive: false,
         execute: |host, req| add_shape_run(host, req).map_err(RpcError::from),
@@ -77,18 +194,23 @@ size w×h. Aliases accepted: 'rect' for 'rectangle', 'circle' for 'ellipse', and
 fn add_text_op() -> OpSpec {
     OpSpec {
         name: "add_text",
-        description: "Create a free text item at (x, y). Returns the new item id.",
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": "Text content"},
-                "x": {"type": "number", "description": "Top-left x, default 0"},
-                "y": {"type": "number", "description": "Top-left y, default 0"},
-                "font_size": {"type": "number", "description": "Font size, default 20"},
-                "color": {"type": "string", "description": "Color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"}
-            },
-            "required": ["text"]
-        }),
+        description: "Create a free text item at (x, y). Also accepts update-aligned fields: \
+link, background, font_family, align_h, align_v. Returns the new item id.",
+        input_schema: shared_schema(
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Text content"},
+                    "x": {"type": "number", "description": "Top-left x, default 0"},
+                    "y": {"type": "number", "description": "Top-left y, default 0"},
+                    "font_size": {"type": "number", "description": "Font size, default 20"},
+                    "color": {"type": "string", "description": "Color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"}
+                },
+                "required": ["text"]
+            }),
+            TEXT_UPDATE_FIELDS,
+            false,
+        ),
         read_only: false,
         destructive: false,
         execute: |host, req| add_text_run(host, req).map_err(RpcError::from),
@@ -155,33 +277,38 @@ fn add_chart_op() -> OpSpec {
         description: "Create a single-series bar or line chart from two-column data. \
 Provide EITHER 'data' (TSV/CSV text: label<TAB>value per line, same parser as GUI \
 clipboard paste) OR 'labels' + 'values' arrays. The chart is placed with its \
-top-left corner at (x, y).",
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "data": {
-                    "type": "string",
-                    "description": "Two-column TSV/CSV text: label<TAB>value per line"
-                },
-                "labels": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Category labels (alternative to 'data')"
-                },
-                "values": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "description": "Numeric values, same length as 'labels'"
-                },
-                "chart_type": {
-                    "type": "string",
-                    "enum": ["bar", "line"],
-                    "description": "Chart kind, default bar"
-                },
-                "x": {"type": "number", "description": "Top-left x, default 0"},
-                "y": {"type": "number", "description": "Top-left y, default 0"}
-            }
-        }),
+top-left corner at (x, y). Also accepts update-aligned fields: link, color (series \
+color), stroke_width, sloppiness.",
+        input_schema: shared_schema(
+            json!({
+                "type": "object",
+                "properties": {
+                    "data": {
+                        "type": "string",
+                        "description": "Two-column TSV/CSV text: label<TAB>value per line"
+                    },
+                    "labels": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Category labels (alternative to 'data')"
+                    },
+                    "values": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "Numeric values, same length as 'labels'"
+                    },
+                    "chart_type": {
+                        "type": "string",
+                        "enum": ["bar", "line"],
+                        "description": "Chart kind, default bar"
+                    },
+                    "x": {"type": "number", "description": "Top-left x, default 0"},
+                    "y": {"type": "number", "description": "Top-left y, default 0"}
+                }
+            }),
+            CHART_UPDATE_FIELDS,
+            false,
+        ),
         read_only: false,
         destructive: false,
         execute: |host, req| add_chart_run(host, req).map_err(RpcError::from),
@@ -192,22 +319,27 @@ fn add_image_op() -> OpSpec {
     OpSpec {
         name: "add_image",
         description: "Import an image file from disk as a picture item. Decodes the file \
-(absolute path), registers the asset so save embeds it into the .prz. One undo \
+(absolute path), registers the asset so save embeds it into the .prz. Also accepts \
+update-aligned fields: link, opacity, grayscale, crop. One undo \
 step. Returns the new item id and sizes (original width/height, displayed w/h).",
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Absolute image file path (png/jpg/gif/webp/bmp)"
+        input_schema: shared_schema(
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute image file path (png/jpg/gif/webp/bmp)"
+                    },
+                    "x": {"type": "number", "description": "Top-left x, default 0"},
+                    "y": {"type": "number", "description": "Top-left y, default 0"},
+                    "w": {"type": "number", "description": "Display width in canvas px; default = original; giving only one of w/h keeps the aspect ratio"},
+                    "h": {"type": "number", "description": "Display height in canvas px; same default/aspect rule as w"}
                 },
-                "x": {"type": "number", "description": "Top-left x, default 0"},
-                "y": {"type": "number", "description": "Top-left y, default 0"},
-                "w": {"type": "number", "description": "Display width in canvas px; default = original; giving only one of w/h keeps the aspect ratio"},
-                "h": {"type": "number", "description": "Display height in canvas px; same default/aspect rule as w"}
-            },
-            "required": ["path"]
-        }),
+                "required": ["path"]
+            }),
+            IMAGE_UPDATE_FIELDS,
+            false,
+        ),
         read_only: false,
         destructive: false,
         execute: |host, req| add_image_run(host, req).map_err(RpcError::from),
@@ -220,47 +352,53 @@ fn add_line_op() -> OpSpec {
         description: "Create a polyline (straight or curved path) from explicit points in \
 canvas coordinates. Use closed:true for a closed shape (requires >= 3 points) which can \
 take a fill; arrowheads are optional at either end. Points are normalized to the item's \
-bounding box automatically. One undo step. Returns the new item id.",
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "points": {
-                    "type": "array",
-                    "items": {
+bounding box automatically. Also accepts update-aligned fields: link, color (alias of \
+'stroke'; pass only one), dash, fill_style, sloppiness, label, start_binding, end_binding. \
+One undo step. Returns the new item id.",
+        input_schema: shared_schema(
+            json!({
+                "type": "object",
+                "properties": {
+                    "points": {
                         "type": "array",
-                        "items": {"type": "number"},
+                        "items": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 2,
+                            "maxItems": 2
+                        },
                         "minItems": 2,
-                        "maxItems": 2
+                        "description": "Polyline vertices as [x, y] canvas coordinates, at least 2"
                     },
-                    "minItems": 2,
-                    "description": "Polyline vertices as [x, y] canvas coordinates, at least 2"
+                    "closed": {"type": "boolean", "description": "Close the path; requires >= 3 points, default false"},
+                    "curve_type": {
+                        "type": "string",
+                        "enum": ["straight", "curved"],
+                        "description": "Line interpolation, default straight"
+                    },
+                    "start_arrow": {
+                        "anyOf": [
+                            {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
+                            {"type": "null"}
+                        ],
+                        "description": "Arrowhead at the first point; null/omitted = none"
+                    },
+                    "end_arrow": {
+                        "anyOf": [
+                            {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
+                            {"type": "null"}
+                        ],
+                        "description": "Arrowhead at the last point; null/omitted = none"
+                    },
+                    "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
+                    "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
+                    "fill": {"type": "string", "description": "Fill color for a closed line (closed: true only); omit for no fill"}
                 },
-                "closed": {"type": "boolean", "description": "Close the path; requires >= 3 points, default false"},
-                "curve_type": {
-                    "type": "string",
-                    "enum": ["straight", "curved"],
-                    "description": "Line interpolation, default straight"
-                },
-                "start_arrow": {
-                    "anyOf": [
-                        {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
-                        {"type": "null"}
-                    ],
-                    "description": "Arrowhead at the first point; null/omitted = none"
-                },
-                "end_arrow": {
-                    "anyOf": [
-                        {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
-                        {"type": "null"}
-                    ],
-                    "description": "Arrowhead at the last point; null/omitted = none"
-                },
-                "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
-                "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
-                "fill": {"type": "string", "description": "Fill color for a closed line (closed: true only); omit for no fill"}
-            },
-            "required": ["points"]
-        }),
+                "required": ["points"]
+            }),
+            LINE_UPDATE_FIELDS,
+            true,
+        ),
         read_only: false,
         destructive: false,
         execute: |host, req| add_line_run(host, req).map_err(RpcError::from),
@@ -272,33 +410,38 @@ fn add_polygon_op() -> OpSpec {
         name: "add_polygon",
         description: "Create a closed polygon from explicit points in canvas coordinates \
 (at least 3 points, e.g. a triangle or pentagon). Optional curved sides via curve_type and \
-an optional fill. Points are normalized to the item's bounding box automatically. One undo \
-step. Returns the new item id.",
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "points": {
-                    "type": "array",
-                    "items": {
+an optional fill. Points are normalized to the item's bounding box automatically. Also \
+accepts update-aligned fields: link, color (alias of 'stroke'; pass only one), dash, \
+fill_style, sloppiness, label. One undo step. Returns the new item id.",
+        input_schema: shared_schema(
+            json!({
+                "type": "object",
+                "properties": {
+                    "points": {
                         "type": "array",
-                        "items": {"type": "number"},
-                        "minItems": 2,
-                        "maxItems": 2
+                        "items": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 2,
+                            "maxItems": 2
+                        },
+                        "minItems": 3,
+                        "description": "Polygon vertices as [x, y] canvas coordinates, at least 3"
                     },
-                    "minItems": 3,
-                    "description": "Polygon vertices as [x, y] canvas coordinates, at least 3"
+                    "curve_type": {
+                        "type": "string",
+                        "enum": ["straight", "curved"],
+                        "description": "Edge interpolation, default straight"
+                    },
+                    "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
+                    "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
+                    "fill": {"type": "string", "description": "Fill color; omit for no fill"}
                 },
-                "curve_type": {
-                    "type": "string",
-                    "enum": ["straight", "curved"],
-                    "description": "Edge interpolation, default straight"
-                },
-                "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
-                "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
-                "fill": {"type": "string", "description": "Fill color; omit for no fill"}
-            },
-            "required": ["points"]
-        }),
+                "required": ["points"]
+            }),
+            POLYGON_UPDATE_FIELDS,
+            true,
+        ),
         read_only: false,
         destructive: false,
         execute: |host, req| add_polygon_run(host, req).map_err(RpcError::from),
@@ -311,47 +454,53 @@ fn add_elbow_op() -> OpSpec {
         description: "Create an orthogonal (elbow) connector between two canvas points. \
 Routing is derived automatically from the two endpoints; an arrowhead at the end is enabled \
 by default (pass end_arrow: null to remove it; start_arrow optional). roundness rounds the \
-corners (0..1). One undo step. Returns the new item id.",
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "points": {
-                    "type": "array",
-                    "items": {
+corners (0..1). Also accepts update-aligned fields: link, color (alias of 'stroke'; pass \
+only one), dash, sloppiness, label, start_binding, end_binding. One undo step. \
+Returns the new item id.",
+        input_schema: shared_schema(
+            json!({
+                "type": "object",
+                "properties": {
+                    "points": {
                         "type": "array",
-                        "items": {"type": "number"},
+                        "items": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 2,
+                            "maxItems": 2
+                        },
                         "minItems": 2,
-                        "maxItems": 2
+                        "maxItems": 2,
+                        "description": "Exactly two endpoints as [x, y] canvas coordinates"
                     },
-                    "minItems": 2,
-                    "maxItems": 2,
-                    "description": "Exactly two endpoints as [x, y] canvas coordinates"
+                    "start_arrow": {
+                        "anyOf": [
+                            {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
+                            {"type": "null"}
+                        ],
+                        "description": "Arrowhead at the first endpoint; null/omitted = none"
+                    },
+                    "end_arrow": {
+                        "anyOf": [
+                            {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
+                            {"type": "null"}
+                        ],
+                        "description": "Arrowhead at the second endpoint; default arrow, null removes it"
+                    },
+                    "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
+                    "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
+                    "roundness": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1,
+                        "description": "Corner roundness ratio, default 0 (right angles)"
+                    }
                 },
-                "start_arrow": {
-                    "anyOf": [
-                        {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
-                        {"type": "null"}
-                    ],
-                    "description": "Arrowhead at the first endpoint; null/omitted = none"
-                },
-                "end_arrow": {
-                    "anyOf": [
-                        {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
-                        {"type": "null"}
-                    ],
-                    "description": "Arrowhead at the second endpoint; default arrow, null removes it"
-                },
-                "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
-                "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
-                "roundness": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 1,
-                    "description": "Corner roundness ratio, default 0 (right angles)"
-                }
-            },
-            "required": ["points"]
-        }),
+                "required": ["points"]
+            }),
+            ELBOW_UPDATE_FIELDS,
+            true,
+        ),
         read_only: false,
         destructive: false,
         execute: |host, req| add_elbow_run(host, req).map_err(RpcError::from),
@@ -364,31 +513,35 @@ fn add_freedraw_op() -> OpSpec {
         description: "Create a freehand ink stroke from explicit canvas points (at least 2). \
 Optional per-point pressures in (0, 1] (default 1.0 = uniform width); stroke_width is the \
 base pen width in canvas px (default 4); color is the ink color. Points are stored as given \
-(no smoothing). One undo step. Returns the new item id.",
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "points": {
-                    "type": "array",
-                    "items": {
+(no smoothing). Also accepts update-aligned field: link. One undo step. Returns the new item id.",
+        input_schema: shared_schema(
+            json!({
+                "type": "object",
+                "properties": {
+                    "points": {
                         "type": "array",
-                        "items": {"type": "number"},
+                        "items": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 2,
+                            "maxItems": 2
+                        },
                         "minItems": 2,
-                        "maxItems": 2
+                        "description": "Centerline points as [x, y] canvas coordinates, at least 2"
                     },
-                    "minItems": 2,
-                    "description": "Centerline points as [x, y] canvas coordinates, at least 2"
+                    "pressures": {
+                        "type": "array",
+                        "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                        "description": "Per-point relative width multiplier in (0, 1], same length as points; omitted = all 1.0"
+                    },
+                    "stroke_width": {"type": "number", "description": "Base pen width in canvas px, default 4"},
+                    "color": {"type": "string", "description": "Ink color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"}
                 },
-                "pressures": {
-                    "type": "array",
-                    "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
-                    "description": "Per-point relative width multiplier in (0, 1], same length as points; omitted = all 1.0"
-                },
-                "stroke_width": {"type": "number", "description": "Base pen width in canvas px, default 4"},
-                "color": {"type": "string", "description": "Ink color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"}
-            },
-            "required": ["points"]
-        }),
+                "required": ["points"]
+            }),
+            FREEDRAW_UPDATE_FIELDS,
+            false,
+        ),
         read_only: false,
         destructive: false,
         execute: |host, req| add_freedraw_run(host, req).map_err(RpcError::from),
@@ -398,6 +551,7 @@ base pen width in canvas px (default 4); color is the ink color. Points are stor
 // ─────────────────────────── 迁移的旧创建命令 ───────────────────────────
 
 fn add_shape_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    check_stroke_color_conflict(req)?;
     let shape = match req_str(req, "shape")?.to_ascii_lowercase().as_str() {
         "rectangle" | "rect" => ShapeType::Rectangle,
         "ellipse" | "circle" => ShapeType::Ellipse,
@@ -438,8 +592,12 @@ fn add_shape_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
             *fill_follow_stroke = false;
         }
     }
-    let id = item.id;
-    host.session().push(Box::new(AddItem::new(item)));
+    let final_item = {
+        let scene = &host.session().scene;
+        apply_update_fields(scene, item, req, SHAPE_UPDATE_FIELDS)?
+    };
+    let id = final_item.id;
+    host.session().push(Box::new(AddItem::new(final_item)));
     Ok(json!({ "id": id.to_string() }))
 }
 
@@ -456,8 +614,12 @@ fn add_text_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
         None => [30, 30, 30, 255],
     };
     let item = Item::new_text(text, x, y, font_size, color);
-    let id = item.id;
-    host.session().push(Box::new(AddItem::new(item)));
+    let final_item = {
+        let scene = &host.session().scene;
+        apply_update_fields(scene, item, req, TEXT_UPDATE_FIELDS)?
+    };
+    let id = final_item.id;
+    host.session().push(Box::new(AddItem::new(final_item)));
     Ok(json!({ "id": id.to_string() }))
 }
 
@@ -589,8 +751,12 @@ fn add_chart_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
     let y = opt_f32(req, "y", 0.0)?;
     let points = labels.len();
     let item = Item::new_chart(chart_type, labels, values, x, y);
-    let id = item.id;
-    host.session().push(Box::new(AddItem::new(item)));
+    let final_item = {
+        let scene = &host.session().scene;
+        apply_update_fields(scene, item, req, CHART_UPDATE_FIELDS)?
+    };
+    let id = final_item.id;
+    host.session().push(Box::new(AddItem::new(final_item)));
     Ok(json!({ "id": id.to_string(), "points": points }))
 }
 
@@ -626,8 +792,12 @@ fn add_image_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
         w / ow,
         h / oh,
     );
-    let id = item.id;
-    host.session().push(Box::new(AddItem::new(item)));
+    let final_item = {
+        let scene = &host.session().scene;
+        apply_update_fields(scene, item, req, IMAGE_UPDATE_FIELDS)?
+    };
+    let id = final_item.id;
+    host.session().push(Box::new(AddItem::new(final_item)));
     Ok(json!({
         "id": id.to_string(),
         "width": img.width,
@@ -779,6 +949,7 @@ fn parse_roundness(req: &Value) -> Result<f32, String> {
 }
 
 fn add_line_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    check_stroke_color_conflict(req)?;
     let points = parse_points(req)?;
     if points.len() < 2 {
         return Err(format!(
@@ -830,12 +1001,17 @@ fn add_line_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
             *fill_follow_stroke = false;
         }
     }
-    let id = item.id;
-    host.session().push(Box::new(AddItem::new(item)));
+    let final_item = {
+        let scene = &host.session().scene;
+        apply_update_fields(scene, item, req, LINE_UPDATE_FIELDS)?
+    };
+    let id = final_item.id;
+    host.session().push(Box::new(AddItem::new(final_item)));
     Ok(json!({ "id": id.to_string() }))
 }
 
 fn add_polygon_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    check_stroke_color_conflict(req)?;
     let points = parse_points(req)?;
     if points.len() < 3 {
         return Err(format!(
@@ -871,12 +1047,17 @@ fn add_polygon_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String>
             *fill_follow_stroke = false;
         }
     }
-    let id = item.id;
-    host.session().push(Box::new(AddItem::new(item)));
+    let final_item = {
+        let scene = &host.session().scene;
+        apply_update_fields(scene, item, req, POLYGON_UPDATE_FIELDS)?
+    };
+    let id = final_item.id;
+    host.session().push(Box::new(AddItem::new(final_item)));
     Ok(json!({ "id": id.to_string() }))
 }
 
 fn add_elbow_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    check_stroke_color_conflict(req)?;
     let points = parse_points(req)?;
     if points.len() != 2 {
         return Err(format!(
@@ -902,8 +1083,12 @@ fn add_elbow_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
     if let ItemKind::Shape { roundness: r, .. } = &mut item.kind {
         *r = roundness;
     }
-    let id = item.id;
-    host.session().push(Box::new(AddItem::new(item)));
+    let final_item = {
+        let scene = &host.session().scene;
+        apply_update_fields(scene, item, req, ELBOW_UPDATE_FIELDS)?
+    };
+    let id = final_item.id;
+    host.session().push(Box::new(AddItem::new(final_item)));
     Ok(json!({ "id": id.to_string() }))
 }
 
@@ -961,7 +1146,11 @@ fn add_freedraw_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String
         Some(v) => props::parse_color(v)?,
     };
     let item = Item::new_freedraw(&points, &pressures, stroke_width, color);
-    let id = item.id;
-    host.session().push(Box::new(AddItem::new(item)));
+    let final_item = {
+        let scene = &host.session().scene;
+        apply_update_fields(scene, item, req, FREEDRAW_UPDATE_FIELDS)?
+    };
+    let id = final_item.id;
+    host.session().push(Box::new(AddItem::new(final_item)));
     Ok(json!({ "id": id.to_string() }))
 }

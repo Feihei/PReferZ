@@ -811,7 +811,12 @@ pub(crate) fn inject_theme_defaults(line: &str, default_stroke: &StrokeStyle) ->
     if name == "add_text" {
         pairs.push(("color", color));
     } else {
-        pairs.push(("stroke", color));
+        // C2：add_shape 显式给了 update 对齐字段 color 时，不再补注主题 stroke，
+        // 否则会在创建 handler 里撞上 'stroke' / 'color' 二选一互斥校验。
+        let skip_stroke = name == "add_shape" && args.get("color").is_some_and(|v| !v.is_null());
+        if !skip_stroke {
+            pairs.push(("stroke", color));
+        }
         pairs.push(("stroke_width", json!(default_stroke.width as f64)));
     }
     let mut touched = false;
@@ -1618,6 +1623,34 @@ mod tests {
         let line = r#"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#;
         assert_eq!(inject_theme_defaults(line, &ds), line);
         assert_eq!(inject_theme_defaults("not json", &ds), "not json");
+    }
+
+    #[test]
+    fn theme_defaults_skip_stroke_when_color_given() {
+        let ds = StrokeStyle {
+            color: [200, 200, 210, 255],
+            width: 2.5,
+            ..StrokeStyle::default()
+        };
+        // add_shape 只给 color：不注入 stroke（满足创建端 stroke/color 互斥），仍注入 stroke_width
+        let line = r##"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_shape","arguments":{"shape":"rect","w":10,"h":5,"color":"#112233"}}}"##;
+        let out: Value = serde_json::from_str(&inject_theme_defaults(line, &ds)).unwrap();
+        let args = &out["params"]["arguments"];
+        assert!(args.get("stroke").is_none(), "{args}");
+        assert_eq!(args["color"], "#112233");
+        assert_eq!(args["stroke_width"], 2.5);
+
+        // color 为 null 或缺省 → 照旧注入主题 stroke
+        for line in [
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_shape","arguments":{"shape":"rect","w":10,"h":5,"color":null}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add_shape","arguments":{"shape":"rect","w":10,"h":5}}}"#,
+        ] {
+            let out: Value = serde_json::from_str(&inject_theme_defaults(line, &ds)).unwrap();
+            assert_eq!(
+                out["params"]["arguments"]["stroke"],
+                json!([200, 200, 210, 255])
+            );
+        }
     }
 
     #[test]

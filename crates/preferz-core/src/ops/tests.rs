@@ -2426,3 +2426,389 @@ fn copy_paste_bound_text_placement_and_undo() {
 fn select_only(doc: &mut TestDoc, id: ItemId) {
     call(doc, json!({"cmd": "select", "ids": [id]}));
 }
+
+// ─────────────────────────── C2 创建参数与 update 字段对齐 ───────────────────────────
+
+fn merge_json(base: &Value, extra: &Value) -> Value {
+    let mut obj = base.as_object().unwrap().clone();
+    for (k, v) in extra.as_object().unwrap() {
+        obj.insert(k.clone(), v.clone());
+    }
+    Value::Object(obj)
+}
+
+/// 比较 ItemKind 快照时剔除随机种子与文本测量缓存。
+fn norm_kind(item: &Item) -> Value {
+    let mut v = serde_json::to_value(&item.kind).unwrap();
+    if let Some(inner) = v
+        .as_object_mut()
+        .and_then(|m| m.values_mut().next())
+        .and_then(Value::as_object_mut)
+    {
+        inner.remove("seed");
+        inner.remove("measured_size");
+    }
+    v
+}
+
+fn assert_create_update_parity(base: Value, shared: Value) {
+    let mut doc = TestDoc::new();
+    doc.canned_image = Some(RpcImage {
+        texture_id: 9,
+        filename: Some("c2.png".to_string()),
+        width: 200,
+        height: 100,
+    });
+
+    // A：创建时直接带共享字段（必须只占一步 undo）
+    let u_before = undo_len(&doc);
+    let ra = call(&mut doc, merge_json(&base, &shared));
+    assert_eq!(ra["ok"], true, "create with shared fields failed: {ra}");
+    let id_a = ItemId::parse_str(ra["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        undo_len(&doc),
+        u_before + 1,
+        "create must push one undo entry"
+    );
+    let ia = doc.session.scene.get_item(&id_a).unwrap().clone();
+
+    // 一步 undo 完整移除，redo 恢复带完整样式的快照
+    assert!(undo(&mut doc));
+    assert!(doc.session.scene.get_item(&id_a).is_none());
+    let _ = call(&mut doc, json!({"cmd": "redo"}));
+    let ir = doc
+        .session
+        .scene
+        .get_item(&id_a)
+        .expect("redo restores created item");
+    assert_eq!(norm_kind(ir), norm_kind(&ia));
+    assert_eq!(ir.link, ia.link);
+
+    // B：基础创建后再 update 同一组共享字段 → 最终样式与 link 应与 A 一致
+    let rb = call(&mut doc, base);
+    assert_eq!(rb["ok"], true, "{rb}");
+    let id_b = ItemId::parse_str(rb["id"].as_str().unwrap()).unwrap();
+    let ureq = merge_json(
+        &json!({"cmd": "update", "ids": [id_b.to_string()]}),
+        &shared,
+    );
+    let ru = call(&mut doc, ureq);
+    assert_eq!(ru["ok"], true, "update failed: {ru}");
+    let ib = doc.session.scene.get_item(&id_b).unwrap();
+    assert_eq!(ia.link, ib.link);
+    assert_eq!(norm_kind(&ia), norm_kind(ib));
+    assert!(
+        approx(ia.transform.pos.x, ib.transform.pos.x)
+            && approx(ia.transform.pos.y, ib.transform.pos.y)
+            && approx(ia.transform.scale.x, ib.transform.scale.x)
+            && approx(ia.transform.scale.y, ib.transform.scale.y),
+        "transform mismatch: {:?} vs {:?}",
+        ia.transform,
+        ib.transform
+    );
+}
+
+#[test]
+fn c2_create_shared_fields_match_update_and_single_undo() {
+    // 1. add_shape：dash / fill_style / sloppiness / roundness / link / color
+    assert_create_update_parity(
+        json!({"cmd": "add_shape", "shape": "rect", "x": 10, "y": 20, "w": 120, "h": 80, "fill": "#ffeedd"}),
+        json!({
+            "link": "https://example.com/shape",
+            "color": "#123456",
+            "dash": "dashed",
+            "fill_style": "hachure",
+            "sloppiness": "artist",
+            "roundness": 0.3
+        }),
+    );
+    // 2. add_shape 用 width/height 别名：不得误触 update Frame-only 的 width 报错
+    assert_create_update_parity(
+        json!({"cmd": "add_shape", "shape": "ellipse", "width": 100, "height": 60}),
+        json!({"link": "https://example.com/ellipse", "dash": "dotted", "color": "#445566"}),
+    );
+    // 3. add_text
+    assert_create_update_parity(
+        json!({"cmd": "add_text", "text": "hello", "x": 5, "y": 6, "font_size": 22}),
+        json!({
+            "link": "https://example.com/t",
+            "background": "#eeffee",
+            "font_family": "handwriting",
+            "align_h": "left",
+            "align_v": "top"
+        }),
+    );
+    // 4. add_line（闭合、带填充与图案）
+    assert_create_update_parity(
+        json!({"cmd": "add_line", "points": [[10, 10], [110, 10], [110, 90]], "closed": true, "stroke_width": 3, "fill": "#ffee00"}),
+        json!({
+            "link": "https://line.example",
+            "color": "#aa0000",
+            "dash": "dotted",
+            "fill_style": "zigzag",
+            "sloppiness": "architect",
+            "label": "edge A"
+        }),
+    );
+    // 5. add_polygon
+    assert_create_update_parity(
+        json!({"cmd": "add_polygon", "points": [[0, 0], [60, 0], [30, 50]], "fill": "#ffe0e0"}),
+        json!({
+            "link": "https://poly.example",
+            "color": "#00aa00",
+            "fill_style": "crosshatch",
+            "sloppiness": "cartoonist",
+            "label": "tri"
+        }),
+    );
+    // 6. add_elbow
+    assert_create_update_parity(
+        json!({"cmd": "add_elbow", "points": [[0, 0], [100, 100]], "roundness": 0.2}),
+        json!({
+            "link": "https://elbow.example",
+            "color": "#0000aa",
+            "dash": "dashed",
+            "sloppiness": "artist",
+            "label": "conn"
+        }),
+    );
+    // 7. add_freedraw（link）
+    assert_create_update_parity(
+        json!({"cmd": "add_freedraw", "points": [[0, 0], [10, 4], [20, 0]], "color": "#222222", "stroke_width": 4}),
+        json!({"link": "https://draw.example"}),
+    );
+    // 8. add_chart（color / stroke_width / sloppiness / link）
+    assert_create_update_parity(
+        json!({"cmd": "add_chart", "labels": ["a", "b"], "values": [3, 7], "chart_type": "line"}),
+        json!({
+            "link": "https://chart.example",
+            "color": "#3355ff",
+            "stroke_width": 5,
+            "sloppiness": "artist"
+        }),
+    );
+    // 9. add_image（link / opacity / grayscale / crop，像素坐标 crop）
+    assert_create_update_parity(
+        json!({"cmd": "add_image", "path": "c2.png", "x": 40, "y": 50, "w": 120}),
+        json!({
+            "link": "https://img.example",
+            "opacity": 0.5,
+            "grayscale": true,
+            "crop": {"x": 10, "y": 5, "width": 80, "height": 40}
+        }),
+    );
+
+    // 10. 创建即带端点绑定与 label（add_line / add_elbow）：与先建线再 update 的绑定结果一致
+    for (cmd, extra_points) in [
+        ("add_line", json!({"points": [[0, 50], [400, 50]]})),
+        ("add_elbow", json!({"points": [[0, 50], [400, 50]]})),
+    ] {
+        let mut doc = TestDoc::new();
+        let ca = add_shape_at(&mut doc, 0.0, 0.0, 100.0, 100.0);
+        let cb = add_shape_at(&mut doc, 300.0, 0.0, 100.0, 100.0);
+        let bind = json!({
+            "start_binding": ca.to_string(),
+            "end_binding": cb.to_string(),
+            "label": "linked"
+        });
+        let base_req = merge_json(&json!({"cmd": cmd}), &extra_points);
+        let u_before = undo_len(&doc);
+        let ra = call(&mut doc, merge_json(&base_req, &bind));
+        assert_eq!(ra["ok"], true, "{cmd} create-bound failed: {ra}");
+        assert_eq!(undo_len(&doc), u_before + 1);
+        let id_a = ItemId::parse_str(ra["id"].as_str().unwrap()).unwrap();
+        let ia = doc.session.scene.get_item(&id_a).unwrap().clone();
+
+        let rb = call(&mut doc, base_req);
+        let id_b = ItemId::parse_str(rb["id"].as_str().unwrap()).unwrap();
+        let ru = call(
+            &mut doc,
+            merge_json(&json!({"cmd": "update", "ids": [id_b.to_string()]}), &bind),
+        );
+        assert_eq!(ru["ok"], true, "{ru}");
+        let ib = doc.session.scene.get_item(&id_b).unwrap();
+        assert_eq!(norm_kind(&ia), norm_kind(ib), "{cmd} bound kind differs");
+        assert!(approx(ia.transform.pos.x, ib.transform.pos.x));
+        assert!(approx(ia.transform.pos.y, ib.transform.pos.y));
+
+        assert!(undo(&mut doc)); // 撤掉 B 的 update
+        assert!(undo(&mut doc)); // 撤掉 B 的创建
+        assert!(doc.session.scene.get_item(&id_b).is_none());
+        assert!(undo(&mut doc)); // 一步撤掉 A 的创建+绑定
+        assert!(doc.session.scene.get_item(&id_a).is_none());
+    }
+}
+
+#[test]
+fn c2_create_shared_fields_validation_atomic_and_schema() {
+    let mut doc = TestDoc::new();
+    let keep = add_shape_at(&mut doc, 0.0, 0.0, 50.0, 50.0);
+    select_only(&mut doc, keep);
+    doc.canned_image = Some(RpcImage {
+        texture_id: 7,
+        filename: None,
+        width: 100,
+        height: 100,
+    });
+    let missing = uuid::Uuid::new_v4().to_string();
+
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            json!({"cmd": "add_shape", "shape": "rect", "w": 10, "h": 10, "stroke": "#ff0000", "color": "#00ff00"}),
+            "fields 'stroke' and 'color' are aliases here; pass only one",
+        ),
+        (
+            json!({"cmd": "add_line", "points": [[0, 0], [10, 0]], "stroke": "#ff0000", "color": "#00ff00"}),
+            "fields 'stroke' and 'color' are aliases here; pass only one",
+        ),
+        (
+            json!({"cmd": "add_shape", "shape": "ellipse", "w": 10, "h": 10, "roundness": 0.4}),
+            "field 'roundness' does not apply",
+        ),
+        (
+            json!({"cmd": "add_shape", "shape": "rect", "w": 10, "h": 10, "fill_style": "hachure"}),
+            "field 'fill_style' does not apply",
+        ),
+        (
+            json!({"cmd": "add_shape", "shape": "rect", "w": 10, "h": 10, "color": 123}),
+            "",
+        ),
+        (
+            json!({"cmd": "add_shape", "shape": "rect", "w": 10, "h": 10, "link": 123}),
+            "",
+        ),
+        (
+            json!({"cmd": "add_shape", "shape": "rect", "w": 10, "h": 10, "sloppiness": "ultra"}),
+            "",
+        ),
+        (
+            json!({"cmd": "add_image", "path": "x.png", "opacity": "opaque"}),
+            "",
+        ),
+        (
+            json!({"cmd": "add_image", "path": "x.png", "crop": {"x": 0, "y": 0, "width": 0, "height": 10}}),
+            "",
+        ),
+        (
+            json!({"cmd": "add_line", "points": [[0, 0], [10, 0]], "start_binding": missing}),
+            "",
+        ),
+        (
+            json!({"cmd": "add_line", "points": [[0, 0], [10, 0]], "label": 123}),
+            "",
+        ),
+        (
+            json!({"cmd": "add_chart", "labels": ["a"], "values": [1], "sloppiness": "rough"}),
+            "",
+        ),
+        (
+            json!({"cmd": "add_line", "points": [[0, 0], [10, 0]], "fill": "#ff0000"}),
+            "requires a closed line",
+        ),
+    ];
+    for (req, needle) in cases {
+        let items_before = doc.session.scene.items.len();
+        let undo_before = undo_len(&doc);
+        let resp = call(&mut doc, req);
+        assert_eq!(resp["ok"], false, "expected failure: {resp}");
+        let err = resp["error"].as_str().unwrap_or_default();
+        assert!(!err.is_empty(), "{resp}");
+        if !needle.is_empty() {
+            assert!(err.contains(needle), "expected '{needle}' in '{err}'");
+        }
+        assert_eq!(doc.session.scene.items.len(), items_before, "items changed");
+        assert_eq!(undo_len(&doc), undo_before, "undo stack changed on error");
+        assert!(
+            doc.session.scene.selection.len() == 1 && doc.session.scene.selection_contains(&keep),
+            "selection changed on error"
+        );
+    }
+
+    // schema 同源：白名单字段 schema（去 description）与 props::field_specs() 完全一致
+    let expected: std::collections::HashMap<&str, Value> = crate::props::field_specs()
+        .iter()
+        .map(|s| (s.name, s.schema.clone()))
+        .collect();
+    let strip_desc = |mut v: Value| {
+        if let Some(o) = v.as_object_mut() {
+            o.remove("description");
+        }
+        v
+    };
+    let shared_cases: &[(&str, &[&str])] = &[
+        (
+            "add_shape",
+            &[
+                "link",
+                "color",
+                "dash",
+                "fill_style",
+                "sloppiness",
+                "roundness",
+            ],
+        ),
+        (
+            "add_text",
+            &["link", "background", "font_family", "align_h", "align_v"],
+        ),
+        (
+            "add_line",
+            &[
+                "link",
+                "color",
+                "dash",
+                "fill_style",
+                "sloppiness",
+                "label",
+                "start_binding",
+                "end_binding",
+            ],
+        ),
+        (
+            "add_polygon",
+            &["link", "color", "dash", "fill_style", "sloppiness", "label"],
+        ),
+        (
+            "add_elbow",
+            &[
+                "link",
+                "color",
+                "dash",
+                "sloppiness",
+                "label",
+                "start_binding",
+                "end_binding",
+            ],
+        ),
+        ("add_freedraw", &["link"]),
+        (
+            "add_chart",
+            &["link", "color", "stroke_width", "sloppiness"],
+        ),
+        ("add_image", &["link", "opacity", "grayscale", "crop"]),
+    ];
+    for &(op_name, fields) in shared_cases {
+        let spec = find(op_name).expect("op in registry");
+        let props_obj = spec.input_schema["properties"].as_object().unwrap();
+        for &f in fields {
+            let actual = props_obj
+                .get(f)
+                .unwrap_or_else(|| panic!("{op_name} schema missing {f}"));
+            assert_eq!(
+                strip_desc(actual.clone()),
+                strip_desc(expected[f].clone()),
+                "{op_name}.{f} schema diverged from update"
+            );
+        }
+    }
+    for escape in ["add_item", "add_mermaid"] {
+        let spec = find(escape).unwrap();
+        let props_obj = spec.input_schema["properties"].as_object().unwrap();
+        for f in ["link", "sloppiness", "fill_style", "dash"] {
+            assert!(
+                props_obj.get(f).is_none(),
+                "{escape} must not advertise {f}"
+            );
+        }
+    }
+}

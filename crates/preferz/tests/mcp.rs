@@ -1773,3 +1773,103 @@ fn v4_binding_fields_end_to_end() {
     p.close_stdin();
     let _ = p.child.wait();
 }
+
+/// C2：创建类工具直接接受 `update` 对齐的样式 / link 字段，单条 undo 一步撤回。
+#[test]
+fn c2_creation_style_fields_end_to_end() {
+    let mut p = McpProc::spawn(&["--mcp"]);
+    p.send(&rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    ));
+    assert_eq!(p.read()["result"]["protocolVersion"], "2025-06-18");
+    p.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+    p.send(&rpc(2, "tools/list", json!({})));
+    let tools = p.read()["result"]["tools"].as_array().unwrap().clone();
+    assert_eq!(tools.len(), 37);
+    for (name, fields) in [
+        ("add_shape", &["link", "sloppiness", "dash", "color"][..]),
+        ("add_line", &["label", "start_binding", "fill_style"][..]),
+        ("add_chart", &["color", "sloppiness", "stroke_width"][..]),
+        ("add_image", &["opacity", "grayscale", "crop"][..]),
+    ] {
+        let def = tools.iter().find(|t| t["name"] == name).unwrap();
+        for f in fields {
+            assert!(
+                def["inputSchema"]["properties"].get(f).is_some(),
+                "{name} schema missing {f}"
+            );
+        }
+    }
+
+    let (e, a) = tool_call(
+        &mut p,
+        3,
+        "add_shape",
+        json!({
+            "shape": "rect", "x": 10, "y": 20, "w": 120, "h": 60,
+            "color": "#112233", "fill": "#fff0aa", "fill_style": "crosshatch",
+            "dash": "dashed", "sloppiness": "artist", "link": "https://example.com/item"
+        }),
+    );
+    assert!(!e, "{a}");
+    let sid = a["id"].as_str().unwrap().to_string();
+
+    let (e, listed) = tool_call(&mut p, 4, "list", json!({"ids": [sid], "full": true}));
+    assert!(!e, "{listed}");
+    let it = &listed["items"][0];
+    assert_eq!(it["link"], "https://example.com/item");
+    assert_eq!(
+        it["kind"]["Shape"]["stroke"]["color"],
+        json!([17, 34, 51, 255])
+    );
+    assert_eq!(it["kind"]["Shape"]["fill"], json!([255, 240, 170, 255]));
+
+    // 一次 undo 即撤掉整个创建（含样式），redo 完整恢复
+    let (e, u) = tool_call(&mut p, 5, "undo", json!({}));
+    assert!(!e, "{u}");
+    let (_, listed) = tool_call(&mut p, 6, "list", json!({"full": true}));
+    assert_eq!(listed["items"].as_array().unwrap().len(), 0);
+
+    let (e, r) = tool_call(&mut p, 7, "redo", json!({}));
+    assert!(!e, "{r}");
+    let (_, listed) = tool_call(&mut p, 8, "list", json!({"full": true}));
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["items"][0]["link"], "https://example.com/item");
+    assert_eq!(
+        listed["items"][0]["kind"]["Shape"]["stroke"]["color"],
+        json!([17, 34, 51, 255])
+    );
+
+    // add_chart 创建即带系列色与手绘粗糙度
+    let (e, c) = tool_call(
+        &mut p,
+        9,
+        "add_chart",
+        json!({"labels": ["a", "b"], "values": [1, 2], "color": "#445566", "sloppiness": "artist"}),
+    );
+    assert!(!e, "{c}");
+
+    // stroke 与 color 同时给 → 冲突报错、无残留 item、会话继续可用
+    let (e, bad) = tool_call(
+        &mut p,
+        10,
+        "add_shape",
+        json!({"shape": "rect", "w": 10, "h": 10, "stroke": "#ff0000", "color": "#00ff00"}),
+    );
+    assert!(e, "expected isError for stroke+color conflict");
+    assert!(bad["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("pass only one"));
+    let (_, listed) = tool_call(&mut p, 11, "list", json!({}));
+    assert_eq!(listed["items"].as_array().unwrap().len(), 2);
+
+    let (e, st) = tool_call(&mut p, 12, "stats", json!({}));
+    assert!(!e, "session must stay alive after error: {st}");
+
+    p.close_stdin();
+    let _ = p.child.wait();
+}
