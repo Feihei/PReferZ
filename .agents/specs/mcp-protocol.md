@@ -249,10 +249,11 @@
       （`EditShapePoints` 新增 `preview_already_applied` 字段，默认 `true` 保持 GUI 预览拖拽路径行为
       不变；RPC 传 `false` 让 push 正常 `redo` 应用）。redo 写新 points（同步 `base_size`）/新绑定/新
       axis，undo 对称还原旧 points/旧绑定/旧 axis，与几何、标签等其它 update 命令同进一条 `MultiCommand`。
-  - 与其它字段联动：若同请求对**绑定目标本身**做了移动（如先更新矩形 `x`，再对它绑定线），`plan`
-    内端点解析基于**调用前**的场景坐标计算快照；`session.push` 时 `MultiCommand` 内若 `TransformItem`
-    在其后执行，其内部 `apply_transform` 会调 `scene.resolve_bindings` 自动把已绑定端点推到新锚点位置
-    （`resolve_bindings` 中锚点分支幂等），最终画布端点仍落在目标新位置的同一锚点上。
+  - 与其它字段联动：`MultiCommand` 中 `EditShapePoints` 排在 `TransformItem` 之前执行；若同一次
+    `update` 平移了**绑定目标本身**（如 `ids` 同时含目标与连线并给 `x`/`y`），后续 `TransformItem`
+    的 `apply_transform` 会调 `scene.resolve_bindings` 自动把已绑定端点推到目标新位置的锚点处
+    （锚点分支幂等），最终端点仍落在目标新位置的同一锚点上。不针对「同一请求同时旋转被绑线与其
+    目标」的多元素混合变换做额外坐标重投影（端点快照按调用前 `sim` 几何求解）。
 - **`container_id`（`SetTextContainer`）**：
   - 仅 `Text` 支持（`container_id` 字段本身只在 `ItemKind::Text` 上）；值为 string UUID 或 `null`，
     非字符串非 null 报 `field 'container_id' must be an item UUID string or null`，非法 UUID 报错。
@@ -612,13 +613,13 @@ pub struct OpSpec {
   `creation_ops_end_to_end`、`export_headless_reports_structured_error`、`viewport_tool_controls_session_view`、
   `present_headless_reports_structured_error`、`clipboard_and_select_modes_end_to_end` 与
   headless `save` 冲突错误码透传）。
-- V4 绑定字段锚点：`props.rs` 单测 `v4_label_and_container_fields`（`label` 线性适用/空串归一/矩形族
-  不适用、`container_id` 绑定/解绑/不可作容器目标报错且原子不变、`SetShapeLabel`/`SetTextContainer`
-  undo/redo）与 `v4_endpoint_bindings_anchor_and_undo`（UUID 简写自动最近轮廓锚点固化、对象 `anchor`
-  显式局部坐标、两端同时绑定、解绑保持端点位置、不可绑定目标（线类/绑定文字/Frame 外自由文本对照
-  或非 bindable kind）与未知 key/坏 anchor 报错且 `changed:false` 原子、目标移动后 `resolve_bindings`
-  锚点跟随、一次 `update` 一条 undo 完整还原 points/绑定/axis、`EditShapePoints` 默认
-  `skip_first_redo=true` 与 RPC 传 `false` 兼容）；schema 集合含 4 个新字段；`list` 摘要回读绑定与标签；
-  集成 `tests/mcp.rs` 新增 `v4_binding_fields_end_to_end`（`tools/call` 建矩形与连线 → 绑定端点 → 移动
-  矩形端点跟随 → 设置/清空边标签 → 文字绑定 `container_id` → 一步 undo 还原）。
+- V4 绑定字段锚点：`rpc/update.rs` 单测 `v4_label_and_container_fields`（`label` 线性适用/空串归一/矩形族
+  不适用、`container_id` 绑定/改绑/解绑/不可作容器目标报错且原子不变、Elbow label、`EditShapePoints`
+  默认 `skip_first_redo=true` 与 `with_preview_applied(false)` 兼容）与
+  `v4_endpoint_bindings_anchor_and_undo`（UUID 简写自动最近轮廓锚点固化、对象 `anchor` 显式局部坐标、
+  两端与 label 同时设置一条 undo 完整还原 points/绑定并 redo 恢复、解绑保持端点位置、自由 Text 可绑而
+  线类/绑定文字/不存在目标不可绑、未知 key 与坏 anchor 原子报错、目标移动后 `resolve_bindings` 锚点
+  跟随）；`props.rs` / `tools.rs` schema 集合含 4 个新字段；`list` 摘要回读绑定与标签；集成
+  `tests/mcp.rs` 的 `v4_binding_fields_end_to_end` 覆盖 `tools/call` 建矩形与连线、绑定与 `list` 摘要/
+  full 回读、文字绑定 `container_id` 与一步 undo 解绑。
 - 契约一旦变更，先改本文件再改代码与测试。

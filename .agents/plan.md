@@ -384,6 +384,7 @@
 | X1 导出 PNG / SVG（App-op 首个） | ✅ | `de228db`（spec）+ `bf494ea`（实现）：MCP 工具 32 → 33（11 手写 + 22 ops），638 passed, 2 ignored |
 | X2 视口控制 + 演示模式（`viewport` / `present`） | ✅ | `2c4998b`（spec）+ `9a8451b`（实现）：MCP 工具 33 → 35（11 手写 + 24 ops），643 passed, 2 ignored |
 | X3 剪贴板复制 / 粘贴 + `select` 模式补全（含 S4 / V5 `additive`） | ✅ | `dfa3236`（spec）+ `527ebae`（实现）：MCP 工具 35 → 37（7 手写 + 30 ops），S4 与 V5 一并闭环，650 passed, 2 ignored |
+| V4 绑定字段（`label` / `start_binding` / `end_binding` / `container_id`） | ✅ | `43788a5`（spec）+ `62259a4`（实现）：`update` 字段 35 → 39，653 passed, 2 ignored；V1–V5 字段路线全部闭环（V3 的 `follow_global_ratio` 按约暂缓） |
 
 ### S 批次：注册表迁移节奏（判断标准：该命令族马上要改 + 参数为平铺 JSON/无交互态/对应一条 undo + 已有三层测试兜底）
 
@@ -404,7 +405,7 @@ GUI 拖拽预览/缩放等瞬时交互；模态 UI（设置、导出对话框、
 | **V1** | `x` `y`（未旋转外框左上角，Excalidraw 语义）、`rotation`（绝对角度，度，绕视觉中心）、`flip_h` `flip_v`（绝对布尔，Text 不适用）；Pixmap `crop`（原图像素坐标 `{x,y,width,height}` \| null，越界报错，保持裁剪区原位） | 复用 `TransformItem`（`preview_applied=false`）与 `CropItems`（crop + transform 合并一条命令）；`Item` 新增 `canvas_center` / `unrotated_top_left` / `transform_with_rotation` / `transform_with_top_left`；绑定文字（`Scene::is_bound_text`）不参与几何字段；`list` 摘要 `x`/`y` 同义并新增 `rotation` 度 | ✅ `4610157` / `e055602` |
 | **V2** | Chart：`chart_type` / `labels` / `values` / 颜色 / 描边 / 抖动 | 新增 `SetChart` 类命令（图表目前建后不可改，GUI 也无属性面板） | ✅ `04ad138` / `b01f161`：字段落地 + `color`/`stroke_width`/`sloppiness` 扩至 Chart；`SetChart` 快照（不动 `seed`）；最终数据等长 ≥1 校验 |
 | **V3** | Frame：`name` / `width` / `height`；`follow_global_ratio` 暂缓 | 新增 `SetFrameName`（`Item::set_frame_name` 已有）、`SetFrameSize`（锚定定为**左上角**，同 `x`/`y` 口径；`width`/`height` 写有效尺寸、scale 归 1 并解除跟随全局）；`follow_global_ratio` 仍暂缓（需 `RpcDoc` 暴露全局比例） | ✅ `04ad138` / `b01f161` |
-| **V4** | Shape `label`（边标签）；端点绑定 `start_binding` / `end_binding`；`container_id` | 新增 `SetShapeLabel`；绑定类锚点语义复杂，单独设计 | ⏳ |
+| **V4** | Shape `label`（边标签）；端点绑定 `start_binding` / `end_binding`；`container_id` | 新增 `SetShapeLabel`；绑定类锚点语义复杂，单独设计 | ✅ `43788a5` / `62259a4`：新增 `label`（Polyline/Elbow）、`start_binding`/`end_binding`（UUID 简写自动最近轮廓锚点或 `{target, anchor}` 局部坐标显式锚点；null 解绑保持端点位置）、`container_id`（`shape_can_host_text` 容器校验）；`SetShapeLabel` + `SetTextContainer` 新命令 + 复用 `EditShapePoints`（`with_preview_applied(false)`）；`update` 字段 35 → 39，653 passed |
 | **V5** | Pixmap `normalize`；`select` 的 `additive` schema 暴露 | 先核对 GUI 语义 | ✅ `dfa3236` / `527ebae`（`select` 的 `additive`/`mode` 随 X3 落地；Pixmap `normalize` 已由 S2 独立 `normalize` op 提供，不重复入 `update`） |
 
 暂缓不入 `update`：`fixed_segments` / `points`（内部几何数据）、绑定内部缓存字段。
@@ -438,7 +439,8 @@ C1 + S3 已交付（2026-12-29，`6af96f9` / `04f1343`，MCP 工具 28 → 32（
 X1 已交付（2026-12-29，`de228db` / `bf494ea`，MCP 工具 32 → 33（11 手写 + 22 ops），638 passed, 2 ignored）；
 X2 已交付（2026-12-29，`2c4998b` / `9a8451b`，MCP 工具 33 → 35（11 手写 + 24 ops），643 passed, 2 ignored）；
 X3（含 S4 与 V5）已交付（2026-12-29，`dfa3236` / `527ebae`，MCP 工具 35 → 37（7 手写 + 30 ops），650 passed, 2 ignored）。
-**至此 MCP 命令注册表迁移与操作补全的既定批次只剩属性/创建收尾（V4 绑定字段、C2 创建参数与字段表对齐）**。
+V4 已交付（2026-12-29，`43788a5` / `62259a4`，`update` 字段 35 → 39，653 passed, 2 ignored）。
+**至此 MCP 命令注册表迁移与操作补全的既定批次只剩 C2（创建参数与 `update` 字段表对齐）**；V3 的 `follow_global_ratio` 按原决策继续暂缓。
 
 ---
 

@@ -2781,3 +2781,63 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **边界**：`paste` 不导入外部系统剪贴板文件/位图/图表数据（GUI 交互专属）；`select` 不自动扩展编组、
   显式 `ids` 精确选（与旧行为一致），`all` 跳过绑定文字；V4（绑定字段）与 C2（创建参数对齐字段表）仍为
   该路线图剩余待办，S 迁移批次 S1–S4 至此全部完成。
+
+### V4：`update` 边标签、端点绑定与文本容器绑定（2026-12-29，`43788a5` / `62259a4`）
+
+> 契约先行 `43788a5`（`specs/mcp-protocol.md` §6.2 字段表 + 新增 §6.3 绑定字段细则 + §8 锚点），
+> 实现 `62259a4`（归档为第三个 docs commit）；未 push。`update` 字段 **35 → 39**（含本批 4 个字段名：
+> `label`、`start_binding`、`end_binding`、`container_id`），MCP 工具总数不变（37）。V1–V5 字段路线
+> 至此全部闭环（V3 的 `follow_global_ratio` 开关按原决策继续暂缓），S/C/X/V 批次只剩 **C2**（创建参数与
+> `update` 字段表对齐）。
+
+- **`label`（边标签）**：仅作用于 `ShapeType::Polyline`（含直线/箭头）与 `ShapeType::Elbow`——与 GUI
+  `draw_edge_label` 渲染条件完全一致；矩形族报错 `field 'label' does not apply to the target items`。
+  string 写入（空串 `""` 归一为 `None`）、`null` 清除，非字符串非 null 报错。同值不生成命令。新增快照命令
+  `SetShapeLabel::new_batch`（`Item::set_label` 写回），undo/redo 正常触发（无 preview 标志）。
+- **`start_binding` / `end_binding`（端点绑定）**：
+  - 入参支持 `null`（解绑，端点位置留在原地）、UUID 字符串简写、`{"target": "<uuid>", "anchor"?: [x, y] | null}`；
+    未知 key、缺 `target`、坏 UUID、非 2 元有限数 `anchor` 均在改场景前报错。内部存 `Option<Option<BindingInput>>`
+    区分「未给」与「null 解绑」。
+  - 适用目标线类为 `Polyline` / `Elbow`；被绑目标资格与 GUI 拖拽完全同源（`Scene::binding_target` 改
+    `pub(crate)` 直接复用：`Rectangle`/`Ellipse`/`Diamond`、`Pixmap`、`Frame`、`Chart` 与未绑定自由 `Text` 可绑，
+    `Polyline`/`Elbow` 线类、`Freedraw` 与已挂在容器上的绑定文字不可绑；线类不可作目标天然排除了自绑定）。
+    目标不存在报 `no item with id <uuid>`，存在但不可绑报 `not a valid binding target`。
+  - **锚点坐标与端点几何**：`anchor` 为目标局部坐标（`local_to_canvas` 输入空间，如未缩放 100×60 矩形右边中点
+    `[100, 30]`，随目标缩放/旋转/平移映射到画布 `target.local_point_to_canvas`）；显式 anchor 原样存
+    `Some((ax, ay))`，省略或 `null` 时用 `snap::nearest_outline_point` 以线另一端当前画布位置求最近轮廓点，
+    并固化为 `target.canvas_to_local_point(np)`（`Some(local)`，与 GUI 落绑一致，目标移动时不沿边滑动）。
+  - 端点线局部新坐标用 `line.canvas_to_local_point(np)` 在**局部 `Scene` 克隆 `sim`** 上计算（先起点后终点依次
+    应用在同一 `sim` 上再统一取回快照），调 `set_line_points` 同步 `base_size` 并 `refresh_elbow_axis`。
+    命令复用 `EditShapePoints`（`new` + `with_binding_change` + `with_elbow_axis_change`），新增
+    `with_preview_applied(false)` 覆盖默认 `preview_already_applied = true`（默认 `true` 保持 GUI 拖拽预览
+    `skip_first_redo` 行为不变，RPC push 传 `false` 让首次 `redo` 正常写入快照）。一条线两端与 `label` 同时
+    修改合并进同一条 `MultiCommand`（`EditShapePoints` 排在 `TransformItem` 之前，若同请求平移绑定目标，后续
+    `apply_transform` 的 `resolve_bindings` 会把端点幂等推到目标新锚点），一次 undo 精确还原 points、两端绑定
+    与 elbow axis。不做多元素同请求旋转被绑线与目标的额外重投影（已在契约注明边界）。
+- **`container_id`（文本容器绑定）**：仅 `Text`；UUID string 绑定/改绑，`null` 解绑为自由文本。目标须存在且
+  满足 `Item::shape_can_host_text()`（矩形/椭圆/菱形或 `closed` Polyline；开放 Polyline / Elbow 报错含
+  `cannot host text`）。只改 `container_id`（新增 `Item::set_container_id` 与快照命令 `SetTextContainer::new_batch`），
+  不改 `transform` / 颜色 / 对齐 / `follow_stroke`：绑定后由渲染器按容器包围盒与对齐自动排版，解绑后按原
+  `transform.pos` 落位；一条 undo 恢复旧容器。解绑/绑定与 `label` 等字段同进一条 `MultiCommand`。
+- **回读与 schema**：`field_specs` 新增 4 个字段（`binding_field_schema` 生成 `anyOf` 联合 schema），
+  `tools.rs` `update` 描述补充绑定/标签/容器字段并删去「not supported yet」尾句，schema 字段集合断言与
+  `props` 字段表断言同步补入 4 个名字；`list` 摘要（`ops/session.rs`）在 Shape 上附带非空 `label` 与
+  `start_binding`/`end_binding`（序列化为 `{"target": uuid, "anchor": [...]}`），Text 摘要沿用已有 `container`；
+  `list(full:true)` 原始 JSON 同步可读。CLI `--help` 的 `update` 说明同步加入新字段名。
+
+### 测试与门禁（V4）
+
+- 新增单测 `rpc/update.rs`：`v4_label_and_container_fields`（label 设置/摘要回读/空串与 null 清除/同值无 undo/
+  类型错误/矩形不适用；container_id 绑定矩形→改绑→一条 undo/redo→解绑、开放折线与线类及不存在目标/坏 UUID/
+  非字符串全部原子失败不改容器不入 undo、不适用报错、Elbow label、`EditShapePoints` 默认 skip 与
+  `with_preview_applied(false)` 切换）与 `v4_endpoint_bindings_anchor_and_undo`（UUID 简写自动最近轮廓点与
+  `Some(local)` 固化、端点不动验证、显式局部 anchor 精确落点、目标平移后 `resolve_bindings` 跟随、自由 Text
+  可绑/绑定后文字不可绑、两端+label 一条 undo 精确还原 points/绑定并 redo 恢复、解绑位置不变、7 类坏输入
+  原子失败）。`props.rs` 与 `tools.rs` 字段集测试补 4 个新名。
+- 新增集成 `crates/preferz/tests/mcp.rs` 的 `v4_binding_fields_end_to_end`：真实子进程 `--mcp` 校验 `update`
+  schema 含 4 字段，创建两矩形与连线 → `tools/call update` 同请求绑定两端并设 `label` → `list` 摘要与 `full`
+  回读 target/anchor → 移动目标保持绑定 → 文本绑 `container_id` 并一步 `undo` 解绑、重新绑定再 `null` 解绑、
+  `label` 清空。
+- 门禁：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`（零警告）与
+  `cargo test --workspace` 全绿（**653 passed, 2 ignored**，较 X3 净增 3 个测试函数）。GUI 实窗连线吸附渲染与
+  容器文字排版联动、外部客户端配合锚点数值的手感列入人工复验。
