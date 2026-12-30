@@ -2971,3 +2971,24 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   缩放改字号并吸附）。`cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings`
   / `cargo test --workspace` 全绿（**673 passed, 2 ignored**：259 lib + 4 + 18 integration + 368 core +
   24 fileio，较上批净增 7 个测试）。
+
+### v0.10.0 发版前零散修复与依赖更新（2026-12-29 ~ 12-30）
+
+> 发版对账补记：E7 之后到 v0.10.0 tag 前的零散提交逐条归档（E7 两个提交上文已收录）。
+
+- **超链接角标悬停显示目标（`4839b5a` `feat(gui)`）**：`render_scene` 的链接角标 `↗` 从「仅点击打开」改为
+  `on_hover_text(link)`，悬停显示链接内容（URL / 本地路径）；`link_badge_rects` 收集逻辑不变。
+  新增 UI 级测试 `ui_level_link_badge_hover_shows_link`（`run_ui_frame` 增加返回本帧 `egui::Shape` 展平结果，
+  移入角标后静止等待 tooltip 延时，断言出现含链接文本的 `Shape::Text`）。
+- **修复链接输入框 Enter 误触发文字编辑（`f3bcd3e` `fix(gui)`）**：`Ctrl+K` 链接输入框聚焦时按 Enter 确认，
+  egui 0.38 单行 `TextEdit` 在 Enter 上主动 `surrender_focus`，同帧 `handle_shortcuts` 抢到同一次 Enter
+  进入选中图形的绑定文字编辑（用户报告场景）。`props.rs` 记录本帧链接输入框持焦/刚提交状态，快捷键层跳过
+  该次 Enter；新增 UI 级回归测试 `ui_level_link_enter_does_not_start_text_edit`（聚焦输入框 → 输入 URL →
+  Enter → 断言链接已写入且 `editing_text` 未启动）。
+- **依赖更新（`58fb18d` `chore(deps)`）**：`cargo update` 收掉 uuid 1.30、flate2 1.2 及若干 patch 版本。
+- **杂项（`5f75d1f` / `38944d3`）**：`.gitignore` 增 `.winc/` 编辑器目录；`plan.md` 同步 E 批次点菜顺序与
+  剩余无头导出缺口描述。
+- **文档同步（v0.10.0 发版前）**：`AGENTS.md` 的 MCP 工具数 18 → 37（7 手写 + 30 ops 注册表）；
+  `assets/help.prz` / `help-en.prz` 随版本号 bump 重生成（标题显示 v0.10.0）。
+- **门禁**：`cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` /
+  `cargo test --workspace`（**673 passed, 2 ignored**）全绿；E7 与链接两处 GUI 观感/手感已由用户真机复验通过。
