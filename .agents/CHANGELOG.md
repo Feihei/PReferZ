@@ -109,7 +109,7 @@
   `rebind_notice` 字段），`Action`/`Keymap` 查表派发层完整保留——后续 `default_map()` 出厂默认
   对齐 Excalidraw（Phase K 剩余项）即可，无需用户自定义入口
 
-## Phase I：图形元素类型统一（实施中，2026-09-01 起）
+## Phase I：图形元素类型统一（2026-09-01 ~ 09-02，已交付）
 
 > 决策点 I1–I4 拍板（见下方 §决策点归档）；设计文档 [`specs/phase-i-shape-unification.md`](specs/phase-i-shape-unification.md)。
 > 分四子阶段交付：A 数据模型 / B 渲染 / C 工具与 UI / D i18n+fileio+验收。

@@ -1,7 +1,7 @@
 # PReferZ 图形类型统一（Phase I）设计
 
 - 日期：2026-09-01
-- 状态：已拍板待实施（决策见 [../plan.md](../plan.md) §Phase I 决策点 I1–I4）
+- 状态：已实施（2026-09-01 ~ 09-02，子阶段 A–D 全部交付；交付归档与决策点见 [../CHANGELOG.md](../CHANGELOG.md) 的「Phase I：图形元素类型统一」与「决策点归档（D1–D6 / I1–I4 / L 系列）」）
 - 配套：本文在 [linear-object-design.md](linear-object-design.md) 已落地成果之上扩展。
   该文已完成 `Line/Arrow → Polyline` + 起终点 `ArrowHeadStyle` 统一；本文新增
   **曲线（straight/curved）、闭合多边形（closed Polyline）、Dot 箭头头、矩形圆角**，
