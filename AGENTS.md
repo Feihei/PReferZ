@@ -140,7 +140,7 @@ Documentation follows the llaia layout, all under `.agents/`:
 
 | Entry | Content |
 |---|---|
-| `.agents/plan.md` | Forward-looking roadmap: 待人工复验清单 + Excalidraw 对齐打磨批次的未完成项（#16 E2 / #17 批次 C / #20 剩余缺口 / #18）+ 远期。**Read first when picking up work.** 已交付项的归档在 `CHANGELOG.md`（含决策点 D/I/L 系列），不重复维护。 |
+| `.agents/plan.md` | Forward-looking roadmap: Excalidraw 打磨剩余项（#18 相乘叠合，先不做）+ E 批次剩余建议（E1 `.bee` 导入 / E2-Full 逐项锁 / E6 色板 / E8 调色）+ 远期 / 未决。**Read first when picking up work.** 已交付项的归档在 `CHANGELOG.md`（含决策点 D/I/L 系列），不重复维护。 |
 | `.agents/CHANGELOG.md` | Delivery archive of all completed work, 唯一归档处：每项的实现要点、测试计数、决策点（§D / §I / §L 系列）。 |
 | `.agents/specs/` | Design specs: `preferz-spec.md` (full design spec with phases, data models, API details), `shapes-and-frame-slides-design.md`, `linear-object-design.md`, `mcp-protocol.md` (MCP server protocol contract, 2026-07-28 dual-stack) |
 | `.agents/adr/` | Architecture decision records (NNNN-title, one decision each) |

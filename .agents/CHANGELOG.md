@@ -2532,7 +2532,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 ## 图片格式 / 保存与渲染性能批次（2026-12-23，`99ba2bd`）
 
 > 需求来源：粘贴 10MB 级 PNG 后保存慢、拖动画布卡；并评估图片格式、新增「粘贴为」（Ctrl+Alt+C）。
-> 规划见 plan.md「图片体积与保存/渲染性能」§F1–F7。
+> 决策点 F1–F7 见 [决策点与根因归档（F / CB / G 批次）](#archive-fcbg)。
 
 - **F-A 保存去重复写**：`preferz-fileio` 新增 `save_scene_shared`（`Arc<Vec<u8>>` 图片字节不拷贝）；`PrzFile::save_scene` 保留原签名委托；仅当本次保存确实删除了孤儿/全部 sqlar 条目时才 `VACUUM`（去掉每次保存的整库重写）；GUI `image_data_cache` 改为共享 `ImageBytesStore`（`Arc<Mutex<HashMap<u64, Arc<Vec<u8>>>>>`）+ `dirty_images`，普通保存只发送脏图片字节（另存为/autosave 仍全量）；`pending_saved_images` 保存成功后才清脏（保存途中新增的保留）。
 - **F-B 拖拽卡顿治理**：`display_texture_handle` / `downsample_rgba`（面积平均）将超过 `MAX_DISPLAY_TEXTURE_DIM = 2048` 的显示纹理降采样为预览纹理；`rgba_pixel_cache` 仍存全尺寸供导出/取色/灰度，离屏导出与 SVG 仍用全尺寸像素；打开/跟随重载的图片解码移入后台线程（`LoadOutcome.decoded`），`install_loaded_assets` 优先消费预解码结果（MCP 同步路径回退 UI 线程解码）。
@@ -2556,7 +2556,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 
 ## 保存丢图 P0 与剪贴板粘贴修复（2026-12-24，`57d05b5`、`0e844de`）
 
-> 规划与根因证据见 `plan.md` §G1、§CB 批次（规划文档 `6fffdef` 先行入库）。**已人工复验**（2026-12-24，Feihei）：G1 手测 + CB-B 7 项 + 首次 `Win+V` 延迟渲染跟进（`1d09d88`）全部通过。
+> 根因证据与决策点（CB1–CB4、G1 四环链路）见 [决策点与根因归档（F / CB / G 批次）](#archive-fcbg)（原规划文档 `6fffdef` 先行入库）。**已人工复验**（2026-12-24，Feihei）：G1 手测 + CB-B 7 项 + 首次 `Win+V` 延迟渲染跟进（`1d09d88`）全部通过。
 
 - **G1（`57d05b5`，P0 普通保存丢图/错图）**：`install_loaded_assets` 不再为加载项重分配递增运行时 `texture_id`（原实现与 `99ba2bd` dirty-only 增量保存叠加时，重映射后的 id 与磁盘 `sqlar.name` 错位，导致原图行被当孤儿删除或撞号张冠李戴），改为**保留磁盘 `texture_id`（即 `sqlar.name` 键）**、只把 `next_texture_id` 水位线推进到已用最大值之后；同一 `texture_id` 的副本只解码上传一次、共享缓存（顺带消除 G2 在加载时的副本拆分）。抽 `collect_save_images` 纯函数。回归测试覆盖：跳号 `1,3` + 水位线冲突 + 副本共享装载、「打开→只移动图形普通增量保存→重开」字节一致与无孤儿、同会话后续导入新图再增量保存新旧图完好。
 - **CB1 内部缓冲 vs 系统剪贴板仲裁**：新增零依赖 `clipboard_token.rs`（Windows FFI `GetClipboardSequenceNumber`）；`copy_selected` 在写系统剪贴板之后记录序号 `clipboard_token_at_copy`。粘贴时序号未变 → 内部缓冲优先；序号已变（外部复制过）→ 系统剪贴板优先，系统无可粘贴内容再回退内部缓冲。不支持序号的平台降级为 `WindowFocused(false)` 清空内部缓冲。右键菜单「粘贴」与 `Ctrl+V` 同一入口同一仲裁。
@@ -2568,7 +2568,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 
 ## G2–G8 代码审计问题批修（2026-12-24，`40f4393`、`d10048f`、`da4c434`/`19cfb54`、`d006faa`、`a4edb6e`）
 
-> 按 `plan.md` §G 批次既定顺序与提交边界逐批实现，每步独立代码 commit、文档最后单独提交；未 push。
+> 按 G 批次既定顺序与提交边界逐批实现，每步独立代码 commit、文档最后单独提交；未 push。
 > G6 的 ICC 色彩配置部分因需新增 `qcms` 依赖未经拍板而暂缓（广色域偏色/吸色差为已知风险）。
 
 - **G-IMG-1（`40f4393`）**：`rgba_pixel_cache` 改 `Arc<Vec<u8>>` 共享、单图复制借用像素写系统剪贴板；取色器改 `pixmap_sample_pixel` 按渲染 mesh UV 公式采样 crop 子区（修正裁剪后取色偏移），flip 由 `local_to_canvas` 逆变换自然覆盖，补 crop 与 flip/rotation 组合单测。
@@ -2589,7 +2589,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 
 ## 单图复制到系统剪贴板按所见 crop/flip 裁剪（CB4 / CB-C，2026-12-25，`936b559`）
 
-> 用户拍板做 CB4、G6-ICC 先不做（G6-ICC 继续留 `plan.md` G6 行作风险记录）。规划 commit `64667e4`，代码 commit `936b559`。未 push。
+> 用户拍板做 CB4、G6-ICC 先不做（G6-ICC 风险记录见 [决策点与根因归档](#archive-fcbg)）。规划 commit `64667e4`，代码 commit `936b559`。未 push。
 
 - **所见像素提取（`actions.rs` 纯函数 `visible_pixmap_rgba`）**：`copy_pixmap_to_system_clipboard` 由原先「未裁剪、未翻转的整图原始 RGBA」改为按当前 `crop` 的 UV 子区 `[u_min,u_max]×[v_min,v_max]`（与 `render.rs` mesh UV 及 `pixmap_sample_pixel` 同公式，`round` 到像素整数边界，越界/退化空区回退整图防 0 尺寸剪贴板）裁出，并按 `flip_h`/`flip_v` 对行/列做镜像后再 `arboard::set_image`。未裁剪（或裁区即整图）且无翻转时返回 `Cow::Borrowed` 零拷贝借用 `rgba_pixel_cache`。
 - **明确不烘焙的属性**：`rotation` / `grayscale` / `opacity` 不写入剪贴板位图（剪贴板是位图非画布快照）。应用内 `Ctrl+V` 因 CB1 剪贴板令牌未变仍优先走内部缓冲 `clipboard_items`，完整保留原图全部 crop/flip/旋转/透明度/灰度属性；CB4 位图只在粘到外部应用或剪贴板历史回写时体现。
@@ -2646,7 +2646,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **`rpc/update.rs` 改为薄适配层**：目标解析（`ids` / 选区回退 / 去重 / 存在性）→ `props::plan` → `MultiCommand` 入栈 → 返回 `{updated, changed}`；原 9 项单测保留。
 - **MCP schema 同源**：`rpc/tools.rs` 的 `update.input_schema` 改为 `update_schema()` 从 `props::field_specs()` 生成，删除手写 23 字段；`update_schema_matches_implementation_fields` 继续把关。
 - **测试与门禁**：新增 `props::tests::field_specs_are_unique_and_described`（字段名唯一 + 每个字段有非空 description）；非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**599 passed, 2 ignored**）。
-- **文档纠偏**：U 批次实现的 `update` 属性字段实际为 **23 个**（schema 共 24 个属性含 `ids`），上文「24 字段」系笔误；后续路线见 `plan.md` §MCP 命令注册表迁移与操作补全（S/V/C/X 批次）。
+- **文档纠偏**：U 批次实现的 `update` 属性字段实际为 **23 个**（schema 共 24 个属性含 `ids`），上文「24 字段」系笔误；后续路线见下文 S / V / C / X 各批次小节与 [`specs/mcp-protocol.md`](specs/mcp-protocol.md)。
 
 ## MCP 属性补全第一批（S1 / V1，2026-12-29，`4610157` / `e055602` / `febfea0`）
 
@@ -3030,3 +3030,55 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   `assets/help.prz` / `help-en.prz` 随版本号 bump 重生成（标题显示 v0.10.0）。
 - **门禁**：`cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` /
   `cargo test --workspace`（**673 passed, 2 ignored**）全绿；E7 与链接两处 GUI 观感/手感已由用户真机复验通过。
+
+<a id="archive-fcbg"></a>
+
+## 决策点与根因归档（F / CB / G 批次，2026-12-30 自 plan.md 迁入）
+
+> 原列于 `plan.md` 的批次规划与静态审计证据；各批实现与复验记录见上文对应小节，本节只保留拍板结论与根因供回溯。
+> 迁移后 `plan.md` 只保留未完成与远期项。
+
+### F 批次：图片体积与保存/渲染性能决策（2026-12-23）
+
+| # | 问题 | 拍板结论 |
+|---|---|---|
+| F1 | 默认粘贴存储格式 | 保持 PNG 无损；`Ctrl+Alt+C`「粘贴为」提供 PNG / JPEG / WebP(无损) 三选，默认记忆上次选择 |
+| F2 | 有损参数 | JPEG q90（与导出同档），透明区垫当前画布底色或白；WebP 仅无损（`image` 0.25 `WebPEncoder` 只暴露 lossless，有损需引 libwebp，暂不引） |
+| F3 | 批量转换是否入 undo | 入 undo（只替换 `image_data_cache` 字节、不动纹理/像素缓存，实现为 `ReplacePixmapBytes`，可逆） |
+| F4 | 修复优先级 | 先修保存路径（收益最大且无画质代价），再评估缩略纹理 |
+| F5 | 目录导出格式选项 | PNG / JPG(q90) / WebP(无损) / 原格式（按存储字节原样写出，扩展名用 `image::guess_format` 推断，推不出回退 PNG 重编码）；不应用灰度/裁剪/透明度；粘贴或转换过的图按当前存储字节格式算 |
+| F6 | 导出菜单收敛 | 主菜单直接两条：「导出当前选择为…」（无选中=全部，开 Ctrl+Shift+E 对话框，PNG/JPG/WebP + SVG + 复制到剪贴板）与「导出图片到目录…」（弹窗内选范围 All/Selection/View + 格式四选）；移除 PNG/JPG (All/Selection) 旧项与折叠子菜单；统一走选区光栅化管线 |
+| F7 | SVG 导出按钮去留 | 保留。形状为真矢量路径、Pixmap base64 内嵌（裁剪/灰度/透明度支持），文字为 `<text>` 近似且不嵌字体、Frame 跳过；矢量导出待「#18 导出管线重写」再升级 |
+
+### CB 批次：剪贴板粘贴修复（2026-12-24）
+
+**根因（静态代码审计，Win10 实测）**
+
+- **A：内部缓冲 `clipboard_items` 恒优先且永不过期**。`copy_selected` 无条件写内部缓冲（仅单张 Pixmap 时另写系统剪贴板）；`paste_at_pointer` 先调 `paste_internal`，缓冲非空即返回 true，只有缓冲为空才读系统剪贴板；全仓没有机制在外部改写剪贴板后让内部缓冲失效。旧单测 `paste_at_pointer_uses_internal_clipboard_before_system_clipboard` 把这一行为写成了预期。
+- **B：`Ctrl+V` 按下沿事件被 egui-winit 0.38 截走**。`Ctrl+V` 按下若命中 `is_paste_command` 即直接发 `Event::Paste`/`PasteImage` 不再发 `Event::Key`（文本与图片都读不到时才按键下发）；应用未消费前两者，只押注释放沿 + 帧末 `i.modifiers`，先松 Ctrl 后松 V 会静默失效，`Win+V` 注入合成按键也受影响。
+- **C：系统剪贴板可读格式过窄**。`paste_from_clipboard_as` 只读位图，且 arboard `get_image()` 在 Windows 只认 `CF_DIBV5`（老式 `CF_DIB`/`CF_BITMAP` 直接不可用）；不支持 `CF_HDROP` 文件列表，普通文本被忽略。另更正 F 批次注记：单图复制写入的是未裁剪、未翻转的原始 RGBA，与画布所见不一致。
+
+**决策点**
+
+| # | 问题 | 拍板结论 |
+|---|---|---|
+| CB1 | 内部缓冲 vs 系统剪贴板优先级判据 | 剪贴板变更令牌比对：Windows `GetClipboardSequenceNumber()`（直接 FFI，零新依赖）+ 抽象 `clipboard_change_token()` 便于注入测试；复制后记录令牌，粘贴时令牌未变 → 内部优先，令牌已变 → 系统优先、无可粘内容再回退内部；无令牌平台降级为失焦清空内部缓冲 |
+| CB2 | 系统剪贴板内容扩展顺序 | ① 文件列表 `file_list()` 过滤图片扩展名 → 复用 `start_import`；② `get_text()`：两列数值维持图表浮层，非空普通文本在鼠标处生成自由文本（一条 undo）；③ 位图 → 后台编码管线；④ 都空且内部缓冲非空回退内部；⑤ 都空 → 报无可粘贴内容（文案同步放开到图片/文件/文本） |
+| CB3 | `Ctrl+V` 触发通道统一 | 按下沿三态归一（`Event::Paste` / `Event::PasteImage` / 带 `Event::Key` 自带精确 `modifiers` 的按键），去掉释放沿粘贴触发；实现时补「文件列表/空剪贴板按下沿无事件」的释放沿兜底 + `press_consumed` 防双粘；Copy/Cut 同步改用事件自带 `modifiers` |
+| CB4 | 复制单图与画布所见一致 | 按当前 `crop` 取 UV 子区并应用 `flip` 后再写系统剪贴板，独立 commit；不烘焙旋转/灰度/透明度（画布内粘贴仍走内部缓冲保留全部属性） |
+
+### G 批次：代码审计 G1 根因与 G6-ICC 已知风险（2026-12-24）
+
+**G1（P0）：打开后普通 `Ctrl+S` 误删 sqlar 图片字节（丢图/错图），四环叠加**
+
+1. `install_loaded_assets()` 为每个 Pixmap 重分配递增 `new_id` 并改写 `item.kind.texture_id`（该字段持久化在 `items.data` JSON）；
+2. `finish_load()` 与 `doc_sync.rs` 跟随重载清空 `dirty_images` 且不回填；
+3. `start_save_common()` 普通保存只收集 `dirty_images` 字节，只移动图形时为空；
+4. `save_scene_shared()` 写入引用新 id 的 items 后删除所有不在 `live_textures` 内的旧 `sqlar` 行 → 新 id 悬空，或撞上别的旧图。
+
+为什么手工测试未暴露：新进程打开无删图缺口的工程时 `next_texture_id` 从 1 递增，恰与旧 `sqlar` 编号 `"1","2"...` 对齐；先导入过图片或历史上删过图（旧编号跳号）才中招。另存为、autosave、MCP `save_path`（全量发字节）不受影响。
+最终修法（`57d05b5`）：不再重映射，保留磁盘 `texture_id` 只推进 `next_texture_id` 水位线，副本共享装载，并抽 `collect_save_images` 纯函数补闭环回归测试（原计划的 fileio 增量 API 兜底方案未采用）。
+
+**G6-ICC（风险记录，未做）**：全仓解码走 `image`，不自动应用 EXIF orientation，也不做 ICC→sRGB 转换；EXIF 已在 `da4c434` 处理，ICC 未处理——广色域参考图颜色偏灰、吸色值不准为已知风险；修复需引纯 Rust `qcms` 作为新依赖，待拍板后单独立项。
+
+G2–G8 其余问题的证据与修复见上文「G2–G8 代码审计问题批修（2026-12-24）」节。

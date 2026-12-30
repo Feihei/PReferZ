@@ -13,7 +13,7 @@
 > `crates/preferz-core/src/rpc/update.rs`（通用属性更新命令）、
 > `crates/preferz/src/cli/mcp.rs`（headless stdio / 代理桥分帧）、
 > `crates/preferz/src/preferz_app/mcp_serve.rs`（GUI 侧连接、截图拦截与导出宿主实现）
-> 实施批次记录见 [`../plan.md`](../plan.md) §MCP 协议合规修复（M 批次）。
+> 实施批次记录见 [`../CHANGELOG.md`](../CHANGELOG.md)（MCP 协议合规修复 M1 / M2–M4、U、S/V/C/X 各节）。
 
 ## 1. 传输与分帧
 
@@ -199,8 +199,7 @@
   `SetFrameNumber`、`SetFrameName`、`SetFrameSize`、`SetFrameFollowGlobal`、
   `SetShapeLabel`、`SetTextContainer`、`EditShapePoints`（V4，`preview_applied=false`）、
   `ReorderItems`/`ReorderRelative`、`SetGroup` 装入一条 `MultiCommand`。
-- 仍明确未覆盖（后续批次见 `plan.md` §MCP 命令注册表迁移与操作补全）：Frame
-  `follow_global_ratio` 开关（V3 暂缓，不实现）。绘制类型的**创建**已由 C1 的
+- 仍明确未覆盖：Frame `follow_global_ratio` 开关（V3 暂缓，不实现）。绘制类型的**创建**已由 C1 的
   `add_line` / `add_elbow` / `add_polygon` / `add_freedraw` 覆盖；`update` 仍不改 `points`
   等内部几何，创建参数与 `update` 字段表的对齐（样式/link 等）已由 C2 在适用创建 op 上
   落地（见 §7.10）。Pixmap normalize、PNG/SVG 导出与视口/演示控制分别由独立的
@@ -338,7 +337,7 @@ pub struct OpSpec {
 
 - 未入注册表的其余工具：会话/文件类 `open`/`save`/`list`/`select` 已在 S4（X3）迁入
   （见 §7.6）；`delete`、`new`、`stats` 与协议控制类 `undo`/`redo`/`ping`/`screenshot`
-  仍不迁移（见 `plan.md`）。
+  仍不迁移（协议控制、依赖 GUI 上下文或非文档编辑操作，不纳入 ops 注册表）。
 - `update` 仍是多字段批量编辑的入口；独立 ops 是其对应能力的单一操作便捷入口（单参数、单条命令）。
 - Frame 参与 `rotate` / `scale`（几何缩放一致；成员归属不重算）。
 - 数值合法性：`angle`/`factor`/`dx`/`dy` 等非有限数报错；`factor <= 0` 报错。
