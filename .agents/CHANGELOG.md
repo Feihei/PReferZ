@@ -6,6 +6,28 @@
 
 ---
 
+## 版本索引
+
+> 正文按时间顺序追加、不按版本分块；下表给出每个版本在文中的起始小节（每行从所列小节开始，到表中上一行版本的起始小节之前；首行至文末）。
+> 版本号链接指向面向用户的 release note（GitHub Release body）；本文件记录实现细节、根因与决策，不重复 note 的能力清单。
+> v0.5.0 及更早版本没有当前可用的 release note 文件。
+
+| 版本 | 日期 | 起始小节 |
+|---|---|---|
+| [v0.10.0](release-notes/v0.10.0.md) | 2026-12-29 ~ 12-30 | [MCP 协议合规修复 M1](#v0-10-0) |
+| [v0.9.0](release-notes/v0.9.0.md) | 2026-12-23 ~ 12-25 | [图片格式 / 保存与渲染性能批次](#v0-9-0) |
+| [v0.8.0](release-notes/v0.8.0.md) | 2026-12-16 ~ 12-22 | [依赖大版本升级：egui/eframe 0.37 → 0.38.1 + rusqlite 0.42 → 0.44](#v0-8-0) |
+| [v0.7.0](release-notes/v0.7.0.md) | 2026-11-18 ~ 11-25 | [元素颜色改为基色存储 + 渲染期主题滤镜](#v0-7-0) |
+| [v0.6.0](release-notes/v0.6.0.md) | 2026-11-07 ~ 11-14 | [MCP 接管改为「先问再切」](#v0-6-0) |
+| v0.5.0 | 2026-10-29 ~ 11-06 | [MCP 多实例归属：单一天选窗口 + HUD 徽标切换](#v0-5-0) |
+| [v0.4.0](release-notes/v0.4.0.md) | 2026-10-14 ~ 10-16 | [headless CLI：preferz-cli JSONL 接口 + Session 下沉](#v0-4-0) |
+| [v0.3.0](release-notes/v0.3.0.md) | 2026-09-28 ~ 10-09 | [v0.3.0](#v0-3-0) |
+| [v0.2.0](release-notes/v0.2.0.md) 及更早 | 2026-07-22 ~ 09-28 | [Phase 1–4：MVP（参考图板基础）](#v0-2-0) |
+
+---
+
+<a id="v0-2-0"></a>
+
 ## Phase 1–4：MVP（参考图板基础）
 
 无限画布（中键平移 / 滚轮缩放 / F 适应）、图片导入（拖放 / 菜单 / Ctrl+V 粘贴）、
@@ -1165,6 +1187,8 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 
 ---
 
+<a id="v0-3-0"></a>
+
 ## v0.3.0（2026-09-28 ~ 10-09）
 
 > v0.2.0 之后的全部交付。原拟以 v0.2.1 发布（版本号已 bump），但未打 tag，最终并入
@@ -1484,6 +1508,8 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   （`5d38475`）。
 
 ---
+
+<a id="v0-4-0"></a>
 
 ## headless CLI：preferz-cli JSONL 接口 + Session 下沉（2026-10-14）
 
@@ -1810,6 +1836,8 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 
 ---
 
+<a id="v0-5-0"></a>
+
 ## MCP 多实例归属：单一天选窗口 + HUD 徽标切换（2026-10-29）
 
 > 用户需求：`preferz --mcp` 只应连一个确定的窗口。原实现握手文件是隐式
@@ -1955,6 +1983,8 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   真实加载链路，防翻译脚本破坏 schema）；全量 fmt / clippy 零告警，423 通过
 
 ---
+
+<a id="v0-6-0"></a>
 
 ## MCP 接管改为「先问再切」（2026-11-07）
 
@@ -2167,6 +2197,8 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 | L21 | elbow 自动避障路由（原 plan #16 E2） | ⛔ **取消**（2026-09-28）：原拟移植 Excalidraw `elbowArrow.ts` 的 grid + A\* 让连线自动绕开节点，但 #21 的多顶点「顶点锚定 bar」模型已交付——**双击插入顶点 + 拖顶点即手动绕行**，用户可控且无存储代价。A\* 的边际价值覆盖不了成本（core 新增 `elbow.rs` 600–1000 行；单 `elbow_mid_offset` 不够用，需升级为存完整路由结果或「用户固定段列表」派生）。**若将来仍要自动避障**，先确认痛点是"用户不愿手动"而非"手动做不到" |
 | L22 | elbow 取向跳变（Δ 关系翻转即 90° 翻转） | **滞回 + 绑定锚点驱动**（2026-10-02 落地，⛔ 推翻 L9）：绑定端取向由锚点所在边法线决定（与 Δ 解耦），自由端滞回 1.3× 稳定带；取向存 `elbow_axis: Option<ElbowAxis>`（旧档 None 推断，零迁移），变更随 `EditShapePoints` 同条 undo。实现要点见上文「elbow 取向稳定化」节 |
 
+<a id="v0-7-0"></a>
+
 ## 元素颜色改为基色存储 + 渲染期主题滤镜（2026-11-18）
 
 > 问题：浅色模式画的黑色元素/文字切到深色几乎不可见，反之亦然——元素颜色存的是
@@ -2347,6 +2379,8 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 
 ---
 
+<a id="v0-8-0"></a>
+
 ## 依赖大版本升级：egui/eframe 0.37 → 0.38.1 + rusqlite 0.42 → 0.44（2026-12-16）
 
 > 单次 bump、不留兼容写法，**不改用户可见功能**。三步提交：`98585c5`（semver 兼容更新）
@@ -2493,6 +2527,8 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **测试**：core 链接单测更新 + 新增共 6 项（本地文件/目录/相对路径/尾斜杠目录/带引号路径/大写 `.PRZ`、危险后缀与远程 host/UNC 拦截、`file://` 本机两种形式与百分号解码、非法转义与缺失目标、协议注入拒绝）；质量门 `cargo fmt --all --check` / `clippy --workspace --all-targets -D warnings` / `cargo test --workspace` 全绿。
 - **待人工复验**：GUI 内点击链接 badge 打开本地文件夹 / jpg（含带引号路径与 `file:///`）、「选择文件… / 选择文件夹…」按钮、`Blocked` 提示文案、帮助页卡片行宽观感。
 
+<a id="v0-9-0"></a>
+
 ## 图片格式 / 保存与渲染性能批次（2026-12-23，`99ba2bd`）
 
 > 需求来源：粘贴 10MB 级 PNG 后保存慢、拖动画布卡；并评估图片格式、新增「粘贴为」（Ctrl+Alt+C）。
@@ -2530,7 +2566,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **CB4（复制单图按 crop/flip 裁出所见像素）**：仍为可选项未做，独立 commit 候选。
 - **CB 跟进：`Win+V` 首次粘贴延迟渲染漏判（`1d09d88`）**：真机复验其余项均通过，仅「画布内复制后第一次 `Win+V` 选图片仍粘原画布元素，外部复制后及后续全部正常」。根因：`GetClipboardSequenceNumber` 对延迟渲染剪贴板在数据实际渲染前不递增（微软官方文档 Remarks），`Win+V` 历史面板选条回写即延迟渲染，导致按下/释放粘贴时序号仍等于内部复制时序号，内部缓冲先赢且不再读取系统剪贴板（不触发渲染），后续外部普通复制递增序号后即恢复。修复：`clipboard_token.rs` 变更令牌改为 `(seq, WM_CLIPBOARDUPDATE 累计次数)`，用本线程 `HWND_MESSAGE`（`"Static"` 系统预定义类）+ `AddClipboardFormatListener` 在每次采样时 `PeekMessageW` 同步排空计数——延迟渲染在 `SetClipboardData(NULL)` 瞬间即广播该消息，无需后台线程、无跨线程自写竞态；2026-12-24 复验通过。
 
-### G2–G8 代码审计问题批修（2026-12-24，`40f4393`、`d10048f`、`da4c434`/`19cfb54`、`d006faa`、`a4edb6e`）
+## G2–G8 代码审计问题批修（2026-12-24，`40f4393`、`d10048f`、`da4c434`/`19cfb54`、`d006faa`、`a4edb6e`）
 
 > 按 `plan.md` §G 批次既定顺序与提交边界逐批实现，每步独立代码 commit、文档最后单独提交；未 push。
 > G6 的 ICC 色彩配置部分因需新增 `qcms` 依赖未经拍板而暂缓（广色域偏色/吸色差为已知风险）。
@@ -2542,7 +2578,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **G8 边角与文档（`a4edb6e`）**：提交后 `VACUUM` 失败降级 `log::warn!` 不再误报保存失败；`live_textures` 改 `HashSet`；同步 `prz.rs` 注释、README 中英文导出菜单文案与 AGENTS.md `PrzFile::open()`。
 - **测试与门禁**：新增 crop/flip 取色、LOD 尺寸与迟滞、灰度预览尺寸与 BT.601、EXIF 方向 6 与剥离验证、Undo 条数/字节预算淘汰共 10+ 项单测；每批均非沙箱跑 `cargo fmt --all --check` / `clippy -D warnings` / `cargo test --workspace` 全绿。G-V 人工复验 5 项已于 2026-12-25 真机确认全部通过。
 
-### 图片侧栏格式入口、右键「重置图片」与转换重入防护（2026-12-25，`b7aea2d`、`1a2f952`、`577b610`）
+## 图片侧栏格式入口、右键「重置图片」与转换重入防护（2026-12-25，`b7aea2d`、`1a2f952`、`577b610`）
 
 > 用户 G-V 复验通过后拍板的三项改动：①侧栏「格式文本 + 三按钮」；②右键**单个「重置图片」菜单项**，恢复所有能恢复的属性；③转换重入隐患单独 `fix` 先修。规划 commit `99c1877`，G-V 复验清账 `7d7e6a3`。未 push。
 
@@ -2551,7 +2587,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **右键「重置图片」（`577b610` `feat(pixmap)`）**：选中含 ≥1 张图片时显示（`🔄` 走单色 emoji 字体，与右键现有图标一致），无可重置属性时禁用并附 hover 范围说明（`TooltipResetImageHint`）。恢复全部可无损恢复的属性：`crop → None` 恢复完整原图、`flip_h/v → false`、`rotation → 0`、`opacity → 1.0`、`grayscale → false`；**显示尺寸 `scale` 与存储字节编码格式不动**（避免恢复 1:1 像素大图爆屏，且已重编码字节无法无损还原）。core 新增纯函数 `Item::reset_pixmap_transform`（复用 `transform_after_crop(整图)` 反推未裁剪等效缩放，以**重置前可见区域 quad 中心**在画布上的位置为锚点使中心不跑位）与 `Item::pixmap_needs_reset`；App 侧逐张生成 `CropItems` + 必要的 `SetPixmapProps` 打包成一条 `MultiCommand`，一次 Ctrl+Z 全量回滚；若被重置图正处于 `crop_mode` 自动退出裁剪模式防旧裁剪框误应用。
 - **测试与门禁**：新增重入闭环、格式 magic 识别与去重计数、重置几何中心/等比/幂等/精确范围、组合命令 `Session` push → 一步 undo → 一步 redo 往返共 7 项测试；每步独立非沙箱 `cargo fmt --all --check` / `clippy -D warnings` / `cargo test --workspace`（573 passed, 0 failed）全绿。**P-V 人工复验 5 项已于 2026-12-25 由用户真机全部确认通过**（侧栏格式显示与单选/多选转换及 undo、转换重入防护、右键重置全属性与中心不跑位及一步 undo、裁剪模式中重置正确退出覆盖层）；按惯例本批次章节已从 `plan.md` 清空。
 
-### 单图复制到系统剪贴板按所见 crop/flip 裁剪（CB4 / CB-C，2026-12-25，`936b559`）
+## 单图复制到系统剪贴板按所见 crop/flip 裁剪（CB4 / CB-C，2026-12-25，`936b559`）
 
 > 用户拍板做 CB4、G6-ICC 先不做（G6-ICC 继续留 `plan.md` G6 行作风险记录）。规划 commit `64667e4`，代码 commit `936b559`。未 push。
 
@@ -2559,7 +2595,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **明确不烘焙的属性**：`rotation` / `grayscale` / `opacity` 不写入剪贴板位图（剪贴板是位图非画布快照）。应用内 `Ctrl+V` 因 CB1 剪贴板令牌未变仍优先走内部缓冲 `clipboard_items`，完整保留原图全部 crop/flip/旋转/透明度/灰度属性；CB4 位图只在粘到外部应用或剪贴板历史回写时体现。
 - **测试与门禁**：新增零拷贝 Borrowed（含整图 crop 与退化回退）与 4 种翻转组合精确源像素断言 + 画布 AABB 经 `local_to_canvas().inverse()` + `pixmap_sample_pixel` 逐像素交叉验证共 2 项测试；非沙箱 `cargo fmt --all --check` / `clippy -D warnings` / `cargo test --workspace`（575 passed, 0 failed）全绿。**人工复验 CB-C-V 3 项已于 2026-12-25 由用户真机全部确认通过**（裁剪+翻转后外部粘贴只含可见区且方向一致、未裁剪无翻转复制正常、画布内立即 Ctrl+V 仍走内部缓冲保留完整属性）；CB-C 条目已从 `plan.md` 清空，至此 CB1–CB4 全部闭环。
 
-### v0.9.0 冲刺批次：看图体验包（E3 全屏/纯净视图、E4 画布底色/棋盘格、E5 吸色复制 HEX、E2-Lite 画布锁）
+## v0.9.0 冲刺批次：看图体验包（E3 全屏/纯净视图、E4 画布底色/棋盘格、E5 吸色复制 HEX、E2-Lite 画布锁）
 
 > 2026-12-25 用户拍板路线 A：本版做 E3 + E4 + E5 + E2-Lite 画布锁后发 `v0.9.0`；E7 对齐参考线发版后单独立项；E2-Full 逐项锁本期不做。规划 commit `221119e`。各步独立非沙箱门禁（`fmt --check` / `clippy -D warnings` / `test --workspace`）全绿。未 push。
 
@@ -2570,7 +2606,9 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **E2-Lite 画布级防误触锁（`1b6314e` `feat(lock)`）**：`canvas_locked` 会话态布尔（不写 `.prz`/config、不进 undo、不 `mark_dirty`；新建/打开文档自动复位）。开启前置守卫 `canvas_lock_can_engage`（文字编辑或裁剪中拒绝并提示，不丢未确认内容）；开启时清空选区、切回 `Tool::Select`、关闭右键菜单/设置窗/取色器。开关入口：`Action::ToggleCanvasLock`（默认 `Ctrl+Shift+L`）+ HUD 左下胶囊 painter 手绘锁按钮（锁钩开/闭区别状态，锁定时琥珀色高亮）+ 主菜单置顶项。锁定时：①`handle_shortcuts` 早退到 `handle_canvas_locked_shortcuts`，由纯函数白名单 `canvas_lock_allows_action` 只放行全屏/纯净视图/Present/缩放适应/`T`/`N`/纯复制；Delete/Paste/Undo/Redo/工具切换给一次性 Flash 提示；Esc 在无菜单/弹窗可关时直接解锁画布；②CentralPanel 鼠标交互 `if self.canvas_locked { ... } else { ... }` 互斥接管：左键（点在图与空白一致）拖拽只 `pan_by_screen_egui` 平移视图、跳过双击编辑/手柄 hover/`begin_drag`（`drag.rs` 内另加防御守卫）/`end_drag`，中键与滚轮缩放照常；右键菜单只画「解锁画布/适应全图」；主菜单只画精简只读项（屏蔽导入/新建/设置改画框比例入口）；`pending_import` 消费队列锁定时拦截导入图片防拖图绕过。
 - **测试与门禁**：新增 i18n 无 CJK 检查自动覆盖新键，以及默认键位命中与修饰严格匹配、`set_pure_view`/`toggle_fullscreen` 状态与命令、`effective_canvas_bg` 与 `UserConfig` 兼容反序列化/roundtrip、E5 色值令牌守卫边界、画布锁白名单与状态机不进 undo 共 6 项新测试（其中 E3 测试修正了 egui 0.38 `ViewportCommand` 位于 `viewport_output` 及 `textures_delta` 须 clear 的测试夹具写法）；累计 **581 passed / 0 failed**。**人工复验 V-BATCH-V 11 项已于 2026-12-25 由用户真机全部确认通过**；v0.9.0 批次条目已从 `plan.md` 清账。内置中英文帮助文档生成器同步补齐 `F11` / `Tab` / `Ctrl+Shift+L` 与吸色自动复制 HEX 说明，版本标签随 `0.9.0` bump 重生成。
 
-### MCP 协议合规修复 M1：-32022 data、未知工具 -32602、现代 _meta 校验（2026-12-29，`5f1a028`）
+<a id="v0-10-0"></a>
+
+## MCP 协议合规修复 M1：-32022 data、未知工具 -32602、现代 _meta 校验（2026-12-29，`5f1a028`）
 
 > 复审对照 MCP 2026-07-28 官方 schema/分节规范立稿：`c31fd9c`（新增 `specs/mcp-protocol.md` 契约 + plan §M 批次）；本批为 M 批次第一项，代码仅动 `preferz-core/src/rpc/mcp.rs` 与 `tests/mcp.rs`。未 push。
 
@@ -2580,7 +2618,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **M1d 旧栈协商集合与 `initialize` 分流**：`LEGACY_KNOWN_VERSIONS` 去掉 `2026-07-28`（旧客户端声明现代版本时回落 `2025-11-25`）；带现代 `_meta` 的 `initialize` 回 `-32601`（现代栈无握手）；`ping` 分流不变。
 - **回归测试与门禁**：`rpc/mcp.rs` 单测 9 项（新增 `modern_meta_validation_rejects_malformed_requests`、`-32022` data 断言、未知工具 `-32602` 断言、现代版本 initialize 回落/拒绝断言）；`tests/mcp.rs` 集成 8 项（新栈 discover/tools-call/ping 补 `clientCapabilities`，补 discover 缺 `_meta`、`-32022` data、未知工具 `-32602` 断言）。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（582 passed, 2 ignored）全绿。契约同步：`specs/mcp-protocol.md`。
 
-### MCP 协议合规修复 M2–M4：_meta.serverInfo、GUI 截图拦截预检、add_shape schema（2026-12-29，`0b40577` / `bbd806c` / `abde3dc`）
+## MCP 协议合规修复 M2–M4：_meta.serverInfo、GUI 截图拦截预检、add_shape schema（2026-12-29，`0b40577` / `bbd806c` / `abde3dc`）
 
 > 承接 M1，按 `specs/mcp-protocol.md` 契约补齐 2026-07-28 SHOULD/一致性缺口；三个批次各自独立 commit，未 push。契约与 plan 同步更新：本批文档 commit 随附。
 
@@ -2589,7 +2627,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **M4 工具 schema 一致性（`abde3dc`）**：`rpc/tools.rs` 的 `add_shape` 描述与 `inputSchema` 对齐实现：`shape.enum` 补 `rect`/`circle`，显式声明 `width`/`height` 属性，`required:["shape"]` + `anyOf` 要求 `w|width` 与 `h|height` 各一；未知形状错误信息列出别名；MCP 侧测试改用规范名 `rectangle`，`dispatch.rs` 新增 `add_shape_accepts_documented_aliases_and_canonical_names`，`tools.rs` 新增 `add_shape_schema_matches_implementation`（逐 enum 值回投 dispatch 校验）。
 - **回归测试与门禁**：新增/扩展单测——`rpc/mcp.rs`：`every_success_result_carries_server_info_meta`、`precheck_classifies_requests`；`rpc/tools.rs`：`add_shape_schema_matches_implementation`；`rpc/dispatch.rs`：`add_shape_accepts_documented_aliases_and_canonical_names`；`mcp_serve.rs`：`gui_poll_mcp_screenshot_interception_shares_protocol_validation`（直驱 `poll_mcp` 覆盖通知/版本错/缺 caps/`id:null`/现代与旧栈合法截图入队）、`screenshot_frames_are_valid_mcp_results` 补 `_meta` 断言；`tests/mcp.rs` 补 discover 无顶层 `serverInfo` 与结果 `_meta` 断言。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace`（**587 passed, 2 ignored**）全绿。未自动化范围：真窗口渲染回调出图、外部 rmcp/豆包连接器实机冒烟（可选人工抽验）。契约同步：`specs/mcp-protocol.md`；plan §M 批次勾选完成。
 
-### MCP 通用 update 工具（U 批次，2026-12-29，`10c947d` / `772c0c9`）
+## MCP 通用 update 工具（U 批次，2026-12-29，`10c947d` / `772c0c9`）
 
 > 背景：实测 AI agent 无法通过 MCP 给已有元素加 link（`Item.link` 仅 GUI `SetLink` 可写，`add_item` 硬编码 `link: None`）；审计确认 MCP 缺少「修改已有元素属性」入口。用户拍板 C 方案：通用 `update` 工具（非独立 `set_link`）。契约先行 `10c947d`（`specs/mcp-protocol.md` §6 + plan §U 批次），实现 `772c0c9`（含 CLI `--help` 与工具计数）；归档文档随本 docs commit。未 push。
 
@@ -2600,7 +2638,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **测试与门禁**：单测 `update.rs` 9 项（link 设置/替换/清空与 undo；多字段+单 undo 往返；描边色联动填充+绑定文字；Text 显式色与多字段；Polyline/Elbow；Pixmap/Frame；混选公共字段与校验错误；z_order/group；fill 清空与 fill_style 前提）；`tools.rs` `update_schema_matches_implementation_fields`（schema 属性集 = 实现字段表，逐字段空值请求不报 unknown update field）；`tests/mcp.rs` `update_tool_end_to_end`（旧栈握手 → add_shape → `tools/call update` 改 link/color/stroke_width/fill/fill_style/roundness → list full 校验 → 未知字段 isError → undo 回滚）。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**598 passed, 2 ignored**）。
 - **v1 未覆盖**（见 spec §6 清单）：Chart 颜色/数据修改、Pixmap crop/normalize、rotate/scale/flip/绝对定位、Frame 名称/尺寸/比例、端点绑定/边标签、line/elbow/polygon/freedraw 创建、PNG/SVG 导出、视口/演示控制、`select` 的 additive schema 等，后续批次按需立项。
 
-### MCP 属性引擎抽取（S1 前置，2026-12-29，`ed873ac`）
+## MCP 属性引擎抽取（S1 前置，2026-12-29，`ed873ac`）
 
 > 用户拍板「A 路线」：先把 `update` 的属性语义收口到 core 共享引擎（行为不变），再补下一批字段并让 GUI 属性栏接入。本提交为纯重构，未 push。
 
@@ -2610,7 +2648,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **测试与门禁**：新增 `props::tests::field_specs_are_unique_and_described`（字段名唯一 + 每个字段有非空 description）；非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**599 passed, 2 ignored**）。
 - **文档纠偏**：U 批次实现的 `update` 属性字段实际为 **23 个**（schema 共 24 个属性含 `ids`），上文「24 字段」系笔误；后续路线见 `plan.md` §MCP 命令注册表迁移与操作补全（S/V/C/X 批次）。
 
-### MCP 属性补全第一批（S1 / V1，2026-12-29，`4610157` / `e055602` / `febfea0`）
+## MCP 属性补全第一批（S1 / V1，2026-12-29，`4610157` / `e055602` / `febfea0`）
 
 > 承接 `ed873ac` 属性引擎：先落 V1 字段（几何变换 + Pixmap crop）并把 GUI 属性栏的重复规则收口到 `props`。契约先行 `4610157`（`specs/mcp-protocol.md` §6），实现 `e055602`（core）与 `febfea0`（GUI）；未 push。
 
@@ -2620,7 +2658,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **GUI 属性栏接入共享规则（`febfea0`，+44 / −96）**：`preferz_app/props.rs` 改用 `preferz_core::props::{shape_fillable, explicit_fill, explicit_text_color, stroke_color_side_effects}`——填充节过滤、手选填充/文字色脱离跟随、描边色→跟随填充（保 alpha）/绑定文字联动不再各写一份；GUI 仍保留「预览直改 + 帧末快照合成一条 MultiCommand」的交互框架（连续滑块/取色器所需，不调用 `plan`）。行为不变。
 - **测试与门禁**：`rpc/update.rs` 新增 3 项（`geometry_position_rotation_flip_and_undo`、`geometry_skips_text_and_bound_text`、`pixmap_crop_keeps_region_in_place_and_combines_with_geometry`）；`props.rs` 新增 `shared_rule_helpers_match_rpc_and_gui_semantics` 并扩展字段表测试（6 个新字段）；`tools.rs` schema 字段集断言 29 字段（+ `ids` 共 30 个 schema 属性）；`tests/mcp.rs` `update_tool_end_to_end` 扩展几何断言与 undo 后 `x`/`y` 回落。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**603 passed, 2 ignored**）。
 
-### MCP 操作注册表 S2：ops 骨架与 11 个文档操作（2026-12-29，`b175820` / `eee5376`）
+## MCP 操作注册表 S2：ops 骨架与 11 个文档操作（2026-12-29，`b175820` / `eee5376`）
 
 > 承接 S1 属性引擎，把「无交互状态、参数平铺、对应一条 undo」的文档操作收进 core L1 的单一注册表（借 artcraft 操作注册表思路）。契约先行 `b175820`（`specs/mcp-protocol.md` §5 工具计数与 §7 操作注册表），实现 `eee5376`；未 push。
 
@@ -2634,7 +2672,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **测试与门禁**：`ops/tests.rs` 17 项（注册表契约：字典序/唯一/11 个/全部可经 dispatch 命中；`move` 目标与校验；`rotate` 单目标与多目标公共中心、跳过绑定文字、自由 Text 允许；`scale` 形状/多目标/自由 Text 字号夹取/跳过绑定文字；`flip` 切换轴与 undo；`crop` 与 update 同语义、先校验后写入；`normalize` 默认与显式 target 及错误；`group`/`ungroup`；`z_order` 四模式与 Frame 排除；`frame_preset` 比例/纸张/解除跟随/undo；`frame_renumber` 冲突顺移与错误；`arrange` 迁移回归）；`rpc/tools.rs` 断言 28 工具唯一有序且注册表工具逐字暴露；`rpc/mcp.rs` 计数断言 19→28；`tests/mcp.rs` 新增 `ops_registry_tools_end_to_end`（经 `tools/call` 走 `rotate` → undo → `crop` → `z_order` → 越界 crop isError → 同值 crop no-op，确认会话不死与测试后清理临时 PNG）。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**622 passed, 2 ignored**）。
 - **未迁移（后续批次）**：创建类 `add_*`（S3/C1）、会话/文件类 `open`/`save`/`list`/`select`（S4）、协议控制 `undo`/`redo`/`ping`/`screenshot`；`arrange` 等 ops 不涉及 GUI 拖拽预览路径。
 
-### MCP 属性补全 V2/V3：Chart 数据/样式与 Frame 名称/尺寸（2026-12-29，`04ad138` / `b01f161`）
+## MCP 属性补全 V2/V3：Chart 数据/样式与 Frame 名称/尺寸（2026-12-29，`04ad138` / `b01f161`）
 
 > 承接 S1 的 `props` 引擎与 V1 几何字段，补齐 V 批次的 Chart 与 Frame 属性。契约先行 `04ad138`（spec §6 字段表/组合规则/§8 锚点），实现 `b01f161`；未 push。
 
@@ -2645,7 +2683,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **测试与门禁**：`rpc/update.rs` 新增 `chart_data_type_and_style_fields`（类型/数据改点数/样式/undo 回滚、仅 labels 长度不符整批失败、空/非法类型、混选 shape+chart 适用性、shape 拒绝 chart 字段）与 `frame_name_width_height_and_follow_fields`（name trim/清空、width/height 有效尺寸与 scale 归一与 follow 解除、与 x/y 同批、同值幂等、非法值、非 Frame 拒绝、旋转画框左上角不漂移、undo 还原）；`props.rs` 字段表测试补新字段；`tools.rs` 字段集合期望 29 → 35；`tests/mcp.rs` 新增 `update_chart_and_frame_end_to_end`（tools/call 改图表数据与样式、画框名称与宽高、单条 undo 只回滚画框、数据不变量失败 isError 会话不死）。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**627 passed, 2 ignored**）。
 - **暂缓/边界**：Frame `follow_global_ratio` 开关字段仍暂缓（需 `RpcDoc` 暴露全局比例）；GUI 未新增 Chart/Frame 属性面板（本批只动 core/RPC/MCP 与字段表驱动的 schema）；`update` 新字段经既有 `links`/`MultiCommand` 通道，不改 GUI 交互路径。
 
-### MCP 创建类迁移 S3 与创建类型补全 C1（2026-12-29，`6af96f9` / `04f1343`）
+## MCP 创建类迁移 S3 与创建类型补全 C1（2026-12-29，`6af96f9` / `04f1343`）
 
 > 承接 S2 的 ops 注册表与 V2/V3 的 update 字段，补齐 S3 创建类迁移与 C1 的 line/elbow/polygon/freedraw 创建入口。契约先行 `6af96f9`（`specs/mcp-protocol.md` §5 / §7 增补 `OpsHost` 与 §7.3 创建类 op 表、§8 锚点），实现 `04f1343`；未 push。
 
@@ -2662,7 +2700,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **边界**：创建参数与 `update` 字段表的全面对齐（`sloppiness` / `fill_style` / `link` 等）留待 C2；未识别键仍按既有创建命令约定忽略。
 
 
-### MCP app-op 首个：`export` PNG / SVG 导出（X1，2026-12-29，`de228db` / `bf494ea`）
+## MCP app-op 首个：`export` PNG / SVG 导出（X1，2026-12-29，`de228db` / `bf494ea`）
 
 > 承接 S3/C1 的 ops 注册表与 `OpsHost` trait，落地 X 批次首项：选区/整画布导出为 PNG 或 SVG。契约先行 `de228db`（`specs/mcp-protocol.md` §7.4 + 工具计数），实现 `bf494ea`；未 push。
 
@@ -2674,7 +2712,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 - **测试与门禁**：`ops/tests.rs` 注册表计数 21 → 22 并新增 `export_resolves_selection_whole_canvas_and_bound_text`（空画布先报 nothing to export 且不调宿主；整画布 region 外扩 8 与 ids 含绑定文字；选区 SVG；显式 ids 去重；大写格式归一）与 `export_validates_before_calling_host_and_enforces_pixel_cap`（11 种参数错误均不调宿主；@2x 触 16000000 上限；SVG 不受限；宿主错误透传）；GUI `export_dialog.rs` 新增 `export_image_to_file_writes_png_and_svg`（2x 透明 PNG 解码校验、1x 主题底色角像素、SVG 底色有无、写失败报错与文件未建）；`mcp_serve.rs` 新增 `gui_doc_export_tool_writes_png_and_svg`（真实 `tools/call` 走 GuiDoc 写 PNG/SVG、空 path isError）；`tests/mcp.rs` 新增 `export_headless_reports_structured_error`（空画布校验错误 → add_shape → headless 结构化错误 → 会话存活）。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿（**638 passed, 2 ignored**）。
 - **边界**：仅同步写文件（不走 GUI 对话框异步两拍）；仅支持 PNG/SVG（JPG/WebP/批量导出目录仍属 GUI 对话框）；`export` 直接进 ops 注册表 + `OpsHost`，未触发 S4。
 
-### MCP app-op：`viewport` / `present` 视口与演示控制（X2，2026-12-29，`2c4998b` / `9a8451b`）
+## MCP app-op：`viewport` / `present` 视口与演示控制（X2，2026-12-29，`2c4998b` / `9a8451b`）
 
 > 承接 X1 的首个 app-op，落地 X 批次第二项：把 GUI 的**会话态**（视口、演示模式）交给 agent。
 > 契约先行 `2c4998b`（`specs/mcp-protocol.md` §3 / §5 / §7.5 + 工具计数 / §7.6 锚点），实现 `9a8451b`；未 push。
@@ -2720,7 +2758,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   `present` 不改文档、不刷新页序（幻灯片快照与 GUI 一致，进入时固化）；两者都未触发 S4
   （会话/文件类 `open`/`save`/`list`/`select` 仍未入注册表）；X3（剪贴板 / `select` 模式补全）为 X 批次剩余项。
 
-### MCP 剪贴板与选区补全 + S4 会话/文件命令入表（X3，2026-12-29，`dfa3236` / `527ebae`）
+## MCP 剪贴板与选区补全 + S4 会话/文件命令入表（X3，2026-12-29，`dfa3236` / `527ebae`）
 
 > 契约先行 `dfa3236`（`specs/mcp-protocol.md` §3 / §5 / §6.2 / §7 / §7.6–§7.9），实现 `527ebae`；未 push。
 > 本批同时触发并完成 **S4**（`open` / `save` / `list` / `select` 迁入注册表）并合并 **V5**
@@ -2782,7 +2820,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   显式 `ids` 精确选（与旧行为一致），`all` 跳过绑定文字；V4（绑定字段）与 C2（创建参数对齐字段表）仍为
   该路线图剩余待办，S 迁移批次 S1–S4 至此全部完成。
 
-### V4：`update` 边标签、端点绑定与文本容器绑定（2026-12-29，`43788a5` / `62259a4`）
+## V4：`update` 边标签、端点绑定与文本容器绑定（2026-12-29，`43788a5` / `62259a4`）
 
 > 契约先行 `43788a5`（`specs/mcp-protocol.md` §6.2 字段表 + 新增 §6.3 绑定字段细则 + §8 锚点），
 > 实现 `62259a4`（归档为第三个 docs commit）；未 push。`update` 字段 **35 → 39**（含本批 4 个字段名：
@@ -2842,7 +2880,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   `cargo test --workspace` 全绿（**653 passed, 2 ignored**，较 X3 净增 3 个测试函数）。GUI 实窗连线吸附渲染与
   容器文字排版联动、外部客户端配合锚点数值的手感列入人工复验。
 
-### C2：创建参数与 `update` 字段表对齐（2026-12-29，`e14c8ab` / `b170c13`）
+## C2：创建参数与 `update` 字段表对齐（2026-12-29，`e14c8ab` / `b170c13`）
 
 > 契约先行 `e14c8ab`（`specs/mcp-protocol.md` 新增 §7.10，同步更新 §6.2 与 §7.3 的「留给 C2」待办句、
 > header 状态与 §8 锚点），实现 `b170c13`（归档为第三个 docs commit）；未 push。MCP 工具总数不变
@@ -2908,7 +2946,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   357 core + 24 fileio，较 V4 净增 4 个测试函数）。GUI 实窗代理桥「带 `color` 创建形状」与一步 undo 手感
   列入人工复验。
 
-### E7 拖拽对齐参考线 + 边缘/中心磁吸（2026-12-30）
+## E7 拖拽对齐参考线 + 边缘/中心磁吸（2026-12-30）
 
 > 用户点菜实施 E 批次建议项 E7（`plan.md` §E 批次）。未 push。
 
@@ -2936,7 +2974,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   （**666 passed, 2 ignored**：255 lib + 4 + 18 integration + 365 core + 24 fileio，较上批净增 9 个测试）。
   文档同步：`plan.md` §E 批次移除 E7 行并更新剩余建议顺序与标题。
 
-### E7 打磨：缩放对齐 + 主题化选中/参考线配色（2026-12-30）
+## E7 打磨：缩放对齐 + 主题化选中/参考线配色（2026-12-30）
 
 > 用户反馈「只有移动有对齐，加缩放对齐更实用；参考线紫红太粗太显眼，改低饱和灰；选中 widget 黄色
 > 亮色模式看不清」后的第二轮打磨。未 push。
@@ -2972,7 +3010,7 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   / `cargo test --workspace` 全绿（**673 passed, 2 ignored**：259 lib + 4 + 18 integration + 368 core +
   24 fileio，较上批净增 7 个测试）。
 
-### v0.10.0 发版前零散修复与依赖更新（2026-12-29 ~ 12-30）
+## v0.10.0 发版前零散修复与依赖更新（2026-12-29 ~ 12-30）
 
 > 发版对账补记：E7 之后到 v0.10.0 tag 前的零散提交逐条归档（E7 两个提交上文已收录）。
 
