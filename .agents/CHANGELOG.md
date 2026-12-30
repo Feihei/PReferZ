@@ -2907,3 +2907,65 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
   （零警告）与 `cargo test --workspace` 全绿（**657 passed, 2 ignored**：254 lib + 4 + 18 integration +
   357 core + 24 fileio，较 V4 净增 4 个测试函数）。GUI 实窗代理桥「带 `color` 创建形状」与一步 undo 手感
   列入人工复验。
+
+### E7 拖拽对齐参考线 + 边缘/中心磁吸（2026-12-30）
+
+> 用户点菜实施 E 批次建议项 E7（`plan.md` §E 批次）。未 push。
+
+- **core 新增 L1 planner `preferz-core/src/align.rs`（egui-free）**：`plan_move_snap(moving,
+  others, threshold, snap_x, snap_y) -> Option<AlignSnap>`。移动组 AABB 取 left/centerX/right、
+  top/centerY/bottom 三组锚点，与其它候选 AABB 的锚点求最小 `|diff|`；并列时同锚点类型
+  （left↔left / center↔center / right↔right）优先；命中后按吸附后位置收集所有精确对齐锚点生成
+  `AlignGuide { axis: Vertical|Horizontal, pos, start, end }`，同一坐标多条参考线合并跨度。命中但
+  修正量为 0（本来就对齐）也返回 `Some`，便于显示参考线。
+- **L2 接入（`drag.rs` MoveItems 预览）**：阈值 `ALIGN_GUIDE_THRESHOLD_PX = 6.0` 屏幕像素 ÷ zoom
+  换算画布容差；位移超过 `ALIGN_GUIDE_MIN_MOVE_PX = 2.0` 屏幕像素才启用（单击不闪参考线）。候选
+  排除移动组 id 与当前选区；Ctrl+拖动复制时原件不在移动组/选区中，仍可作为对齐目标。命中后把
+  `snap.delta` 叠加到整组位移并重新落位 `transform.pos`，随后既有 `line_snaps` 端点吸附照常运行
+  （端点吸附目标亦排除移动组）。**优先级**：Shift 轴约束 > 对齐吸附——Shift 锁定的那一轴不做对齐
+  修正（`snap_x/snap_y` 只放开未锁定轴），避免破坏轴约束。
+- **L3 渲染（`render.rs`）**：`PReferZApp.align_guides: Vec<AlignGuide>` 在 MoveItems 拖拽预览中
+  更新、`end_drag` 清空；`render_scene` 在多选外框后、端点吸附高亮前用粉色（`255,59,129`）
+  1.5px 虚线（`Shape::dashed_line`，5/4）绘制竖直/水平参考线，且仅在 `DragState::MoveItems` 时绘制
+  （Esc 等直接清 drag 的取消路径不残留）。
+- **测试与门禁**：`align.rs` 8 项单测（边缘吸附与跨度、跨锚点 center→edge、并列同类型优先、阈值
+  拒绝、双轴独立与单轴开关、零位移已对齐仍出参考线、同线多候选跨度合并、空候选/禁用轴返回 None）；
+  `preferz_app::tests::move_items_snaps_to_alignment_guide_and_clears_on_release`（预览吸附到
+  B 左边 x=103 并产生竖直参考线，释放后参考线清空且位置保留）。`cargo fmt --all --check` /
+  `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿
+  （**666 passed, 2 ignored**：255 lib + 4 + 18 integration + 365 core + 24 fileio，较上批净增 9 个测试）。
+  文档同步：`plan.md` §E 批次移除 E7 行并更新剩余建议顺序与标题。
+
+### E7 打磨：缩放对齐 + 主题化选中/参考线配色（2026-12-30）
+
+> 用户反馈「只有移动有对齐，加缩放对齐更实用；参考线紫红太粗太显眼，改低饱和灰；选中 widget 黄色
+> 亮色模式看不清」后的第二轮打磨。未 push。
+
+- **core `align.rs` 泛化**：抽出 `AnchorKind { Min, Center, Max }`、`best_anchor_delta(moving_anchors,
+  others, threshold, axis)`（并列时同锚点类型优先）与 `collect_anchor_guides(moving, moving_anchors,
+  others, axis)`（同坐标合并跨度）；`plan_move_snap` 改为复用二者，行为不变。缩放复用同一套锚点匹配：
+  只把被拖边作为 `moving_anchors`，不参与其它边/中心。
+- **缩放对齐（`drag.rs` HandleTransform + `snap_scale_drag`）**：仅角点缩放手柄且元素未旋转
+  （`sin≈0 && cos>0`）时启用；指针位移 > `ALIGN_GUIDE_MIN_MOVE_PX` 才触发。以起始对角角点 `A` 为
+  固定锚点、当前被拖角点 `D` 为移动边，分别求 x/y 轴最小吸附修正；**默认等比缩放**只取偏差较小
+  的那一轴并按 `k = (D-A+δ)/(D-A)` 绕锚点同步缩放两轴；**Ctrl 自由缩放**两轴独立吸附；普通元素缩放
+  `transform.scale` 并绕锚点补偿 `pos`（`pos' = A + k⊙(pos - A)`，结果会翻转/小于最小尺寸时放弃），
+  自由文字缩放相同逻辑但改 `font_size`（clamp 到 `TEXT_FONT_SIZE_MIN..MAX`），最终角点/包围盒按起始
+  几何线性推导（不依赖可能未刷新的 `measured_size`）。吸附后按被拖角点生成参考线，释放/取消由既有
+  清空逻辑处理。
+- **配色调研与主题化 `theme::overlay_palette(dark)`**：用 WCAG 相对亮度实算——旧纯黄 `#FFFF00`
+  在亮色画布 `#FAFAFA` 上仅 **1.03:1**（等于看不见），在暗色 `#2D2D30` 上 12.78:1，属暗色专用色。
+  新增 `CanvasOverlayPalette { selection, selection_secondary, align_guide }`：
+  - 选中框/手柄（单选与多选外框、角点/旋转/端点手柄、段中点次级手柄）：亮色靛蓝 `#5B5BD6`
+    （对 `#FAFAFA` 5.14:1）/ 暗色浅靛蓝 `#A8A5FF`（对 `#2D2D30` 6.20:1）；次级手柄亮
+    `#9A98E8` / 暗 `#7E7BC4`。参考 Excalidraw 等白板工具的靛蓝选中态，亮暗两套主题均可辨。
+  - 对齐参考线：低饱和冷灰（偏蓝）亮 `#667085`（4.77:1）/ 暗 `#8B95A7`（4.55:1），线宽
+    1.5 → **1.0px**，虚线 5/4 → **4/3**，替代原紫红 `255,59,129`。
+  `transform_handles::render` 新增 `palette` 参数；`render_scene` 统一取 `overlay_palette(ui.visuals()
+  .dark_mode)` 供选中框、多选外框与参考线共用；参考线绘制条件扩展为 `MoveItems | HandleTransform`。
+- **测试与门禁**：`align.rs` 新增 3 项（拖边吸附、并列同类型优先、只匹配被拖边的参考线）；`theme.rs`
+  新增 `overlay_palette_stays_visible_on_both_canvas_backgrounds`（按 WCAG 对比度断言主色/参考线 ≥4:1、
+  次级 ≥2:1）；App 新增 3 项（等比缩放吸附到其它项边缘且锚点不动、Ctrl 自由缩放双轴独立吸附、文字
+  缩放改字号并吸附）。`cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings`
+  / `cargo test --workspace` 全绿（**673 passed, 2 ignored**：259 lib + 4 + 18 integration + 368 core +
+  24 fileio，较上批净增 7 个测试）。

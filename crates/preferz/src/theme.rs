@@ -99,6 +99,38 @@ impl ThemeMode {
     }
 }
 
+/// 画布叠加层（选中框 / 手柄 / 对齐参考线）配色，随明暗主题切换。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanvasOverlayPalette {
+    /// 选中框、缩放/旋转/端点手柄主色。
+    pub selection: Color32,
+    /// 次级手柄（段中点等）填充，比主色更淡。
+    pub selection_secondary: Color32,
+    /// 拖拽对齐参考线色（低饱和冷灰）。
+    pub align_guide: Color32,
+}
+
+/// 明暗主题对应的画布叠加层配色。
+///
+/// 旧版纯黄在亮色画布（#FAFAFA）上对比度仅约 1.03:1，几乎不可见；改为随主题
+/// 取值的靛蓝选中态（亮 #5B5BD6 约 5.1:1 / 暗 #A8A5FF 约 6.2:1）。参考线用
+/// 同族冷灰（亮 #667085 约 4.8:1 / 暗 #8B95A7 约 4.6:1），低调且两主题都可辨。
+pub fn overlay_palette(dark: bool) -> CanvasOverlayPalette {
+    if dark {
+        CanvasOverlayPalette {
+            selection: Color32::from_rgb(0xA8, 0xA5, 0xFF),
+            selection_secondary: Color32::from_rgb(0x7E, 0x7B, 0xC4),
+            align_guide: Color32::from_rgb(0x8B, 0x95, 0xA7),
+        }
+    } else {
+        CanvasOverlayPalette {
+            selection: Color32::from_rgb(0x5B, 0x5B, 0xD6),
+            selection_secondary: Color32::from_rgb(0x9A, 0x98, 0xE8),
+            align_guide: Color32::from_rgb(0x66, 0x70, 0x85),
+        }
+    }
+}
+
 /// 构造指定主题的 egui `Visuals`，并把 `bg_alpha` 重新施加到 chrome 填充色
 /// （panel / window / faint），使透明窗口效果在明暗两套主题下都生效。
 pub fn build_visuals(mode: ThemeMode, bg_alpha: f32, ctx: &Context) -> Visuals {
@@ -131,6 +163,47 @@ pub fn build_visuals(mode: ThemeMode, bg_alpha: f32, ctx: &Context) -> Visuals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rel_lum(c: Color32) -> f32 {
+        fn lin(v: u8) -> f32 {
+            let v = v as f32 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let (la, lb) = (rel_lum(a), rel_lum(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn overlay_palette_stays_visible_on_both_canvas_backgrounds() {
+        let light_bg = Color32::from_rgb(250, 250, 250);
+        let dark_bg = Color32::from_rgb(45, 45, 48);
+        for (dark, bg) in [(false, light_bg), (true, dark_bg)] {
+            let p = overlay_palette(dark);
+            assert!(
+                contrast(p.selection, bg) >= 4.0,
+                "dark={dark} 选中主色对比度不足: {}",
+                contrast(p.selection, bg)
+            );
+            assert!(
+                contrast(p.selection_secondary, bg) >= 2.0,
+                "dark={dark} 次级手柄对比度不足: {}",
+                contrast(p.selection_secondary, bg)
+            );
+            assert!(
+                contrast(p.align_guide, bg) >= 4.0,
+                "dark={dark} 参考线对比度不足: {}",
+                contrast(p.align_guide, bg)
+            );
+        }
+    }
 
     #[test]
     fn effective_canvas_bg_custom_overrides_theme_and_none_follows() {

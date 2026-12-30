@@ -3,6 +3,7 @@ use eframe::egui;
 use preferz_core::shape::ShapeType;
 use preferz_core::{Item, ItemKind};
 
+use crate::theme::CanvasOverlayPalette;
 use crate::ui::stylers::item_local_to_screen;
 use crate::viewport::{ViewportEgui, ViewportState};
 
@@ -344,15 +345,16 @@ impl TransformHandles {
         elbow_route: &[(f32, f32)],
         painter: &egui::Painter,
         viewport: &ViewportState,
-        show_flip: bool,
-        show_rotate: bool,
+        palette: CanvasOverlayPalette,
     ) {
-        // 线类：顶点控制点（黄色方块）+ 段中点手柄（小号浅黄，仅 Polyline）+
+        let show_flip = should_show_flip(item);
+        let show_rotate = should_show_rotate(item);
+        // 线类：顶点控制点（主色方块）+ 段中点手柄（小号次级色，仅 Polyline）+
         // elbow 段手柄（各中间段中点小方块）
         if is_line(item) {
             let eps = Self::line_endpoint_screen_positions(item, viewport);
             let handle_size = Self::handle_size();
-            let fill = egui::Color32::YELLOW;
+            let fill = palette.selection;
             for p in &eps {
                 let r = egui::Rect::from_center_size(*p, egui::Vec2::splat(handle_size));
                 painter.rect_filled(r, egui::CornerRadius::same(1), fill);
@@ -361,7 +363,7 @@ impl TransformHandles {
             // 段中点（仅 Polyline，提示可拖拽加点）；Elbow 无段中点。
             if n >= 2 && !is_elbow_line(item) {
                 let closed = matches!(item.kind, ItemKind::Shape { closed: true, .. });
-                let mid_fill = egui::Color32::from_rgb(255, 225, 130);
+                let mid_fill = palette.selection_secondary;
                 let seg_count = if closed { n } else { n - 1 };
                 for i in 0..seg_count {
                     let a = eps[i];
@@ -373,7 +375,7 @@ impl TransformHandles {
             }
             // elbow 段手柄：各中间段中点小方块（阶段 D；提示可拖拽固定该段）。
             if is_elbow_line(item) {
-                let mid_fill = egui::Color32::from_rgb(255, 225, 130);
+                let mid_fill = palette.selection_secondary;
                 for (_, p1, p2) in elbow_middle_segments_screen(item, elbow_route, viewport) {
                     let m = egui::pos2((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5);
                     let r = egui::Rect::from_center_size(m, egui::Vec2::splat(6.0));
@@ -387,7 +389,7 @@ impl TransformHandles {
         let [tl, tr, bl, br, rotate, top_mid, bottom_mid, left_mid, right_mid] = positions;
 
         // 选中框：用 4 个真实角点画 polygon
-        let stroke = egui::Stroke::new(1.5_f32, egui::Color32::YELLOW);
+        let stroke = egui::Stroke::new(1.5_f32, palette.selection);
         painter.line_segment([tl, tr], stroke);
         painter.line_segment([tr, br], stroke);
         painter.line_segment([br, bl], stroke);
@@ -401,7 +403,7 @@ impl TransformHandles {
 
         // 4 个角点方块（缩放）
         let handle_size = Self::handle_size();
-        let fill = egui::Color32::YELLOW;
+        let fill = palette.selection;
         for p in [tl, tr, bl, br] {
             let r = egui::Rect::from_center_size(p, egui::Vec2::splat(handle_size));
             painter.rect_filled(r, egui::CornerRadius::same(1), fill);

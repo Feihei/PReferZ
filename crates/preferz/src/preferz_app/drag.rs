@@ -533,6 +533,8 @@ impl PReferZApp {
                 return;
             }
         }
+        // 对齐参考线仅由下方 MoveItems 分支按当前帧吸附结果重新填充，先清上帧残留。
+        self.align_guides.clear();
 
         // plan #4：Alt+拖端点"延伸"的延迟启动——越过移动阈值前按普通端点拖拽
         // 处理；越阈瞬间在该端外侧插入一个复制顶点（原端点变成中间顶点），随后
@@ -648,6 +650,40 @@ impl PReferZApp {
                         Handle::ElbowSegment(_) => {}
                     }
                 }
+                // E7 缩放对齐：角点缩放（元素未旋转）时把被拖角点吸附到其它项锚点。
+                if matches!(
+                    handle,
+                    Handle::ResizeTopLeft
+                        | Handle::ResizeTopRight
+                        | Handle::ResizeBottomLeft
+                        | Handle::ResizeBottomRight
+                ) && (screen_pos - start_screen).length() > ALIGN_GUIDE_MIN_MOVE_PX
+                    && start_transform.rotation.sin().abs() < 1e-4
+                    && start_transform.rotation.cos() > 0.0
+                {
+                    let others: Vec<CanvasRect> = self
+                        .session
+                        .scene
+                        .items
+                        .iter()
+                        .filter(|it| {
+                            it.id != item_id && !self.session.scene.selection.contains(&it.id)
+                        })
+                        .map(|it| it.bounding_rect())
+                        .collect();
+                    let threshold = ALIGN_GUIDE_THRESHOLD_PX / self.session.viewport.zoom;
+                    let input = ScaleSnapInput {
+                        handle,
+                        start_corners,
+                        start_font_size,
+                        others: &others,
+                        threshold,
+                        free_scale: modifier_ctrl,
+                    };
+                    if let Some(item) = self.session.scene.get_item_mut(&item_id) {
+                        self.align_guides = snap_scale_drag(item, &input);
+                    }
+                }
                 // plan #5：缩放/旋转形状时，实时联动重算绑定到它的线端点
                 self.session.scene.resolve_bindings(&[item_id]);
             }
@@ -659,32 +695,84 @@ impl PReferZApp {
             } => {
                 let current_canvas = self.session.viewport.pos2_to_canvas(screen_pos);
                 let mut delta = current_canvas - *start_canvas;
+                // Shift 轴约束时只允许吸附未锁定的那一个轴（轴约束优先于对齐吸附）。
+                let mut snap_x = true;
+                let mut snap_y = true;
                 if modifier_shift {
                     // Shift 轴约束：只保留位移较大的那一轴，另一轴清零
                     // （PowerPoint / Excalidraw 同款）。视口只有平移与缩放、无旋转，
                     // 画布轴与屏幕轴同向，故在画布空间取轴即可。
                     if delta.x.abs() >= delta.y.abs() {
                         delta.y = 0.0;
+                        snap_y = false;
                     } else {
                         delta.x = 0.0;
+                        snap_x = false;
                     }
                 }
+                // 点选守卫：零/微位移的单击也走本分支。位移超过 2 屏幕像素才做对齐
+                // 吸附与端点吸附，避免单击时参考线/高亮闪现。
+                let snap_active =
+                    delta.length() * self.session.viewport.zoom > ALIGN_GUIDE_MIN_MOVE_PX;
                 for (id, start_tf) in start_transforms {
                     if let Some(item) = self.session.scene.get_item_mut(id) {
                         item.transform.pos = start_tf.pos + delta;
                     }
                 }
                 let ids: Vec<ItemId> = start_transforms.iter().map(|(id, _)| *id).collect();
+                let moved: std::collections::HashSet<ItemId> = ids.iter().copied().collect();
+                // E7 对齐参考线：以移动组 AABB 的 left/centerX/right、top/centerY/bottom
+                // 对比其它可见项（排除移动组与当前选区），在 6px 屏幕阈值内取最小吸附
+                // 位移，并在吸附后重新落位整组。
+                self.align_guides.clear();
+                if snap_active {
+                    let mut moving_rect: Option<CanvasRect> = None;
+                    for id in &ids {
+                        if let Some(r) =
+                            self.session.scene.get_item(id).map(|it| it.bounding_rect())
+                        {
+                            moving_rect = Some(match moving_rect {
+                                Some(b) => b.union(&r),
+                                None => r,
+                            });
+                        }
+                    }
+                    if let Some(rect) = moving_rect {
+                        let others: Vec<CanvasRect> = self
+                            .session
+                            .scene
+                            .items
+                            .iter()
+                            .filter(|it| {
+                                !moved.contains(&it.id)
+                                    && !self.session.scene.selection.contains(&it.id)
+                            })
+                            .map(|it| it.bounding_rect())
+                            .collect();
+                        if let Some(snap) = preferz_core::align::plan_move_snap(
+                            rect,
+                            &others,
+                            ALIGN_GUIDE_THRESHOLD_PX / self.session.viewport.zoom,
+                            snap_x,
+                            snap_y,
+                        ) {
+                            if snap.delta.x != 0.0 || snap.delta.y != 0.0 {
+                                delta += snap.delta;
+                                for (id, start_tf) in start_transforms {
+                                    if let Some(item) = self.session.scene.get_item_mut(id) {
+                                        item.transform.pos = start_tf.pos + delta;
+                                    }
+                                }
+                            }
+                            self.align_guides = snap.guides;
+                        }
+                    }
+                }
                 // plan #14：移动整条线时端点吸附 + 建立绑定。命中 → 端点贴边并
                 // 绑定（锚点 = 贴合点在目标局部系坐标）；未命中 → 端点随线自由
                 // 移动并解绑（Excalidraw 同款）。吸附目标排除移动组自身。
-                let moved: std::collections::HashSet<ItemId> = ids.iter().copied().collect();
                 let threshold = SNAP_THRESHOLD_PX / self.session.viewport.zoom;
                 self.snap_highlight = None;
-                // 点选守卫：零/微位移的单击也走本分支，端点已绑定时
-                // find_snap_target 必命中 → 高亮闪现。位移超过 2 屏幕像素
-                // 才开始吸附检测；不足时按未命中处理（端点保持基准位）。
-                let snap_active = delta.length() * self.session.viewport.zoom > 2.0;
                 for ls in line_snaps {
                     let last = ls.start_points.len().saturating_sub(1);
                     for endpoint in [0usize, last] {
@@ -1186,6 +1274,7 @@ impl PReferZApp {
         // 所有拖拽释放统一清吸附高亮：MoveItems 的点选（零位移）路径此前不清理，
         // 端点已绑定时单击选中即点亮高亮且残留到取消选择之后。
         self.snap_highlight = None;
+        self.align_guides.clear();
         match prev {
             DragState::HandleTransform {
                 item_id,

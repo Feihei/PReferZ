@@ -17,6 +17,7 @@ use crate::viewport::{ViewportEgui, ViewportState};
 use crate::HANDWRITING_FONT_FAMILY;
 use eframe::egui;
 use image::GenericImageView;
+use preferz_core::align::{self, AlignGuide, AnchorKind, GuideAxis};
 use preferz_core::arrange::{
     plan_align, plan_arrange, plan_distribute, AlignMode, ArrangeMode, DistributeAxis,
     DistributeMode,
@@ -340,6 +341,13 @@ struct EditingText {
 /// 端点吸附阈值（屏幕像素）。画布阈值 = `SNAP_THRESHOLD_PX / zoom`，随缩放保持手感一致。
 const SNAP_THRESHOLD_PX: f32 = 10.0;
 
+/// E7 对齐参考线吸附阈值（屏幕像素）。画布阈值 = `ALIGN_GUIDE_THRESHOLD_PX / zoom`，
+/// 与端点吸附的 10px 相比略收紧，避免拖动时被过远的参考线拽走。
+const ALIGN_GUIDE_THRESHOLD_PX: f32 = 6.0;
+
+/// 拖拽位移超过该屏幕像素后才做对齐吸附（避免单击/微抖时闪现参考线）。
+const ALIGN_GUIDE_MIN_MOVE_PX: f32 = 2.0;
+
 /// HUD「+ / −」按钮每次点击的缩放倍率（以视口中心为锚点，乘法步进，与滚轮的
 /// 相对手感一致）。1.1 → 每击 ±10%，从 100% 到 200% 约 8 击。
 const ZOOM_BTN_FACTOR: f32 = 1.1;
@@ -424,6 +432,8 @@ pub struct PReferZApp {
     pending_endpoint_binding: Option<PendingEndpointBinding>,
     /// 端点吸附高亮：当前吸附到的形状 id（拖拽预览时实时更新），用于渲染高亮描边。
     snap_highlight: Option<ItemId>,
+    /// E7 拖拽对齐参考线：当前吸附命中的参考线（拖拽预览时实时更新，释放清空）。
+    align_guides: Vec<AlignGuide>,
     /// 文本便签编辑状态（None = 无编辑）
     editing_text: Option<EditingText>,
     /// 画框编号编辑状态（Phase D）：Some(frame_id) 时显示左上角小输入框。
@@ -1064,6 +1074,7 @@ impl PReferZApp {
             context_menu_kind: ContextMenuKind::Canvas,
             pending_endpoint_binding: None,
             snap_highlight: None,
+            align_guides: Vec::new(),
             context_menu_pos: egui::Pos2::ZERO,
             texture_cache: HashMap::new(),
             grayscale_texture_cache: HashMap::new(),
@@ -3937,6 +3948,182 @@ fn apply_text_scale_drag(
     item.transform.pos = CanvasVector::new(anchor_canvas.x - r_x, anchor_canvas.y - r_y);
 }
 
+/// E7 缩放对齐的输入参数（见 [`snap_scale_drag`]）。
+struct ScaleSnapInput<'a> {
+    handle: Handle,
+    start_corners: [CanvasPoint; 4],
+    start_font_size: Option<f32>,
+    others: &'a [CanvasRect],
+    threshold: f32,
+    free_scale: bool,
+}
+
+/// E7 缩放对齐：把角点缩放的被拖角点吸附到其它项的锚点（仅未旋转元素，调用方把关）。
+///
+/// - 被拖角点 `D` 与固定锚点 `A` 的对角即当前可见边；按 `D` 的 x/y 对其它项 AABB
+///   的 min/center/max 锚点求最小修正（阈值见调用方）。
+/// - 默认等比缩放（`free_scale=false`，以及自由文字恒等比）：只取偏差较小的那一轴，
+///   按比例同步两轴；`Ctrl` 自由缩放（`free_scale=true`）时两轴独立吸附。
+/// - 普通元素缩放 `transform.scale` 并绕锚点补偿 `pos`；文字改 `font_size` 并绕锚点
+///   补偿 `pos`（与 `apply_text_scale_drag` 同一线性模型）。
+/// - 返回吸附后命中的参考线；未吸附或结果会翻转/小于最小尺寸时返回空。
+fn snap_scale_drag(item: &mut Item, input: &ScaleSnapInput) -> Vec<AlignGuide> {
+    let Some((drag_idx, anchor_idx)) = (match input.handle {
+        Handle::ResizeTopLeft => Some((0usize, 3usize)),
+        Handle::ResizeTopRight => Some((1, 2)),
+        Handle::ResizeBottomLeft => Some((2, 1)),
+        Handle::ResizeBottomRight => Some((3, 0)),
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+    if input.others.is_empty() {
+        return Vec::new();
+    }
+    let anchor = input.start_corners[anchor_idx];
+    let d0 = input.start_corners[drag_idx];
+
+    // 当前预览下的被拖角点：文字受 font_size 变化驱动（measured_size 可能尚未刷新，
+    // 按起始几何线性推导）；普通元素直接取当前角点。
+    let dragged = if let Some(start_fs) = input.start_font_size {
+        let cur_fs = match &item.kind {
+            ItemKind::Text { font_size, .. } => *font_size,
+            _ => return Vec::new(),
+        };
+        let ratio = if start_fs > 1e-4 {
+            cur_fs / start_fs
+        } else {
+            1.0
+        };
+        CanvasPoint::new(
+            anchor.x + (d0.x - anchor.x) * ratio,
+            anchor.y + (d0.y - anchor.y) * ratio,
+        )
+    } else {
+        item.canvas_corners()[drag_idx]
+    };
+
+    let kind = |d: f32, a: f32| {
+        if d >= a {
+            AnchorKind::Max
+        } else {
+            AnchorKind::Min
+        }
+    };
+    let dx = align::best_anchor_delta(
+        &[(dragged.x, kind(dragged.x, anchor.x))],
+        input.others,
+        input.threshold,
+        GuideAxis::Vertical,
+    );
+    let dy = align::best_anchor_delta(
+        &[(dragged.y, kind(dragged.y, anchor.y))],
+        input.others,
+        input.threshold,
+        GuideAxis::Horizontal,
+    );
+    if dx.is_none() && dy.is_none() {
+        return Vec::new();
+    }
+    let span_x = dragged.x - anchor.x;
+    let span_y = dragged.y - anchor.y;
+    let factor = |delta: Option<f32>, span: f32| -> f32 {
+        match delta {
+            Some(d) if span.abs() > 1e-4 => (span + d) / span,
+            _ => 1.0,
+        }
+    };
+    let independent = input.free_scale && input.start_font_size.is_none();
+    let (fx, fy) = if independent {
+        (factor(dx, span_x), factor(dy, span_y))
+    } else {
+        let k = match (dx, dy) {
+            (Some(a), Some(b)) => {
+                if a.abs() <= b.abs() {
+                    factor(Some(a), span_x)
+                } else {
+                    factor(Some(b), span_y)
+                }
+            }
+            (Some(a), None) => factor(Some(a), span_x),
+            (None, Some(b)) => factor(Some(b), span_y),
+            (None, None) => 1.0,
+        };
+        (k, k)
+    };
+    if !fx.is_finite() || !fy.is_finite() || fx <= 0.0 || fy <= 0.0 {
+        return Vec::new();
+    }
+
+    if let Some(start_fs) = input.start_font_size {
+        // 文字恒等比改字号并绕锚点补偿位置。
+        let ItemKind::Text { font_size, .. } = &mut item.kind else {
+            return Vec::new();
+        };
+        let new_fs = (*font_size * fx).clamp(TEXT_FONT_SIZE_MIN, TEXT_FONT_SIZE_MAX);
+        let k_eff = if *font_size > 1e-4 {
+            new_fs / *font_size
+        } else {
+            1.0
+        };
+        *font_size = new_fs;
+        item.transform.pos = CanvasVector::new(
+            anchor.x + (item.transform.pos.x - anchor.x) * k_eff,
+            anchor.y + (item.transform.pos.y - anchor.y) * k_eff,
+        );
+        // 最终角点与包围盒（避免依赖可能未刷新的 measured_size）。
+        let ratio = if start_fs > 1e-4 {
+            new_fs / start_fs
+        } else {
+            1.0
+        };
+        let scaled = |p: CanvasPoint| {
+            CanvasPoint::new(
+                anchor.x + (p.x - anchor.x) * ratio,
+                anchor.y + (p.y - anchor.y) * ratio,
+            )
+        };
+        let final_d = scaled(d0);
+        let mut bbox = CanvasRect::new(final_d, CanvasSize::new(0.0, 0.0));
+        for c in input.start_corners {
+            let p = scaled(c);
+            bbox = bbox.union(&CanvasRect::new(p, CanvasSize::new(0.0, 0.0)));
+        }
+        let mut guides =
+            align::collect_anchor_guides(bbox, &[final_d.x], input.others, GuideAxis::Vertical);
+        guides.extend(align::collect_anchor_guides(
+            bbox,
+            &[final_d.y],
+            input.others,
+            GuideAxis::Horizontal,
+        ));
+        return guides;
+    }
+
+    // 普通元素：缩放 scale 并绕锚点补偿 pos。
+    let new_sx = item.transform.scale.x * fx;
+    let new_sy = item.transform.scale.y * fy;
+    if new_sx < 0.05 || new_sy < 0.05 {
+        return Vec::new();
+    }
+    item.transform.scale = CanvasVector::new(new_sx, new_sy);
+    item.transform.pos = CanvasVector::new(
+        anchor.x + (item.transform.pos.x - anchor.x) * fx,
+        anchor.y + (item.transform.pos.y - anchor.y) * fy,
+    );
+    let bbox = item.bounding_rect();
+    let final_d = item.canvas_corners()[drag_idx];
+    let mut guides =
+        align::collect_anchor_guides(bbox, &[final_d.x], input.others, GuideAxis::Vertical);
+    guides.extend(align::collect_anchor_guides(
+        bbox,
+        &[final_d.y],
+        input.others,
+        GuideAxis::Horizontal,
+    ));
+    guides
+}
+
 /// 角点缩放光标：按**屏幕空间**的对角线方向在 ↖↘ / ↗↙ 之间选。
 ///
 /// 规则：角点与对角点构成的屏幕向量 `dx*dy >= 0` → 左上-右下对角线（↖↘，
@@ -4680,6 +4867,260 @@ mod tests {
         let after = app.session.scene.get_item(&line_id).unwrap();
         assert!(after.start_binding().is_none(), "单独拖线时起点应脱离吸附");
         assert!(after.end_binding().is_none(), "单独拖线时终点应脱离吸附");
+    }
+
+    /// E7：移动预览靠近其它项边缘时吸附到位并产生参考线；释放后参考线清空。
+    #[test]
+    fn move_items_snaps_to_alignment_guide_and_clears_on_release() {
+        let mut app = PReferZApp::new();
+        test_viewport(&mut app);
+        let a = Item::new_shape(
+            ShapeType::Rectangle,
+            (50.0, 40.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let b = Item::new_shape(
+            ShapeType::Rectangle,
+            (50.0, 40.0),
+            103.0,
+            200.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let a_id = a.id;
+        let start_tf = a.transform;
+        app.session.scene.add_item(a);
+        app.session.scene.add_item(b);
+        app.session.scene.select(a_id);
+        let start_canvas = CanvasPoint::new(0.0, 0.0);
+        app.drag = DragState::MoveItems {
+            start_canvas,
+            start_transforms: vec![(a_id, start_tf)],
+            line_snaps: vec![],
+            duplicate_ids: None,
+            original_ids: vec![],
+            pending_deselect: None,
+        };
+        // 指针移动画布 (100, 0)：A 左边到 100，离 B 左边 103 差 3（阈值 6）→ 吸附。
+        let end_screen = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(100.0, 0.0));
+        app.update_drag_preview(end_screen, false, false);
+
+        let ax = app.session.scene.get_item(&a_id).unwrap().transform.pos.x;
+        assert!((ax - 103.0).abs() < 1e-3, "应吸附到 B 的左边，实际 x={ax}");
+        assert!(
+            app.align_guides
+                .iter()
+                .any(|g| g.axis == preferz_core::align::GuideAxis::Vertical
+                    && (g.pos - 103.0).abs() < 1e-3),
+            "应产生 x=103 的竖直参考线"
+        );
+
+        app.end_drag();
+        assert!(app.align_guides.is_empty(), "释放后参考线应清空");
+        let ax_after = app.session.scene.get_item(&a_id).unwrap().transform.pos.x;
+        assert!((ax_after - 103.0).abs() < 1e-3, "释放后应保留吸附位置");
+    }
+
+    /// E7：角点等比缩放时，被拖右边吸附到其它项锚点，锚点角保持不动。
+    #[test]
+    fn scale_handle_snaps_dragged_corner_to_other_item_edge() {
+        let mut app = PReferZApp::new();
+        test_viewport(&mut app);
+        let a = Item::new_shape(
+            ShapeType::Rectangle,
+            (100.0, 60.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let b = Item::new_shape(
+            ShapeType::Rectangle,
+            (50.0, 40.0),
+            200.0,
+            300.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let a_id = a.id;
+        let start_tf = a.transform;
+        let start_corners = a.canvas_corners();
+        app.session.scene.add_item(a);
+        app.session.scene.add_item(b);
+        app.session.scene.select(a_id);
+        let start_screen = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(100.0, 60.0));
+        app.drag = DragState::HandleTransform {
+            item_id: a_id,
+            handle: Handle::ResizeBottomRight,
+            start_screen,
+            start_transform: start_tf,
+            start_corners,
+            start_font_size: None,
+        };
+        // 指针到画布 (203, 65)：等比预览右边 203（离 B 左边 200 差 3）→ 吸附到 200。
+        let end_screen = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(203.0, 65.0));
+        app.update_drag_preview(end_screen, false, false);
+
+        let item = app.session.scene.get_item(&a_id).unwrap();
+        let bbox = item.bounding_rect();
+        assert!(
+            (bbox.max_x() - 200.0).abs() < 1e-3,
+            "右边应吸附到 200，实际 {}",
+            bbox.max_x()
+        );
+        assert!(
+            (item.transform.scale.x - 2.0).abs() < 1e-3
+                && (item.transform.scale.y - 2.0).abs() < 1e-3,
+            "等比缩放 scale={:?}",
+            item.transform.scale
+        );
+        assert!(
+            bbox.min_x().abs() < 1e-3 && bbox.min_y().abs() < 1e-3,
+            "锚点角应保持不动"
+        );
+        assert!(
+            app.align_guides
+                .iter()
+                .any(|g| g.axis == GuideAxis::Vertical && (g.pos - 200.0).abs() < 1e-3),
+            "应产生 x=200 的竖直参考线"
+        );
+
+        app.end_drag();
+        assert!(app.align_guides.is_empty(), "释放后参考线应清空");
+        let sx = app.session.scene.get_item(&a_id).unwrap().transform.scale.x;
+        assert!((sx - 2.0).abs() < 1e-3, "释放后应保留吸附结果 sx={sx}");
+    }
+
+    /// E7：Ctrl 自由缩放时两轴独立吸附（可同时对齐 x / y 两条参考线）。
+    #[test]
+    fn ctrl_scale_snaps_both_axes_independently() {
+        let mut app = PReferZApp::new();
+        test_viewport(&mut app);
+        let a = Item::new_shape(
+            ShapeType::Rectangle,
+            (100.0, 60.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let b = Item::new_shape(
+            ShapeType::Rectangle,
+            (50.0, 40.0),
+            200.0,
+            300.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let a_id = a.id;
+        let start_tf = a.transform;
+        let start_corners = a.canvas_corners();
+        app.session.scene.add_item(a);
+        app.session.scene.add_item(b);
+        app.session.scene.select(a_id);
+        let start_screen = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(100.0, 60.0));
+        app.drag = DragState::HandleTransform {
+            item_id: a_id,
+            handle: Handle::ResizeBottomRight,
+            start_screen,
+            start_transform: start_tf,
+            start_corners,
+            start_font_size: None,
+        };
+        // 自由缩放预览 (2.03, 5.0833)：x 吸附 200、y 吸附 300 → scale (2.0, 5.0)。
+        let end_screen = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(203.0, 305.0));
+        app.update_drag_preview(end_screen, true, false);
+
+        let item = app.session.scene.get_item(&a_id).unwrap();
+        assert!(
+            (item.transform.scale.x - 2.0).abs() < 1e-3,
+            "sx={}",
+            item.transform.scale.x
+        );
+        assert!(
+            (item.transform.scale.y - 5.0).abs() < 1e-3,
+            "sy={}",
+            item.transform.scale.y
+        );
+        assert!(app
+            .align_guides
+            .iter()
+            .any(|g| g.axis == GuideAxis::Vertical && (g.pos - 200.0).abs() < 1e-3));
+        assert!(app
+            .align_guides
+            .iter()
+            .any(|g| g.axis == GuideAxis::Horizontal && (g.pos - 300.0).abs() < 1e-3));
+    }
+
+    /// E7：自由文字缩放手柄同样参与对齐（改字号并保持锚点）。
+    #[test]
+    fn text_scale_handle_snaps_font_size_to_other_edge() {
+        let mut app = PReferZApp::new();
+        test_viewport(&mut app);
+        let t = free_text_with_size("Hi", 20.0, (100.0, 40.0));
+        let b = Item::new_shape(
+            ShapeType::Rectangle,
+            (50.0, 40.0),
+            300.0,
+            300.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let t_id = t.id;
+        let start_tf = t.transform;
+        let start_corners = t.canvas_corners();
+        app.session.scene.add_item(t);
+        app.session.scene.add_item(b);
+        app.session.scene.select(t_id);
+        let start_screen = app.session.viewport.canvas_to_pos2(start_corners[3]);
+        app.drag = DragState::HandleTransform {
+            item_id: t_id,
+            handle: Handle::ResizeBottomRight,
+            start_screen,
+            start_transform: start_tf,
+            start_corners,
+            start_font_size: Some(20.0),
+        };
+        // 沿对角到 A + 2.02*(100,40) = (302, 180.8)：右边 302 距 B 左边 300 差 2。
+        let end_screen = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(302.0, 180.8));
+        app.update_drag_preview(end_screen, false, false);
+
+        let item = app.session.scene.get_item(&t_id).unwrap();
+        let fs = match &item.kind {
+            ItemKind::Text { font_size, .. } => *font_size,
+            _ => unreachable!(),
+        };
+        assert!((fs - 40.0).abs() < 1e-2, "字号应吸附到 40，实际 {fs}");
+        assert!(
+            (item.transform.pos.x - 100.0).abs() < 1e-3
+                && (item.transform.pos.y - 100.0).abs() < 1e-3,
+            "锚点应保持不动"
+        );
+        assert!(app
+            .align_guides
+            .iter()
+            .any(|g| g.axis == GuideAxis::Vertical && (g.pos - 300.0).abs() < 1e-3));
     }
 
     // ───────── P2：文字字号单一尺寸源（缩放手柄改字号，不改 transform.scale） ─────────

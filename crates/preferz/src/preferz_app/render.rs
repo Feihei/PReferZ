@@ -619,6 +619,8 @@ impl PReferZApp {
 
     pub(crate) fn render_scene(&mut self, ui: &mut egui::Ui) {
         let screen_rect = ui.max_rect();
+        // 画布叠加层配色（选中框/手柄/对齐参考线）随明暗主题切换。
+        let overlay = theme::overlay_palette(ui.visuals().dark_mode);
         // 链接 badge 矩形表每帧重建（plan #6）：供按下守卫与光标形态使用。
         // 空场景 / 欢迎页提前返回也不留陈值。
         self.link_badge_rects.clear();
@@ -852,16 +854,13 @@ impl PReferZApp {
 
             // 选中+ 手柄：单选时画单独手柄；多选时画统一外框（循环后            // 裁剪模式下手柄隐藏（避免与裁剪框冲突
             if is_selected && selection_count == 1 && crop_item_id != Some(item.id) {
-                let show_flip = should_show_flip(item);
-                let show_rotate = should_show_rotate(item);
                 let route = self.session.scene.elbow_route_local(item);
                 self.transform_handles.render(
                     item,
                     &route,
                     ui.painter(),
                     &self.session.viewport,
-                    show_flip,
-                    show_rotate,
+                    overlay,
                 );
             }
         }
@@ -870,12 +869,12 @@ impl PReferZApp {
         if selection_count > 1 {
             if let Some(bbox) = self.session.scene.selection_bounding_rect() {
                 let screen_bbox = self.session.viewport.canvas_rect_to_egui(bbox);
-                let stroke = egui::Stroke::new(1.5_f32, egui::Color32::YELLOW);
+                let stroke = egui::Stroke::new(1.5_f32, overlay.selection);
                 ui.painter()
                     .rect_stroke(screen_bbox, 0.0, stroke, egui::StrokeKind::Middle);
                 // 4 角小方块标识
                 let handle_size = TransformHandles::handle_size();
-                let fill = egui::Color32::YELLOW;
+                let fill = overlay.selection;
                 for p in [
                     screen_bbox.min,
                     egui::pos2(screen_bbox.max.x, screen_bbox.min.y),
@@ -886,6 +885,33 @@ impl PReferZApp {
                     ui.painter()
                         .rect_filled(r, egui::CornerRadius::same(1), fill);
                 }
+            }
+        }
+
+        // E7 拖拽对齐参考线：移动/缩放时与其它项对齐，画 1px 冷灰虚线提示。
+        // 只在拖拽预览期间显示（Esc 等直接清 drag 的路径也不会残留）。
+        if !self.align_guides.is_empty()
+            && matches!(
+                self.drag,
+                DragState::MoveItems { .. } | DragState::HandleTransform { .. }
+            )
+        {
+            let stroke = egui::Stroke::new(1.0_f32, overlay.align_guide);
+            for g in &self.align_guides {
+                let (a, b) = match g.axis {
+                    preferz_core::align::GuideAxis::Vertical => (
+                        CanvasPoint::new(g.pos, g.start),
+                        CanvasPoint::new(g.pos, g.end),
+                    ),
+                    preferz_core::align::GuideAxis::Horizontal => (
+                        CanvasPoint::new(g.start, g.pos),
+                        CanvasPoint::new(g.end, g.pos),
+                    ),
+                };
+                let pa = self.session.viewport.canvas_to_pos2(a);
+                let pb = self.session.viewport.canvas_to_pos2(b);
+                ui.painter()
+                    .extend(egui::Shape::dashed_line(&[pa, pb], stroke, 4.0, 3.0));
             }
         }
 

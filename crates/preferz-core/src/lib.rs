@@ -1,3 +1,4 @@
+pub mod align;
 pub mod arrange;
 pub mod chart;
 pub mod color_space;
