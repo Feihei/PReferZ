@@ -2963,6 +2963,8 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
     1.5 → **1.0px**，虚线 5/4 → **4/3**，替代原紫红 `255,59,129`。
   `transform_handles::render` 新增 `palette` 参数；`render_scene` 统一取 `overlay_palette(ui.visuals()
   .dark_mode)` 供选中框、多选外框与参考线共用；参考线绘制条件扩展为 `MoveItems | HandleTransform`。
+  底部 flash 操作反馈浮层文字由硬编码 `LIGHT_GREEN`（亮色弹层上对比度仅 1.36:1，几乎不可见）改为
+  与参考线同色的 `overlay_palette(dark).align_guide`，明暗主题下都清晰可读。
 - **测试与门禁**：`align.rs` 新增 3 项（拖边吸附、并列同类型优先、只匹配被拖边的参考线）；`theme.rs`
   新增 `overlay_palette_stays_visible_on_both_canvas_backgrounds`（按 WCAG 对比度断言主色/参考线 ≥4:1、
   次级 ≥2:1）；App 新增 3 项（等比缩放吸附到其它项边缘且锚点不动、Ctrl 自由缩放双轴独立吸附、文字

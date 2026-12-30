@@ -3592,6 +3592,8 @@ impl PReferZApp {
             return;
         };
         let msg = msg.clone();
+        // 与对齐参考线同色（低饱和主题灰）：亮色弹层上对比度足够，暗色弹层同样可辨。
+        let flash_color = theme::overlay_palette(self.theme.is_dark(ctx)).align_guide;
         // Id 带上本次 flash 的序号：`Area` 会把内容尺寸记忆在 `AreaState` 里，
         // 下一帧以该尺寸作为 `max_rect`（见 egui `Area::end()`：
         // `state.size = Some(content_ui.min_size())`）。若沿用固定 Id，新文案会
@@ -3614,7 +3616,7 @@ impl PReferZApp {
                 egui::Frame::popup(ui.style())
                     .inner_margin(egui::Margin::symmetric(12, 6))
                     .show(ui, |ui| {
-                        ui.colored_label(egui::Color32::LIGHT_GREEN, msg);
+                        ui.colored_label(flash_color, msg);
                     });
             });
     }
