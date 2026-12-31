@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use preferz_core::item::Item;
 
 /// 自定义剪贴板格式名（`RegisterClipboardFormatW` 输入）。
+#[cfg(target_os = "windows")]
 pub(crate) const CLIPBOARD_FORMAT_NAME: &str = "PReferZ.Items";
 
 /// 当前载荷版本；不匹配直接拒绝（旧版 PReferZ 忽略并回退）。
@@ -131,8 +132,11 @@ mod test_gate {
         FORCE.load(Ordering::Relaxed)
     }
 
+    /// 仅被 Windows 专用 `#[ignore]` 往返用例使用；其它平台不构造，避免 dead_code。
+    #[cfg(target_os = "windows")]
     pub(crate) struct ForceGuard(bool);
 
+    #[cfg(target_os = "windows")]
     impl Drop for ForceGuard {
         fn drop(&mut self) {
             FORCE.store(self.0, Ordering::Relaxed);
@@ -140,6 +144,7 @@ mod test_gate {
     }
 
     /// 在当前测试中放开真实系统剪贴板读写（Drop 时恢复原状）。
+    #[cfg(target_os = "windows")]
     pub(crate) fn force() -> ForceGuard {
         ForceGuard(FORCE.swap(true, Ordering::Relaxed))
     }
