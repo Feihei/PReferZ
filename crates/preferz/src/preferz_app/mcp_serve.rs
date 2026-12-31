@@ -691,7 +691,7 @@ impl RpcDoc for GuiDoc<'_> {
 
     /// 同步读取 + 解码 + 纹理注册：与 `finish_import` 的资产接线一致
     /// （纹理 + bytes/rgba/size 三缓存），但不在宿主里创建 item——由
-    /// dispatch 的 add_image 走 AddItem undo 通道创建。MCP 调用频度低，
+    /// add(kind=image) 走 AddItem undo 通道创建。MCP 调用频度低，
     /// 同步解码可接受（open_path 同语义）。
     fn load_image(&mut self, path: &Path) -> Result<RpcImage, RpcError> {
         let raw =
@@ -775,8 +775,8 @@ impl RpcDoc for GuiDoc<'_> {
 /// MCP 画的东西观感与手绘新元素一致（`default_stroke` 是基色墨，渲染时才按
 /// 主题套滤镜），显式颜色一律不覆盖。纯函数，单测直接驱动。
 ///
-/// 覆盖：`add_shape`/`add_mermaid` 注入 `stroke`+`stroke_width`，
-/// `add_text` 注入 `color`。headless 降级模式不经过这里（协议层固定基色默认）。
+/// C 合并后只处理 `add`：`kind=shape`/`mermaid` 注入 `color`+`stroke_width`，
+/// `kind=text` 注入 `color`。headless 降级模式不经过这里（协议层固定基色默认）。
 pub(crate) fn inject_theme_defaults(line: &str, default_stroke: &StrokeStyle) -> String {
     let Ok(mut req) = serde_json::from_str::<Value>(line) else {
         return line.to_string(); // 坏帧原样透传，handle_message 负责报 parse error
@@ -790,7 +790,7 @@ pub(crate) fn inject_theme_defaults(line: &str, default_stroke: &StrokeStyle) ->
     else {
         return line.to_string();
     };
-    if !matches!(name.as_str(), "add_shape" | "add_mermaid" | "add_text") {
+    if name != "add" {
         return line.to_string();
     }
     let Some(args) = req
@@ -800,24 +800,23 @@ pub(crate) fn inject_theme_defaults(line: &str, default_stroke: &StrokeStyle) ->
     else {
         return line.to_string();
     };
+    let Some(kind) = args.get("kind").and_then(Value::as_str).map(str::to_string) else {
+        return line.to_string();
+    };
     let color = json!([
         default_stroke.color[0],
         default_stroke.color[1],
         default_stroke.color[2],
         default_stroke.color[3],
     ]);
-    // add_text 用 color 字段；shape/mermaid 用 stroke + stroke_width
     let mut pairs: Vec<(&str, Value)> = Vec::new();
-    if name == "add_text" {
-        pairs.push(("color", color));
-    } else {
-        // C2：add_shape 显式给了 update 对齐字段 color 时，不再补注主题 stroke，
-        // 否则会在创建 handler 里撞上 'stroke' / 'color' 二选一互斥校验。
-        let skip_stroke = name == "add_shape" && args.get("color").is_some_and(|v| !v.is_null());
-        if !skip_stroke {
-            pairs.push(("stroke", color));
+    match kind.as_str() {
+        "text" => pairs.push(("color", color)),
+        "shape" | "mermaid" => {
+            pairs.push(("color", color));
+            pairs.push(("stroke_width", json!(default_stroke.width as f64)));
         }
-        pairs.push(("stroke_width", json!(default_stroke.width as f64)));
+        _ => return line.to_string(),
     }
     let mut touched = false;
     for (key, value) in pairs {
@@ -1587,67 +1586,69 @@ mod tests {
             ..StrokeStyle::default()
         };
 
-        // add_shape 缺省 → 注入 stroke + stroke_width
-        let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_shape","arguments":{"shape":"rect","w":10,"h":5}}}"#;
+        // add(kind=shape) 缺省 → 注入 color + stroke_width
+        let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add","arguments":{"kind":"shape","shape":"rectangle","w":10,"h":5}}}"#;
         let out: Value = serde_json::from_str(&inject_theme_defaults(line, &ds)).unwrap();
         let args = &out["params"]["arguments"];
-        assert_eq!(args["stroke"], json!([200, 200, 210, 255]));
+        assert_eq!(args["color"], json!([200, 200, 210, 255]));
         assert_eq!(args["stroke_width"], 2.5);
 
         // 显式给色 → 不覆盖（stroke_width 未给仍注入）
-        let line = r##"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_shape","arguments":{"shape":"rect","w":10,"h":5,"stroke":"#ff0000"}}}"##;
+        let line = r##"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add","arguments":{"kind":"shape","shape":"rectangle","w":10,"h":5,"color":"#ff0000"}}}"##;
         let out: Value = serde_json::from_str(&inject_theme_defaults(line, &ds)).unwrap();
         let args = &out["params"]["arguments"];
-        assert_eq!(args["stroke"], "#ff0000");
+        assert_eq!(args["color"], "#ff0000");
         assert_eq!(args["stroke_width"], 2.5);
 
-        // add_text 缺省 → 注入 color；显式给色不覆盖
-        let line = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add_text","arguments":{"text":"hi"}}}"#;
+        // add(kind=text) 缺省 → 注入 color；显式给色不覆盖
+        let line = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add","arguments":{"kind":"text","text":"hi"}}}"#;
         let out: Value = serde_json::from_str(&inject_theme_defaults(line, &ds)).unwrap();
         assert_eq!(
             out["params"]["arguments"]["color"],
             json!([200, 200, 210, 255])
         );
-        let line = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"add_text","arguments":{"text":"hi","color":[1,2,3,255]}}}"#;
+        let line = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"add","arguments":{"kind":"text","text":"hi","color":[1,2,3,255]}}}"#;
         let out: Value = serde_json::from_str(&inject_theme_defaults(line, &ds)).unwrap();
         assert_eq!(out["params"]["arguments"]["color"], json!([1, 2, 3, 255]));
 
-        // add_mermaid 缺省 → 注入 stroke + stroke_width
-        let line = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"add_mermaid","arguments":{"mermaid":"flowchart TD\n a-->b"}}}"#;
+        // add(kind=mermaid) 缺省 → 注入 color + stroke_width
+        let line = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"add","arguments":{"kind":"mermaid","mermaid":"flowchart TD\n a-->b"}}}"#;
         let out: Value = serde_json::from_str(&inject_theme_defaults(line, &ds)).unwrap();
         let args = &out["params"]["arguments"];
-        assert_eq!(args["stroke"], json!([200, 200, 210, 255]));
+        assert_eq!(args["color"], json!([200, 200, 210, 255]));
         assert_eq!(args["stroke_width"], 2.5);
 
-        // 非 add_* 工具 / 非法帧 → 原样透传
-        let line = r#"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#;
+        // 其它 kind 不注入（保持原行为：line/freedraw 等用协议层基色默认）
+        let line = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"add","arguments":{"kind":"line","points":[[0,0],[10,0]]}}}"#;
+        assert_eq!(inject_theme_defaults(line, &ds), line);
+        // 非 add 工具 / 非法帧 → 原样透传
+        let line = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
         assert_eq!(inject_theme_defaults(line, &ds), line);
         assert_eq!(inject_theme_defaults("not json", &ds), "not json");
     }
 
     #[test]
-    fn theme_defaults_skip_stroke_when_color_given() {
+    fn theme_defaults_fill_color_only_when_absent_or_null() {
         let ds = StrokeStyle {
             color: [200, 200, 210, 255],
             width: 2.5,
             ..StrokeStyle::default()
         };
-        // add_shape 只给 color：不注入 stroke（满足创建端 stroke/color 互斥），仍注入 stroke_width
-        let line = r##"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_shape","arguments":{"shape":"rect","w":10,"h":5,"color":"#112233"}}}"##;
+        // 显式 color → 不覆盖，仍注入 stroke_width
+        let line = r##"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add","arguments":{"kind":"shape","shape":"rectangle","w":10,"h":5,"color":"#112233"}}}"##;
         let out: Value = serde_json::from_str(&inject_theme_defaults(line, &ds)).unwrap();
         let args = &out["params"]["arguments"];
-        assert!(args.get("stroke").is_none(), "{args}");
         assert_eq!(args["color"], "#112233");
         assert_eq!(args["stroke_width"], 2.5);
 
-        // color 为 null 或缺省 → 照旧注入主题 stroke
+        // color 为 null 或缺省 → 注入主题色
         for line in [
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_shape","arguments":{"shape":"rect","w":10,"h":5,"color":null}}}"#,
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add_shape","arguments":{"shape":"rect","w":10,"h":5}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add","arguments":{"kind":"shape","shape":"rectangle","w":10,"h":5,"color":null}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add","arguments":{"kind":"shape","shape":"rectangle","w":10,"h":5}}}"#,
         ] {
             let out: Value = serde_json::from_str(&inject_theme_defaults(line, &ds)).unwrap();
             assert_eq!(
-                out["params"]["arguments"]["stroke"],
+                out["params"]["arguments"]["color"],
                 json!([200, 200, 210, 255])
             );
         }
@@ -1708,7 +1709,7 @@ mod tests {
         }
 
         // 非 screenshot 工具 / 非 tools/call / 坏帧 → None（透传 handle_message）
-        let line = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"add_shape","arguments":{}}}"#;
+        let line = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"add","arguments":{}}}"#;
         assert!(matches!(
             parse_screenshot_intent(line),
             ScreenshotIntent::None
@@ -2224,8 +2225,8 @@ mod tests {
         let r1 = tools_call(
             &mut app,
             1,
-            "add_shape",
-            json!({"shape": "rect", "x": 0, "y": 0, "w": 100, "h": 60}),
+            "add",
+            json!({"kind": "shape", "shape": "rectangle", "x": 0, "y": 0, "w": 100, "h": 60}),
         )["id"]
             .as_str()
             .unwrap()
@@ -2233,8 +2234,8 @@ mod tests {
         let _r2 = tools_call(
             &mut app,
             2,
-            "add_shape",
-            json!({"shape": "rect", "x": 300, "y": 0, "w": 80, "h": 40}),
+            "add",
+            json!({"kind": "shape", "shape": "rectangle", "x": 300, "y": 0, "w": 80, "h": 40}),
         )["id"]
             .as_str()
             .unwrap()
@@ -2300,10 +2301,10 @@ mod tests {
         call(
             &mut app,
             1,
-            "add_shape",
-            json!({"shape": "rect", "w": 50, "h": 50}),
+            "add",
+            json!({"kind": "shape", "shape": "rectangle", "w": 50, "h": 50}),
         );
-        assert!(app.dirty, "add_shape 应置脏");
+        assert!(app.dirty, "add 应置脏");
 
         app.dirty = false;
         call(
@@ -2335,15 +2336,15 @@ mod tests {
         call(
             &mut app,
             8,
-            "add_shape",
-            json!({"shape": "rect", "w": 40, "h": 40}),
+            "add",
+            json!({"kind": "shape", "shape": "rectangle", "w": 40, "h": 40}),
         );
         app.dirty = false;
         call(
             &mut app,
             9,
-            "add_shape",
-            json!({"shape": "rect", "w": 40, "h": 40}),
+            "add",
+            json!({"kind": "shape", "shape": "rectangle", "w": 40, "h": 40}),
         );
         assert_eq!(app.session.undo_stack.undo_len(), 1);
         assert!(app.dirty, "触发淘汰但栈长不变时仍应置脏");

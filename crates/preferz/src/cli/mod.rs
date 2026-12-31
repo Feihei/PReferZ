@@ -16,7 +16,7 @@
 //! 被占时，写操作返回结构化 `{"ok": false, "code": "document_busy", ...}`。
 //!
 //! MCP 模式：stdio JSON-RPC，双栈协议——新栈 2026-07-28 无状态 spec 与旧栈
-//! （≤2025-11-25 `initialize` 握手）按请求特征分流；37 个工具与 JSONL 命令
+//! （≤2025-11-25 `initialize` 握手）按请求特征分流；26 个工具与 JSONL 命令
 //! 一一对应，共享同一 undo 通道。协议核心在 preferz-core 的 `rpc` 模块，
 //! 代理与 headless 两种模式共享同一套语义。stdout 只走协议帧，日志走 stderr。
 //!
@@ -24,7 +24,7 @@
 //! ```text
 //! '{"cmd":"open","path":"board.prz"}' | preferz --headless
 //! '{"cmd":"list"}' | preferz --headless board.prz
-//! preferz --exec '{"cmd":"add_shape","shape":"rect","x":0,"y":0,"w":10,"h":10}' board.prz
+//! preferz --exec '{"cmd":"add","kind":"shape","shape":"rectangle","x":0,"y":0,"w":10,"h":10}' board.prz
 //! preferz --mcp board.prz
 //! ```
 
@@ -69,9 +69,7 @@ JSONL PROTOCOL (one JSON object per line):
 COMMANDS:
     ping, version, new, open, save, stats, list,
     select, select_all, deselect, delete, undo, redo,
-    add_shape, add_text, add_item, add_mermaid, add_chart, add_image,
-    add_line, add_polygon, add_elbow, add_freedraw,
-    update, move, rotate, scale, flip, normalize, arrange,
+    add, add_raw, update, move, rotate, scale, flip, normalize, arrange,
     frame_preset, frame_renumber, export,
     viewport, present, copy, paste
 
@@ -92,15 +90,18 @@ NOTES:
       writing, and push at most one undo step (none if nothing changes).
       rotate / scale pivot about the targets' common bounding-box center.
       See .agents/specs/mcp-protocol.md §7 for each op's parameters.
-    - Creation ops: add_shape / add_text / add_item / add_mermaid / add_chart /
-      add_image keep their parameters. add_line / add_polygon / add_elbow /
-      add_freedraw take \"points\" as [x, y] canvas coordinates (add_line >= 2,
-      closed needs >= 3; add_polygon >= 3; add_elbow exactly 2; add_freedraw
-      >= 2 with optional per-point \"pressures\" in (0,1]); points are
-      normalized to the item's bounding box. Applicable creation ops also take
-      update-aligned fields directly (link, style fields, line label/bindings);
-      on shape/line creation 'color' aliases 'stroke' (pass only one).
-      See mcp-protocol.md §7.3 and §7.10.
+    - add: {\"kind\": \"shape\"|\"text\"|\"chart\"|\"image\"|\"line\"|\"polygon\"|
+      \"elbow\"|\"freedraw\"|\"mermaid\", ...fields} creates one item (one undo
+      step). Field names are uniform across kinds: color, w/h, x/y, fill, etc.
+      shape needs shape + w + h; text needs text; chart needs data or
+      labels+values; image needs path; mermaid needs mermaid; line/polygon/
+      elbow/freedraw take \"points\" as [x, y] canvas coordinates (line >= 2,
+      closed needs >= 3; polygon >= 3; elbow exactly 2; freedraw >= 2 with
+      optional per-point \"pressures\" in (0,1]) normalized to the item's
+      bounding box. Fields not applicable to the chosen kind are rejected.
+      add_raw: {\"item\": <ItemKind JSON>, \"x\": .., \"y\": ..} is the escape
+      hatch (the only way to create a Frame). See mcp-protocol.md §7.3,
+      §7.10 and §7.12.
     - export: {\"format\": \"png\"|\"svg\", \"path\": \"out.png\"} renders the
       selected items (or the whole canvas when nothing is selected) to a
       file; optional \"ids\", \"transparent\", and \"scale\" (PNG only,

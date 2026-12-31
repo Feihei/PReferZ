@@ -61,8 +61,9 @@ JSONL 协议与 MCP stdio JSON-RPC 的**协议核心下沉在 `preferz-core/src/
 零新依赖，egui-free L1）：`RpcDoc` trait 抽象文档宿主（CLI `CliDoc` / GUI `GuiDoc`
 各自实现 open/save），`dispatch` / `handle_message` 泛型于 `&mut impl RpcDoc`。
 双栈协议——新栈 2026-07-28 无状态 spec（`server/discover` + `_meta` 协议版本校验回
--32022 + `resultType`）与旧栈（≤2025-11-25 `initialize` 握手）按请求特征分流；34 个
-工具（7 个手写 + 27 个 ops 注册表）与 JSONL 命令一一对应（`tools/call` 直投 dispatch），
+-32022 + `resultType`）与旧栈（≤2025-11-25 `initialize` 握手）按请求特征分流；26 个
+工具（7 个手写 + 19 个 ops 注册表）与 JSONL 命令一一对应（`tools/call` 直投 dispatch；
+创建类 2026-12-31 合并为 `add` + `kind`，转义舱 `add_raw`，见 specs/mcp-protocol.md §7.12），
 共享同一 undo 通道（`screenshot` 例外：GUI 侧两拍异步截图，见 `mcp_serve.rs`；headless 恒报结构化错误）。
 **`--mcp` 是代理桥（OpenCADStudio 模式，单一天选窗口）**：GUI 启动即内嵌本地 TCP
 监听，握手文件 `~/.preferz/mcp-endpoint.json`（`{port, token, pid}`；config

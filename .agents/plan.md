@@ -63,9 +63,9 @@
       原清单里的其它操作面均已交付——移动/旋转/缩放/翻转由 `move` / `rotate` / `scale` /
       `flip` 四个独立工具覆盖，编组/解组与 z 序由 `update` 的 `group` / `z_order` 字段覆盖
       （原独立的 `group` / `z_order` / `crop` 工具 2026-12-31 移除），样式/文本/link/样式化绑定
-      由 `update` 字段表覆盖，连线与端点绑定创建由 `add_line` / `add_elbow` / `add_polygon`
-      及 C2 共享字段覆盖；「图片类操作仍不支持」的旧注记也已由 `add_image` / `normalize` /
-      `update`（`opacity`/`grayscale`/`crop`）等工具消除（MCP 工具总数现为 34，见 spec §7.11）。
+      由 `update` 字段表覆盖，连线与端点绑定创建由 `add(kind=line/elbow/polygon)` 及 C2
+      共享字段覆盖（原 10 个 `add_*` 创建工具 2026-12-31 合并为 `add` + `kind`）；「图片类操作仍不支持」的旧注记也已由 `add(kind=image)` / `normalize` /
+      `update`（`opacity`/`grayscale`/`crop`）等工具消除（MCP 工具总数现为 26，见 spec §7.12）。
       **真正剩余缺口**：`export` 在 GUI 内（含 `--mcp` 代理桥连到已打开窗口）可用，但纯
       headless（`--headless` 或无 GUI 实例的 `--mcp`）下仍按设计返回结构化错误（渲染依赖
       binary 层上下文/纹理句柄）。GUI 版已采用「离屏收集 + 软件光栅化 / 矢量生成」而非

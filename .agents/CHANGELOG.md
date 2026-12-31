@@ -3092,3 +3092,17 @@ G2–G8 其余问题的证据与修复见上文「G2–G8 代码审计问题批�
 - **实测**：debug 二进制 `--mcp`（initialize + tools/list）响应 48,827 → **43,157 B（-11.6%）**；其中 B −2.56 KB、A −3.11 KB。
 - **测试**：删 ops 中 crop / group / z_order 专属测试（行为仍由 `rpc/update.rs` 的 `pixmap_crop_*` 与 `z_order_and_group` 覆盖）；`tests/mcp.rs::ops_registry_tools_end_to_end` 的 crop / z_order 改走 `update` 字段（含越界报错、同值 no-op `changed:false`、一步 undo）；计数断言 37/30 → 34/27。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿。
 - **未做**：C（`add_*` 10 个创建工具合并为 `add` + `kind`）待拍板；D（广泛子命令化）不推荐。
+
+## MCP 工具表瘦身 C：10 个 `add_*` 创建工具合并为 `add` + `kind`（2026-12-31）
+
+> 动机与完整决策见 `specs/mcp-protocol.md` §7.12（C1 平铺 union，不做兼容别名）。
+
+- **合并**：`add_shape` / `add_text` / `add_chart` / `add_image` / `add_line` / `add_polygon` / `add_elbow` / `add_freedraw` / `add_mermaid` / `add_item` → 单一 `add`（`kind` 必填枚举 + 平铺 union schema）+ `add_raw`（`item` 原始 ItemKind JSON，唯一 Frame 创建入口）。工具 34 → 26（7 手写 + 19 ops 注册表），JSONL 命令同步收敛。
+- **schema**：`add` 的 `properties` = `kind` + 9 个 kind 专属字段（`shape`/`w`/`h`/`points`/`pressures`/`data`/`path`/`mermaid`）+ 29 个共享字段（直接从 `props::field_specs()` clone，与 `update` 同源），`required: ["kind"]`，`additionalProperties: false`。kind 专属必填条件写进描述并由运行期严格校验：每 kind 有允许字段集，越界报 `field '<name>' is not supported for kind '<kind>'`，旧别名附 `use 'color'/'w'/'h' instead`。
+- **删除旧别名**（无兼容层）：`stroke` → `color`（含 mermaid）、`width`/`height` → `w`/`h`、shape 值 `rect`/`circle` → `rectangle`/`ellipse`（报 `unknown shape '<x>' (supported: rectangle, ellipse, diamond)`）。
+- **共享字段走 C2 预演**：创建时在 `scene.clone()` 临时场景上用 `props::PropPatch::parse` + `props::plan` 预演、`cmd.redo` 回读最终 item，真实会话只 push 一条 `AddItem`（单条 undo）。
+- **GUI 桥接**：`mcp_serve.rs::inject_theme_defaults` 改按 `add` + `arguments.kind` 分流（`text` 注 `color`；`shape`/`mermaid` 注 `color` + `stroke_width`；其它 kind 原样透传）。
+- **实测**（debug 二进制 `--mcp`，initialize + tools/list）：43,157 → **32,313 B（-25.1%；相对最初 48,827 B 为 -33.8%）**；`add` 7,831 B（desc 880 + schema 6,844），`update` 7,641 B。
+- **测试**：新增 `rpc/tools.rs::add_schema_matches_implementation`（`required`/kind 枚举/9 个最小参数用例 dispatch 成功/别名不在 schema）；`ops/tests.rs` 校验每 kind 字段白名单越界与错误提示、schema 共享字段与 `field_specs()` 去 description 后全等；`dispatch.rs` 别名拒绝用例与 `add_raw` 转义舱；`mcp_serve.rs` 主题注入用例按 kind 重写。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿。
+- **文档**：spec §5/§7.3/§7.9–§7.12/§8、AGENTS.md、README、plan.md、CLI 模块文档、`gen_help_doc.rs`（帮助文档工具清单随 `assets/help*.prz` 重生成）。
+- **兼容性**：**breaking**（MCP 工具名与参数变更，无别名）；仓库内无 skill/脚本引用旧工具名；下版本 release note 需标注。

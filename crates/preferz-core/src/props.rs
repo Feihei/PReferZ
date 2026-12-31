@@ -296,7 +296,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
             },
             FieldSpec {
                 name: "text",
-                schema: json!({"type": "string", "description": "Replace text item content"}),
+                schema: json!({"type": "string", "description": "Text content"}),
             },
             FieldSpec {
                 name: "font_size",

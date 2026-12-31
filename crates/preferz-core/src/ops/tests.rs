@@ -18,7 +18,7 @@ fn approx(a: f32, b: f32) -> bool {
 fn add_shape_at(doc: &mut TestDoc, x: f32, y: f32, w: f32, h: f32) -> ItemId {
     let resp = call(
         doc,
-        json!({"cmd": "add_shape", "shape": "rectangle", "x": x, "y": y, "w": w, "h": h}),
+        json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "x": x, "y": y, "w": w, "h": h}),
     );
     assert_eq!(resp["ok"], true, "{resp}");
     ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap()
@@ -73,7 +73,7 @@ fn registry_is_sorted_unique_and_every_op_is_dispatchable() {
     let mut unique = names.clone();
     unique.dedup();
     assert_eq!(unique.len(), names.len(), "操作名必须唯一");
-    assert_eq!(all().len(), 27);
+    assert_eq!(all().len(), 19);
     for op in all() {
         assert_eq!(op.input_schema["type"], "object", "{}", op.name);
         assert!(!op.description.is_empty(), "{} 缺少 description", op.name);
@@ -897,7 +897,7 @@ fn migrated_create_ops_keep_results_and_single_undo() {
     let mut doc = TestDoc::new();
     let resp = call(
         &mut doc,
-        json!({"cmd": "add_shape", "shape": "rect", "x": 10.0, "y": 20.0, "w": 30.0, "h": 40.0}),
+        json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "x": 10.0, "y": 20.0, "w": 30.0, "h": 40.0}),
     );
     assert_eq!(resp["ok"], true, "{resp}");
     let shape_id = ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap();
@@ -911,20 +911,20 @@ fn migrated_create_ops_keep_results_and_single_undo() {
     // add_text
     let resp = call(
         &mut doc,
-        json!({"cmd": "add_text", "text": "hi", "font_size": 18}),
+        json!({"cmd": "add", "kind": "text", "text": "hi", "font_size": 18}),
     );
     assert_eq!(resp["ok"], true, "{resp}");
 
     // add_item（Frame 转义舱）
     let kind = json!({"Frame": {"base_size": [800.0, 600.0], "number": 2}});
-    let resp = call(&mut doc, json!({"cmd": "add_item", "kind": kind}));
+    let resp = call(&mut doc, json!({"cmd": "add_raw", "item": kind}));
     assert_eq!(resp["ok"], true, "{resp}");
 
     // add_mermaid：整批一条 undo
     let before = undo_len(&doc);
     let resp = call(
         &mut doc,
-        json!({"cmd": "add_mermaid", "mermaid": "flowchart TD\n a[开始] --> b{判断}"}),
+        json!({"cmd": "add", "kind": "mermaid", "mermaid": "flowchart TD\n a[开始] --> b{判断}"}),
     );
     assert_eq!(resp["ok"], true, "{resp}");
     assert_eq!(resp["nodes"], 2);
@@ -936,7 +936,7 @@ fn migrated_create_ops_keep_results_and_single_undo() {
     // add_chart
     let resp = call(
         &mut doc,
-        json!({"cmd": "add_chart", "labels": ["a", "b"], "values": [1, -2], "chart_type": "line"}),
+        json!({"cmd": "add", "kind": "chart", "labels": ["a", "b"], "values": [1, -2], "chart_type": "line"}),
     );
     assert_eq!(resp["ok"], true, "{resp}");
     assert_eq!(resp["points"], 2);
@@ -950,7 +950,7 @@ fn migrated_create_ops_keep_results_and_single_undo() {
     });
     let resp = call(
         &mut doc,
-        json!({"cmd": "add_image", "path": "a.png", "w": 100.0}),
+        json!({"cmd": "add", "kind": "image", "path": "a.png", "w": 100.0}),
     );
     assert_eq!(resp["ok"], true, "{resp}");
     assert_eq!(resp["width"], 200);
@@ -963,7 +963,7 @@ fn add_line_normalizes_points_and_applies_style() {
     let mut doc = TestDoc::new();
     let resp = call(
         &mut doc,
-        json!({"cmd": "add_line", "points": [[100.0, 50.0], [200.0, 50.0], [200.0, 150.0]]}),
+        json!({"cmd": "add", "kind": "line", "points": [[100.0, 50.0], [200.0, 50.0], [200.0, 150.0]]}),
     );
     assert_eq!(resp["ok"], true, "{resp}");
     let id = ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap();
@@ -996,7 +996,7 @@ fn add_line_normalizes_points_and_applies_style() {
     let resp = call(
         &mut doc,
         json!({
-            "cmd": "add_line",
+            "cmd": "add", "kind": "line",
             "points": [[0.0, 0.0], [40.0, 0.0], [40.0, 40.0]],
             "closed": true,
             "curve_type": "curved",
@@ -1033,33 +1033,33 @@ fn add_line_normalizes_points_and_applies_style() {
     // 校验失败不改文档
     let before = undo_len(&doc);
     for (req, needle) in [
-        (json!({"cmd": "add_line"}), "missing 'points'"),
+        (json!({"cmd": "add", "kind": "line"}), "missing 'points'"),
         (
-            json!({"cmd": "add_line", "points": [[0.0, 0.0]]}),
+            json!({"cmd": "add", "kind": "line", "points": [[0.0, 0.0]]}),
             "at least 2 points",
         ),
         (
-            json!({"cmd": "add_line", "points": [[0.0, 0.0], [10.0, 10.0]], "closed": true}),
+            json!({"cmd": "add", "kind": "line", "points": [[0.0, 0.0], [10.0, 10.0]], "closed": true}),
             "at least 3 points",
         ),
         (
-            json!({"cmd": "add_line", "points": [[0.0, 0.0], [10.0, 10.0]], "fill": "#fff"}),
+            json!({"cmd": "add", "kind": "line", "points": [[0.0, 0.0], [10.0, 10.0]], "fill": "#fff"}),
             "requires a closed line",
         ),
         (
-            json!({"cmd": "add_line", "points": [[5.0, 5.0], [5.0, 5.0]]}),
+            json!({"cmd": "add", "kind": "line", "points": [[5.0, 5.0], [5.0, 5.0]]}),
             "all be identical",
         ),
         (
             json!({
-                "cmd": "add_line",
+                "cmd": "add", "kind": "line",
                 "points": [[0.0, 0.0], [10.0, 10.0]],
                 "end_arrow": "bar"
             }),
             "invalid 'end_arrow'",
         ),
         (
-            json!({"cmd": "add_line", "points": [["a", 0.0], [1.0, 1.0]]}),
+            json!({"cmd": "add", "kind": "line", "points": [["a", 0.0], [1.0, 1.0]]}),
             "array of 2 numbers",
         ),
     ] {
@@ -1077,7 +1077,7 @@ fn add_polygon_creates_closed_polyline_with_curve_and_fill() {
     let resp = call(
         &mut doc,
         json!({
-            "cmd": "add_polygon",
+            "cmd": "add", "kind": "polygon",
             "points": [[10.0, 10.0], [60.0, 10.0], [35.0, 50.0]],
             "curve_type": "curved",
             "fill": "#00ff00"
@@ -1113,7 +1113,7 @@ fn add_polygon_creates_closed_polyline_with_curve_and_fill() {
     let before = undo_len(&doc);
     let resp = call(
         &mut doc,
-        json!({"cmd": "add_polygon", "points": [[0.0, 0.0], [10.0, 10.0]]}),
+        json!({"cmd": "add", "kind": "polygon", "points": [[0.0, 0.0], [10.0, 10.0]]}),
     );
     assert_eq!(resp["ok"], false);
     assert!(resp["error"]
@@ -1128,7 +1128,7 @@ fn add_elbow_defaults_end_arrow_and_honors_overrides() {
     let mut doc = TestDoc::new();
     let resp = call(
         &mut doc,
-        json!({"cmd": "add_elbow", "points": [[10.0, 20.0], [30.0, 80.0]]}),
+        json!({"cmd": "add", "kind": "elbow", "points": [[10.0, 20.0], [30.0, 80.0]]}),
     );
     assert_eq!(resp["ok"], true, "{resp}");
     let id = ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap();
@@ -1155,7 +1155,7 @@ fn add_elbow_defaults_end_arrow_and_honors_overrides() {
     let resp = call(
         &mut doc,
         json!({
-            "cmd": "add_elbow",
+            "cmd": "add", "kind": "elbow",
             "points": [[0.0, 0.0], [50.0, 50.0]],
             "start_arrow": "triangle_outline",
             "end_arrow": null,
@@ -1181,15 +1181,15 @@ fn add_elbow_defaults_end_arrow_and_honors_overrides() {
     let before = undo_len(&doc);
     for (req, needle) in [
         (
-            json!({"cmd": "add_elbow", "points": [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]]}),
+            json!({"cmd": "add", "kind": "elbow", "points": [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]]}),
             "exactly 2 points",
         ),
         (
-            json!({"cmd": "add_elbow", "points": [[0.0, 0.0], [10.0, 10.0]], "roundness": 1.5}),
+            json!({"cmd": "add", "kind": "elbow", "points": [[0.0, 0.0], [10.0, 10.0]], "roundness": 1.5}),
             "between 0 and 1",
         ),
         (
-            json!({"cmd": "add_elbow", "points": [[0.0, 0.0], [10.0, 10.0]], "stroke_width": 0}),
+            json!({"cmd": "add", "kind": "elbow", "points": [[0.0, 0.0], [10.0, 10.0]], "stroke_width": 0}),
             "positive finite",
         ),
     ] {
@@ -1206,7 +1206,7 @@ fn add_freedraw_defaults_pressures_and_color_and_validates() {
     let mut doc = TestDoc::new();
     let resp = call(
         &mut doc,
-        json!({"cmd": "add_freedraw", "points": [[10.0, 10.0], [20.0, 30.0]]}),
+        json!({"cmd": "add", "kind": "freedraw", "points": [[10.0, 10.0], [20.0, 30.0]]}),
     );
     assert_eq!(resp["ok"], true, "{resp}");
     let id = ItemId::parse_str(resp["id"].as_str().unwrap()).unwrap();
@@ -1230,7 +1230,7 @@ fn add_freedraw_defaults_pressures_and_color_and_validates() {
     let resp = call(
         &mut doc,
         json!({
-            "cmd": "add_freedraw",
+            "cmd": "add", "kind": "freedraw",
             "points": [[0.0, 0.0], [10.0, 0.0], [20.0, 10.0]],
             "pressures": [0.5, 1.0, 0.75],
             "stroke_width": 8.0,
@@ -1256,23 +1256,23 @@ fn add_freedraw_defaults_pressures_and_color_and_validates() {
     let before = undo_len(&doc);
     for (req, needle) in [
         (
-            json!({"cmd": "add_freedraw", "points": [[0.0, 0.0]]}),
+            json!({"cmd": "add", "kind": "freedraw", "points": [[0.0, 0.0]]}),
             "at least 2 points",
         ),
         (
-            json!({"cmd": "add_freedraw", "points": [[0.0, 0.0], [1.0, 1.0]], "pressures": [1.0]}),
+            json!({"cmd": "add", "kind": "freedraw", "points": [[0.0, 0.0], [1.0, 1.0]], "pressures": [1.0]}),
             "must match 'points' length",
         ),
         (
-            json!({"cmd": "add_freedraw", "points": [[0.0, 0.0], [1.0, 1.0]], "pressures": [0.0, 1.0]}),
+            json!({"cmd": "add", "kind": "freedraw", "points": [[0.0, 0.0], [1.0, 1.0]], "pressures": [0.0, 1.0]}),
             "in (0, 1]",
         ),
         (
-            json!({"cmd": "add_freedraw", "points": [[1.0, 1.0], [1.0, 1.0]]}),
+            json!({"cmd": "add", "kind": "freedraw", "points": [[1.0, 1.0], [1.0, 1.0]]}),
             "all be identical",
         ),
         (
-            json!({"cmd": "add_freedraw", "points": [[0.0, 0.0], [1.0, 1.0]], "color": 5}),
+            json!({"cmd": "add", "kind": "freedraw", "points": [[0.0, 0.0], [1.0, 1.0]], "color": 5}),
             "color must be a hex string",
         ),
     ] {
@@ -2208,7 +2208,7 @@ fn assert_create_update_parity(base: Value, shared: Value) {
 fn c2_create_shared_fields_match_update_and_single_undo() {
     // 1. add_shape：dash / fill_style / sloppiness / roundness / link / color
     assert_create_update_parity(
-        json!({"cmd": "add_shape", "shape": "rect", "x": 10, "y": 20, "w": 120, "h": 80, "fill": "#ffeedd"}),
+        json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "x": 10, "y": 20, "w": 120, "h": 80, "fill": "#ffeedd"}),
         json!({
             "link": "https://example.com/shape",
             "color": "#123456",
@@ -2218,14 +2218,14 @@ fn c2_create_shared_fields_match_update_and_single_undo() {
             "roundness": 0.3
         }),
     );
-    // 2. add_shape 用 width/height 别名：不得误触 update Frame-only 的 width 报错
+    // 2. add(kind=shape) 的 w/h 不与 update 的 Frame-only width/height 混淆
     assert_create_update_parity(
-        json!({"cmd": "add_shape", "shape": "ellipse", "width": 100, "height": 60}),
+        json!({"cmd": "add", "kind": "shape", "shape": "ellipse", "w": 100, "h": 60}),
         json!({"link": "https://example.com/ellipse", "dash": "dotted", "color": "#445566"}),
     );
     // 3. add_text
     assert_create_update_parity(
-        json!({"cmd": "add_text", "text": "hello", "x": 5, "y": 6, "font_size": 22}),
+        json!({"cmd": "add", "kind": "text", "text": "hello", "x": 5, "y": 6, "font_size": 22}),
         json!({
             "link": "https://example.com/t",
             "background": "#eeffee",
@@ -2236,7 +2236,7 @@ fn c2_create_shared_fields_match_update_and_single_undo() {
     );
     // 4. add_line（闭合、带填充与图案）
     assert_create_update_parity(
-        json!({"cmd": "add_line", "points": [[10, 10], [110, 10], [110, 90]], "closed": true, "stroke_width": 3, "fill": "#ffee00"}),
+        json!({"cmd": "add", "kind": "line", "points": [[10, 10], [110, 10], [110, 90]], "closed": true, "stroke_width": 3, "fill": "#ffee00"}),
         json!({
             "link": "https://line.example",
             "color": "#aa0000",
@@ -2248,7 +2248,7 @@ fn c2_create_shared_fields_match_update_and_single_undo() {
     );
     // 5. add_polygon
     assert_create_update_parity(
-        json!({"cmd": "add_polygon", "points": [[0, 0], [60, 0], [30, 50]], "fill": "#ffe0e0"}),
+        json!({"cmd": "add", "kind": "polygon", "points": [[0, 0], [60, 0], [30, 50]], "fill": "#ffe0e0"}),
         json!({
             "link": "https://poly.example",
             "color": "#00aa00",
@@ -2259,7 +2259,7 @@ fn c2_create_shared_fields_match_update_and_single_undo() {
     );
     // 6. add_elbow
     assert_create_update_parity(
-        json!({"cmd": "add_elbow", "points": [[0, 0], [100, 100]], "roundness": 0.2}),
+        json!({"cmd": "add", "kind": "elbow", "points": [[0, 0], [100, 100]], "roundness": 0.2}),
         json!({
             "link": "https://elbow.example",
             "color": "#0000aa",
@@ -2270,12 +2270,12 @@ fn c2_create_shared_fields_match_update_and_single_undo() {
     );
     // 7. add_freedraw（link）
     assert_create_update_parity(
-        json!({"cmd": "add_freedraw", "points": [[0, 0], [10, 4], [20, 0]], "color": "#222222", "stroke_width": 4}),
+        json!({"cmd": "add", "kind": "freedraw", "points": [[0, 0], [10, 4], [20, 0]], "color": "#222222", "stroke_width": 4}),
         json!({"link": "https://draw.example"}),
     );
     // 8. add_chart（color / stroke_width / sloppiness / link）
     assert_create_update_parity(
-        json!({"cmd": "add_chart", "labels": ["a", "b"], "values": [3, 7], "chart_type": "line"}),
+        json!({"cmd": "add", "kind": "chart", "labels": ["a", "b"], "values": [3, 7], "chart_type": "line"}),
         json!({
             "link": "https://chart.example",
             "color": "#3355ff",
@@ -2285,7 +2285,7 @@ fn c2_create_shared_fields_match_update_and_single_undo() {
     );
     // 9. add_image（link / opacity / grayscale / crop，像素坐标 crop）
     assert_create_update_parity(
-        json!({"cmd": "add_image", "path": "c2.png", "x": 40, "y": 50, "w": 120}),
+        json!({"cmd": "add", "kind": "image", "path": "c2.png", "x": 40, "y": 50, "w": 120}),
         json!({
             "link": "https://img.example",
             "opacity": 0.5,
@@ -2294,10 +2294,10 @@ fn c2_create_shared_fields_match_update_and_single_undo() {
         }),
     );
 
-    // 10. 创建即带端点绑定与 label（add_line / add_elbow）：与先建线再 update 的绑定结果一致
-    for (cmd, extra_points) in [
-        ("add_line", json!({"points": [[0, 50], [400, 50]]})),
-        ("add_elbow", json!({"points": [[0, 50], [400, 50]]})),
+    // 10. 创建即带端点绑定与 label（line / elbow）：与先建线再 update 的绑定结果一致
+    for (kind, extra_points) in [
+        ("line", json!({"points": [[0, 50], [400, 50]]})),
+        ("elbow", json!({"points": [[0, 50], [400, 50]]})),
     ] {
         let mut doc = TestDoc::new();
         let ca = add_shape_at(&mut doc, 0.0, 0.0, 100.0, 100.0);
@@ -2307,10 +2307,10 @@ fn c2_create_shared_fields_match_update_and_single_undo() {
             "end_binding": cb.to_string(),
             "label": "linked"
         });
-        let base_req = merge_json(&json!({"cmd": cmd}), &extra_points);
+        let base_req = merge_json(&json!({"cmd": "add", "kind": kind}), &extra_points);
         let u_before = undo_len(&doc);
         let ra = call(&mut doc, merge_json(&base_req, &bind));
-        assert_eq!(ra["ok"], true, "{cmd} create-bound failed: {ra}");
+        assert_eq!(ra["ok"], true, "{kind} create-bound failed: {ra}");
         assert_eq!(undo_len(&doc), u_before + 1);
         let id_a = ItemId::parse_str(ra["id"].as_str().unwrap()).unwrap();
         let ia = doc.session.scene.get_item(&id_a).unwrap().clone();
@@ -2323,7 +2323,7 @@ fn c2_create_shared_fields_match_update_and_single_undo() {
         );
         assert_eq!(ru["ok"], true, "{ru}");
         let ib = doc.session.scene.get_item(&id_b).unwrap();
-        assert_eq!(norm_kind(&ia), norm_kind(ib), "{cmd} bound kind differs");
+        assert_eq!(norm_kind(&ia), norm_kind(ib), "{kind} bound kind differs");
         assert!(approx(ia.transform.pos.x, ib.transform.pos.x));
         assert!(approx(ia.transform.pos.y, ib.transform.pos.y));
 
@@ -2350,55 +2350,67 @@ fn c2_create_shared_fields_validation_atomic_and_schema() {
 
     let cases: Vec<(Value, &str)> = vec![
         (
-            json!({"cmd": "add_shape", "shape": "rect", "w": 10, "h": 10, "stroke": "#ff0000", "color": "#00ff00"}),
-            "fields 'stroke' and 'color' are aliases here; pass only one",
+            json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "w": 10, "h": 10, "stroke": "#ff0000"}),
+            "field 'stroke' is not supported for kind 'shape' (use 'color' instead)",
         ),
         (
-            json!({"cmd": "add_line", "points": [[0, 0], [10, 0]], "stroke": "#ff0000", "color": "#00ff00"}),
-            "fields 'stroke' and 'color' are aliases here; pass only one",
+            json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "w": 10, "h": 10, "mermaid": "flowchart TD\n a --> b"}),
+            "field 'mermaid' is not supported for kind 'shape'",
         ),
         (
-            json!({"cmd": "add_shape", "shape": "ellipse", "w": 10, "h": 10, "roundness": 0.4}),
+            json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "w": 10, "h": 10, "height": 5}),
+            "field 'height' is not supported for kind 'shape' (use 'h' instead)",
+        ),
+        (
+            json!({"cmd": "add", "kind": "text", "text": "hi", "w": 10}),
+            "field 'w' is not supported for kind 'text'",
+        ),
+        (
+            json!({"cmd": "add", "kind": "bogus"}),
+            "invalid 'kind' value 'bogus'",
+        ),
+        (
+            json!({"cmd": "add", "kind": "shape", "shape": "ellipse", "w": 10, "h": 10, "roundness": 0.4}),
             "field 'roundness' does not apply",
         ),
         (
-            json!({"cmd": "add_shape", "shape": "rect", "w": 10, "h": 10, "fill_style": "hachure"}),
+            json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "w": 10, "h": 10, "fill_style": "hachure"}),
             "field 'fill_style' does not apply",
         ),
         (
-            json!({"cmd": "add_shape", "shape": "rect", "w": 10, "h": 10, "color": 123}),
+            json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "w": 10, "h": 10, "color": 123}),
             "",
         ),
         (
-            json!({"cmd": "add_shape", "shape": "rect", "w": 10, "h": 10, "link": 123}),
+            json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "w": 10, "h": 10, "link": 123}),
             "",
         ),
         (
-            json!({"cmd": "add_shape", "shape": "rect", "w": 10, "h": 10, "sloppiness": "ultra"}),
+            json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "w": 10, "h": 10, "sloppiness": "ultra"}),
             "",
         ),
         (
-            json!({"cmd": "add_image", "path": "x.png", "opacity": "opaque"}),
+            json!({"cmd": "add", "kind": "image", "path": "x.png", "opacity": "opaque"}),
             "",
         ),
         (
-            json!({"cmd": "add_image", "path": "x.png", "crop": {"x": 0, "y": 0, "width": 0, "height": 10}}),
+            json!({"cmd": "add", "kind": "image", "path": "x.png", "crop": {"x": 0, "y": 0, "width": 0, "height": 10}}),
             "",
         ),
         (
-            json!({"cmd": "add_line", "points": [[0, 0], [10, 0]], "start_binding": missing}),
+            json!({"cmd": "add", "kind": "line", "points": [[0, 0], [10, 0]], "start_binding": missing}),
             "",
         ),
         (
-            json!({"cmd": "add_line", "points": [[0, 0], [10, 0]], "label": 123}),
+            json!({"cmd": "add", "kind": "line", "points": [[0, 0], [10, 0]], "label": 123}),
             "",
         ),
         (
-            json!({"cmd": "add_chart", "labels": ["a"], "values": [1], "sloppiness": "rough"}),
+            json!({"cmd": "add", "kind": "chart", "labels": ["a"], "values": [1], "sloppiness": "rough"}),
             "",
         ),
         (
-            json!({"cmd": "add_line", "points": [[0, 0], [10, 0]], "fill": "#ff0000"}),
+            json!({"cmd": "add", "kind": "line", "points": [[0, 0], [10, 0]], "fill": "#ff0000"}),
             "requires a closed line",
         ),
     ];
@@ -2420,7 +2432,8 @@ fn c2_create_shared_fields_validation_atomic_and_schema() {
         );
     }
 
-    // schema 同源：白名单字段 schema（去 description）与 props::field_specs() 完全一致
+    // schema 同源：add 的共享字段 schema（去 description）与 props::field_specs() 完全一致；
+    // 旧别名（stroke/width/height）不再出现在 add schema。
     let expected: std::collections::HashMap<&str, Value> = crate::props::field_specs()
         .iter()
         .map(|s| (s.name, s.schema.clone()))
@@ -2431,80 +2444,77 @@ fn c2_create_shared_fields_validation_atomic_and_schema() {
         }
         v
     };
-    let shared_cases: &[(&str, &[&str])] = &[
-        (
-            "add_shape",
-            &[
-                "link",
-                "color",
-                "dash",
-                "fill_style",
-                "sloppiness",
-                "roundness",
-            ],
-        ),
-        (
-            "add_text",
-            &["link", "background", "font_family", "align_h", "align_v"],
-        ),
-        (
-            "add_line",
-            &[
-                "link",
-                "color",
-                "dash",
-                "fill_style",
-                "sloppiness",
-                "label",
-                "start_binding",
-                "end_binding",
-            ],
-        ),
-        (
-            "add_polygon",
-            &["link", "color", "dash", "fill_style", "sloppiness", "label"],
-        ),
-        (
-            "add_elbow",
-            &[
-                "link",
-                "color",
-                "dash",
-                "sloppiness",
-                "label",
-                "start_binding",
-                "end_binding",
-            ],
-        ),
-        ("add_freedraw", &["link"]),
-        (
-            "add_chart",
-            &["link", "color", "stroke_width", "sloppiness"],
-        ),
-        ("add_image", &["link", "opacity", "grayscale", "crop"]),
+    let add_props = find("add").expect("add op").input_schema["properties"]
+        .as_object()
+        .unwrap()
+        .clone();
+    let shared_fields = [
+        "link",
+        "x",
+        "y",
+        "crop",
+        "color",
+        "stroke_width",
+        "dash",
+        "fill",
+        "fill_style",
+        "sloppiness",
+        "chart_type",
+        "labels",
+        "values",
+        "roundness",
+        "closed",
+        "curve_type",
+        "start_arrow",
+        "end_arrow",
+        "text",
+        "font_size",
+        "background",
+        "font_family",
+        "align_h",
+        "align_v",
+        "opacity",
+        "grayscale",
+        "label",
+        "start_binding",
+        "end_binding",
     ];
-    for &(op_name, fields) in shared_cases {
-        let spec = find(op_name).expect("op in registry");
-        let props_obj = spec.input_schema["properties"].as_object().unwrap();
-        for &f in fields {
-            let actual = props_obj
-                .get(f)
-                .unwrap_or_else(|| panic!("{op_name} schema missing {f}"));
-            assert_eq!(
-                strip_desc(actual.clone()),
-                strip_desc(expected[f].clone()),
-                "{op_name}.{f} schema diverged from update"
-            );
-        }
+    for f in shared_fields {
+        let actual = add_props
+            .get(f)
+            .unwrap_or_else(|| panic!("add schema missing {f}"));
+        assert_eq!(
+            strip_desc(actual.clone()),
+            strip_desc(expected[f].clone()),
+            "add.{f} schema diverged from update"
+        );
     }
-    for escape in ["add_item", "add_mermaid"] {
-        let spec = find(escape).unwrap();
-        let props_obj = spec.input_schema["properties"].as_object().unwrap();
-        for f in ["link", "sloppiness", "fill_style", "dash"] {
-            assert!(
-                props_obj.get(f).is_none(),
-                "{escape} must not advertise {f}"
-            );
-        }
+    for gone in ["stroke", "width", "height"] {
+        assert!(add_props.get(gone).is_none(), "add must not expose {gone}");
+    }
+    for own in [
+        "kind",
+        "shape",
+        "w",
+        "h",
+        "points",
+        "pressures",
+        "data",
+        "path",
+        "mermaid",
+    ] {
+        assert!(add_props.contains_key(own), "add schema missing {own}");
+    }
+    let raw_props = find("add_raw").unwrap().input_schema["properties"]
+        .as_object()
+        .unwrap()
+        .clone();
+    assert!(
+        raw_props.contains_key("item")
+            && raw_props.contains_key("x")
+            && raw_props.contains_key("y")
+    );
+    for f in ["link", "sloppiness", "fill_style", "dash"] {
+        assert!(raw_props.get(f).is_none(), "add_raw must not advertise {f}");
     }
 }

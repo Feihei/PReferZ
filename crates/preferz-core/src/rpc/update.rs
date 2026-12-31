@@ -69,7 +69,7 @@ mod tests {
     fn add_shape(doc: &mut TestDoc, shape: &str, w: f32, h: f32) -> ItemId {
         let resp = dispatch(
             doc,
-            &json!({"cmd": "add_shape", "shape": shape, "w": w, "h": h}),
+            &json!({"cmd": "add", "kind": "shape", "shape": shape, "w": w, "h": h}),
         );
         assert_eq!(resp["ok"], true, "{resp}");
         id_from(&resp)
@@ -1573,7 +1573,7 @@ mod tests {
     }
 
     fn add_text_item(doc: &mut TestDoc, text: &str) -> ItemId {
-        let r = dispatch(doc, &json!({"cmd": "add_text", "text": text}));
+        let r = dispatch(doc, &json!({"cmd": "add", "kind": "text", "text": text}));
         assert_eq!(r["ok"], true, "{r}");
         id_from(&r)
     }
@@ -1581,7 +1581,7 @@ mod tests {
     fn add_line_item(doc: &mut TestDoc, a: (f32, f32), b: (f32, f32)) -> ItemId {
         let r = dispatch(
             doc,
-            &json!({"cmd": "add_line", "points": [[a.0, a.1], [b.0, b.1]]}),
+            &json!({"cmd": "add", "kind": "line", "points": [[a.0, a.1], [b.0, b.1]]}),
         );
         assert_eq!(r["ok"], true, "{r}");
         id_from(&r)

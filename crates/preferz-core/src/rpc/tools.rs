@@ -1,13 +1,14 @@
-//! MCP 工具表：34 个工具的 schema（`tools/list` 返回值）。
+//! MCP 工具表：26 个工具的 schema（`tools/list` 返回值）。
 //!
 //! 设计约定：
 //! - 表按名称**字典序排列**（2026-07-28 spec 要求工具列表确定性排序）；合并手写
 //!   非注册表工具与 `ops` 注册表（S2）后统一排序。
-//! - 注册表工具（`ops::all()` 的 27 个：S2 的 9 个文档操作（原 11 个中的 `crop` /
+//! - 注册表工具（`ops::all()` 的 19 个：S2 的 9 个文档操作（原 11 个中的 `crop` /
 //!   `group` / `z_order` 与 `update` 字段完全同语义，2026-12-31 移除，改走
-//!   `update.crop` / `update.group` / `update.z_order`）+ S3 迁移的 6 个创建类 +
-//!   C1 新增的 4 个创建类 + X1 `export` + X2 `present`/`viewport` + S4（X3 触发）迁入的
-//!   `open`/`save`/`list`/`select` + X3 新增的 `copy`/`paste`）的 `description` /
+//!   `update.crop` / `update.group` / `update.z_order`）+ C（2026-12-31 创建类 10 个
+//!   `add_*` 合并为 `add` + `add_raw`，原 S3 的 6 个创建类与 C1 的 4 个创建类一并
+//!   并入 `add` 的 `kind` 枚举）+ X1 `export` + X2 `present`/`viewport` + S4（X3 触发）
+//!   迁入的 `open`/`save`/`list`/`select` + X3 新增的 `copy`/`paste`）的 `description` /
 //!   `inputSchema` / annotations 直接取自 [`crate::ops::all`]，与 dispatch 查表执行
 //!   同源；其余 7 个工具在此手写。
 //! - 工具与 JSONL 命令一一对应：`tools/call` 把 `name` 当 `cmd`、`arguments`
@@ -198,14 +199,14 @@ mod tests {
     }
 
     #[test]
-    fn has_thirty_four_tools_unique_and_sorted() {
+    fn has_twenty_six_tools_unique_and_sorted() {
         assert_eq!(manual_tools().len(), 7);
-        assert_eq!(crate::ops::all().len(), 27);
-        assert_eq!(tools().len(), 34);
+        assert_eq!(crate::ops::all().len(), 19);
+        assert_eq!(tools().len(), 26);
         let mut names: Vec<&str> = tools().iter().map(|t| t.name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 34, "工具名必须唯一");
+        assert_eq!(names.len(), 26, "工具名必须唯一");
         let list = tools()
             .iter()
             .find(|t| t.name == "list")
@@ -342,37 +343,76 @@ mod tests {
         }
     }
 
-    /// `add_shape` 的 schema 必须与实现一致：enum 里的每个 shape 名与声明的
-    /// `width`/`height` 别名都能被 dispatch 接受（反之不出现未声明的别名）。
+    /// `add` 的 schema 必须与实现一致：kind 枚举的每个值都能用最小合法参数创建成功，
+    /// 旧创建别名（`stroke`/`width`/`height` 字段与各自独立的 `add_*` 工具）已移除。
     #[test]
-    fn add_shape_schema_matches_implementation() {
-        let def = tools()
-            .iter()
-            .find(|t| t.name == "add_shape")
-            .expect("add_shape 工具");
+    fn add_schema_matches_implementation() {
+        let def = tools().iter().find(|t| t.name == "add").expect("add 工具");
         let schema = &def.input_schema;
-        let shape_enum = schema["properties"]["shape"]["enum"]
+        assert_eq!(schema["required"], json!(["kind"]));
+        let kind_enum: Vec<&str> = schema["properties"]["kind"]["enum"]
             .as_array()
-            .expect("shape enum");
-        for value in shape_enum {
-            let shape = value.as_str().expect("shape enum item");
+            .expect("kind enum")
+            .iter()
+            .map(|v| v.as_str().expect("kind enum item"))
+            .collect();
+        assert_eq!(
+            kind_enum,
+            vec![
+                "shape", "text", "chart", "image", "line", "polygon", "elbow", "freedraw",
+                "mermaid"
+            ]
+        );
+        let args = [
+            json!({"kind": "shape", "shape": "rectangle", "w": 10, "h": 5}),
+            json!({"kind": "text", "text": "hi"}),
+            json!({"kind": "chart", "labels": ["a"], "values": [1]}),
+            json!({"kind": "image", "path": "a.png"}),
+            json!({"kind": "line", "points": [[0, 0], [10, 0]]}),
+            json!({"kind": "polygon", "points": [[0, 0], [10, 0], [5, 5]]}),
+            json!({"kind": "elbow", "points": [[0, 0], [10, 10]]}),
+            json!({"kind": "freedraw", "points": [[0, 0], [10, 10]]}),
+            json!({"kind": "mermaid", "mermaid": "flowchart TD\n a --> b"}),
+        ];
+        assert_eq!(args.len(), kind_enum.len());
+        for arg in args {
+            let kind = arg["kind"].as_str().expect("kind string");
             let mut doc = crate::rpc::test_support::TestDoc::new();
-            let resp = crate::rpc::dispatch::dispatch(
-                &mut doc,
-                &json!({"cmd": "add_shape", "shape": shape, "w": 10, "h": 5}),
-            );
+            doc.canned_image = Some(crate::rpc::RpcImage {
+                texture_id: 1,
+                filename: Some("a.png".into()),
+                width: 4,
+                height: 4,
+            });
+            let resp = crate::rpc::dispatch::dispatch(&mut doc, &{
+                let mut req = arg.clone();
+                req["cmd"] = json!("add");
+                req
+            });
             assert_eq!(
                 resp["ok"], true,
-                "schema enum value '{shape}' must be accepted: {resp}"
+                "kind '{kind}' minimal args failed: {resp}"
             );
         }
-        assert!(schema["properties"].get("width").is_some());
-        assert!(schema["properties"].get("height").is_some());
-        let mut doc = crate::rpc::test_support::TestDoc::new();
-        let resp = crate::rpc::dispatch::dispatch(
-            &mut doc,
-            &json!({"cmd": "add_shape", "shape": "circle", "width": 10, "height": 5}),
-        );
-        assert_eq!(resp["ok"], true, "{resp}");
+        // 旧别名不再暴露；统一字段在 schema 中
+        for gone in ["stroke", "width", "height"] {
+            assert!(
+                schema["properties"].get(gone).is_none(),
+                "add schema 不应再有 '{gone}'"
+            );
+        }
+        for kept in ["color", "w", "h", "points", "x", "y"] {
+            assert!(
+                schema["properties"].get(kept).is_some(),
+                "add schema 缺少 '{kept}'"
+            );
+        }
+        // 工具表只剩 add / add_raw，不再有旧 add_* 工具
+        let add_named: Vec<&str> = tools()
+            .iter()
+            .map(|t| t.name)
+            .filter(|n| *n == "add" || n.starts_with("add_"))
+            .collect();
+        assert_eq!(add_named, vec!["add", "add_raw"]);
     }
 }

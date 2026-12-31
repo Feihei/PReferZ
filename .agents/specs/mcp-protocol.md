@@ -75,22 +75,22 @@
 
 ## 5. 工具表与 schema 约定
 
-- 34 个工具（X3 / S4 后；2026-12-31 起）：7 个手写非注册表工具（`delete` `new` `redo` `screenshot`
-  `stats` `undo` `update`）+ 27 个 ops 注册表工具——S2 的 9 个文档操作（`arrange`
-  `flip` `frame_preset` `frame_renumber` `move` `normalize` `rotate` `scale`）、
-  S3 迁移的 6 个创建类（`add_chart` `add_image` `add_item` `add_mermaid`
-  `add_shape` `add_text`）、C1 新增的 4 个创建类（`add_elbow` `add_freedraw` `add_line`
-  `add_polygon`）、X1 新增的 `export`（§7.4）、X2 新增的 `present` / `viewport`（§7.5）、
-  X3 触发 S4 迁入的 4 个会话/文件与选择命令（`list` `open` `save` `select`，§7.6）与
-  X3 新增的 2 个剪贴板命令（`copy` `paste`，§7.7）；原独立 `crop` / `group` / `z_order`
-  三个工具与 `update` 字段完全同义，已于 2026-12-31 移除（§7.11）。
-  合并后按名称字典序输出；`readOnlyHint` 只给只读工具，`destructiveHint` 只给 `delete`。
-- 工具 schema 必须与实际接受参数一致：`add_shape` 的 `inputSchema` 已声明实现接受的全部
-  别名——`shape.enum = ["rectangle","rect","ellipse","circle","diamond"]`，
-  `width`/`height` 作为显式属性声明，`required: ["shape"]` + `anyOf` 要求
-  `w|width` 与 `h|height` 各提供其一；`tools.rs` 的 `add_shape_schema_matches_implementation`
-  单测逐项回投 `dispatch` 验证 schema 与实现一致。`update` 接受的全部字段（见 §6）同样
-  逐一在 `inputSchema.properties` 中声明，未知字段由 dispatch 拒绝。
+- 26 个工具（X3 / S4 后；2026-12-31 C 合并后）：7 个手写非注册表工具（`delete` `new`
+  `redo` `screenshot` `stats` `undo` `update`）+ 19 个 ops 注册表工具——S2 的 9 个文档操作
+  （`arrange` `flip` `frame_preset` `frame_renumber` `move` `normalize` `rotate` `scale`）、
+  创建类 2 个（`add`：`kind` 枚举 9 值，§7.3/§7.12；`add_raw`：裸 `ItemKind` 逃逸舱）、
+  X1 的 `export`（§7.4）、X2 的 `present` / `viewport`（§7.5）、X3 触发 S4 迁入的
+  `list` `open` `save` `select`（§7.6）与 X3 的 `copy` `paste`（§7.7）；原独立
+  `crop` / `group` / `z_order`（2026-12-31 移除，§7.11）与 10 个 `add_*`（同日并入
+  `add`，§7.12）均不再单列。工具按名称字典序输出；`readOnlyHint` 只给只读工具，
+  `destructiveHint` 只给 `delete`。
+- 工具 schema 必须与实际接受参数一致：`add` 的 `inputSchema` 是**平铺 union**——`kind`
+  枚举 + 各 kind 字段各声明一次，共享字段 clone 自 `props::field_specs()`（与 `update`
+  同源），`required: ["kind"]`、`additionalProperties: false`；kind 专属必填条件与
+  适用字段表在运行期校验（§7.3）。`tools.rs` 的 `add_schema_matches_implementation`
+  以每个 kind 的最小合法参数回投 `dispatch`，并断言旧别名 `stroke`/`width`/`height`
+  与旧 `add_*` 工具名不再出现。`update` 接受的全部字段（见 §6）同样逐一在
+  `inputSchema.properties` 中声明，未知字段由 dispatch 拒绝。
 - `tools/call` 直投 `rpc::dispatch`：`name` 当 `cmd`，`arguments` 当请求体，共享 undo 通道。
   注册表工具（§7）的 `description` / `inputSchema` / `annotations` 直接取自
   `ops::all()`，与 dispatch 查表执行同源，不再在 `tools.rs` 手写。
@@ -345,28 +345,37 @@ pub struct OpSpec {
 - Frame 参与 `rotate` / `scale`（几何缩放一致；成员归属不重算）。
 - 数值合法性：`angle`/`factor`/`dx`/`dy` 等非有限数报错；`factor <= 0` 报错。
 
-### 7.3 创建类操作（C1 + S3，2026-12-29）
+### 7.3 创建类操作：`add` / `add_raw`（C 合并，2026-12-31）
 
-> S3：旧手写创建命令 `add_shape` / `add_text` / `add_item` / `add_mermaid` / `add_chart` /
-> `add_image` 的 handler 与 schema 原样迁入 `ops/create.rs`（仍留在手写层只会造成
-> schema 与实现双写，M4 的 `rect`/`circle` 漂移即先例）；行为、参数与返回不变。
-> `add_image` 通过 `OpsHost::load_image` 调宿主解码（core 保持零 fileio 依赖）。
-> C1：新增 4 个创建类 op（共享参数校验/归一化辅助，点列均以**画布坐标**传入）。
+> S3（6 个旧手写创建命令）与 C1（4 个点列/连线创建 op）的 10 个 `add_*` 工具已于
+> 2026-12-31 合并为单一 `add`（`kind` 必填枚举 + 平铺 union schema，决策见 §7.12）；
+> `add_item` 逃逸舱改名 `add_raw` 独立保留。点列类（line / polygon / elbow / freedraw）
+> 仍以**画布坐标**传入并归一化为 AABB 局部坐标（`transform.pos` = AABB 左上角、
+> `base_size` = AABB 宽高，同 GUI `drag.rs` 约定）。`add_image` 经 `OpsHost::load_image`
+> 调宿主解码（core 保持零 fileio 依赖）。
 
-| op | 参数 | 语义 | 返回 |
+| kind | 必需 / 关键字段 | 语义 | 返回 |
 |---|---|---|---|
-| `add_line` | `points`（必填，≥2 组 `[x,y]`）、`closed?`（默认 false；true 需 ≥3 点）、`curve_type?`（`straight\|curved`）、`start_arrow?`/`end_arrow?`（`arrow\|triangle\|triangle_outline\|dot` 或 null；缺省无箭头）、`stroke?`、`stroke_width?`、`fill?`（仅 `closed=true` 可用） | 创建 `ShapeType::Polyline`：点归一化为 AABB 局部坐标、`transform.pos` = AABB 左上角、`base_size` = AABB 宽高（同 GUI 约定）；`fill` 显式给色 → `fill_follow_stroke=false`；开放线给 `fill` 报错、闭合线箭头按状保留但无视觉意义 | `{id}` |
-| `add_polygon` | `points`（必填，≥3 组）、`curve_type?`、`stroke?`、`stroke_width?`、`fill?` | 闭合多边形（`ShapeType::Polyline` + `closed=true`），归一化/样式同 `add_line`；不接受箭头参数 | `{id}` |
-| `add_elbow` | `points`（必填，恰好 2 组）、`start_arrow?`、`end_arrow?`（缺省 `"arrow"`，null 移除）、`stroke?`、`stroke_width?`、`roundness?`（0..1） | 正交连接器 `ShapeType::Elbow`（点归一化同上；路由由 `elbow_route` 从端点推导）；默认终点箭头与 GUI 箭头工具一致 | `{id}` |
-| `add_freedraw` | `points`（必填，≥2 组）、`pressures?`（与 `points` 等长，每项 ∈ (0,1]）、`stroke_width?`（>0，默认 4.0）、`color?` | 徒手墨迹 `ItemKind::Freedraw`：`points` 为画布坐标（同 `Item::new_freedraw` 归一化）；`pressures` 缺省全 1.0；不做额外 Catmull-Rom 重采样（输入点列即中心线） | `{id}` |
+| `shape` | `shape`（`rectangle\|ellipse\|diamond`）+ `w` + `h`；可选 `x`/`y`、`fill`、`roundness`（仅矩形）等 | 基本形状 `ItemKind::Shape`；`w`/`h` 必须 > 0；显式 `fill` → `fill_follow_stroke=false` | `{id}` |
+| `text` | `text`；可选 `x`/`y`、`font_size`（默认 20）、`background`、`font_family`、`align_h`/`align_v` | 自由文本（颜色缺省 `[30,30,30,255]`） | `{id}` |
+| `chart` | `data`（TSV/CSV）或 `labels`+`values`；可选 `chart_type`（`bar\|line`，默认 bar）、`x`/`y` | 单系列柱状/折线图（两列数据解析与 GUI 剪贴板同源） | `{id, points}` |
+| `image` | `path`（绝对路径）；可选 `x`/`y`、`w`/`h`（单边按等比推导，缺省原始尺寸） | 导入图片为 `Pixmap`，宿主解码并登记资产 | `{id, width, height, w, h}` |
+| `line` | `points`（≥2 组 `[x,y]`）；可选 `closed`（true 需 ≥3 点且允许 `fill`）、`curve_type`、`start_arrow`/`end_arrow`（缺省无箭头） | `ShapeType::Polyline`；点列归一化；开放线给 `fill` 报错 | `{id}` |
+| `polygon` | `points`（≥3 组）；可选 `curve_type`、`fill` | 闭合多边形（`ShapeType::Polyline` + `closed=true`），不接受箭头参数 | `{id}` |
+| `elbow` | `points`（恰好 2 组）；`end_arrow` 缺省 `"arrow"`（null 移除）；可选 `start_arrow`、`roundness`（0..1） | 正交连接器 `ShapeType::Elbow`，路由由端点推导 | `{id}` |
+| `freedraw` | `points`（≥2 组）；可选 `pressures`（与 `points` 等长，每项 ∈ (0,1]）、`stroke_width`（>0，默认 4.0） | 徒手墨迹 `ItemKind::Freedraw`；`points` 即中心线（不重采样） | `{id}` |
+| `mermaid` | `mermaid`（flowchart DSL）；可选 `x`/`y`（生成内容包围盒左上角）、`color`、`stroke_width` | 解析 + 分层布局，生成节点 Shape + 绑定 Text + Elbow 边，整批一条 `AddItems` undo | `{nodes, edges, ids}` |
 
-- 通用校验：`points` 必须是 `[x, y]` 有限数字对；全点重合报错 `'points' must not all be
-  identical`；`stroke`/`color`/`fill` 走 `props::parse_color`；`stroke_width` 非正/非有限
-  报错；先全部校验再 `AddItem`（单条 undo），失败不改文档。
-- 本批未接受的字段（`sloppiness` / `fill_style` / `link` 等）已由 C2「创建参数与 `update`
-  字段对齐」在各适用创建 op 上补齐（见 §7.10）；与既有创建命令一致，未识别或不在该 op
-  共享白名单内的键被忽略。
-- 工具数：28 → **32**（手写 17 → 11，ops 11 → 21）。
+- 通用校验：`kind` 必填且在枚举内；`points` 必须是 `[x, y]` 有限数字对、全点重合报错
+  `'points' must not all be identical`；`color`/`fill` 走 `props::parse_color`；
+  `stroke_width` 非正/非有限报错；先全部校验再 `AddItem`/`AddItems`（单条 undo），
+  失败不改文档。
+- 字段集合按 kind 严格校验：不在该 kind 允许集合内的键（含其它 kind 专属字段）报错
+  `field '<name>' is not supported for kind '<kind>'`（旧别名 `stroke`/`width`/`height`
+  附 `use 'color'/'w'/'h'` 提示）；共享字段（`link` / 样式 / `label` / 端点绑定等）与
+  `update` 同源（§7.10/§7.12）。
+- `add_raw`：参数 `item`（裸 `ItemKind` JSON，与 `.prz` 内 kind blob 同形）+ 可选
+  `x`/`y`；样式直接写进 `item`，不提供共享字段（Frame 的唯一创建入口）。
 
 ### 7.4 `export`：PNG / SVG 导出（X1，2026-12-29）
 
@@ -570,14 +579,15 @@ pub struct OpSpec {
 - `ops` 单测：注册表名称唯一且字典序、每个 op 的 schema 为 object 且 `description` 非空、
   `dispatch` 能命中每个 op 名；各 op 行为（含 `ids` 回退选区、去重、缺失 id 报错、
   混选跳过、全不适用报错、单条 undo 回滚、无变化不入栈、错误不改文档）；
-  `add_shape` / `add_text` / `add_item` / `add_mermaid` / `add_chart` / `add_image` 迁移后
-  行为不变；`add_line` / `add_polygon` / `add_elbow` / `add_freedraw` 的点列归一化、
-  样式与参数校验（点数下限、闭合线 `fill`、箭头枚举、`pressures` 长度/范围）。
+  `add` 各 kind（shape/text/mermaid/chart/image/line/polygon/elbow/freedraw）迁移后行为不变，
+  点列类归一化、样式与参数校验（点数下限、闭合线 `fill`、箭头枚举、`pressures` 长度/范围）
+  保持；`add_raw` 逃逸舱创建 Frame。字段严格校验见 §7.12。
 - schema↔实现一致性：`tools.rs` 遍历 ops 生成工具，断言 `tools/list` 含全部注册表 op 且
-  与 `ops::all()` 一一对应；`add_shape` schema 枚举/别名与实现一致。
+  与 `ops::all()` 一一对应；`add` schema 的 kind 枚举逐项用最小参数回投一致，旧别名
+  `stroke`/`width`/`height` 与旧 `add_*` 工具名不再出现。
 - 集成 `crates/preferz/tests/mcp.rs`：新 op 经 `tools/call` 端到端（至少 `rotate` 与
   `update` 的 crop / z_order 字段——原独立 `crop` / `z_order` 工具 2026-12-31 移除，见 §7.11，
-  以及创建类 `add_line`/`add_freedraw` 等）；`export` headless 返回结构化 `isError`
+  以及创建类 `add(kind=line/freedraw/...)`）；`export` headless 返回结构化 `isError`
   （空画布报 `nothing to export`，有 item 报 GUI 指引），会话存活。
 - X2 锚点：`ops/tests.rs` 的 `viewport_zoom_center_fit_reset_and_validation`（zoom 钳制、
   center 改 pan、fit all/selection/ids 与空内容报错、reset、返回字段）与
@@ -592,10 +602,16 @@ pub struct OpSpec {
   （open/save/list/select 命中 ops 表、list 只读与摘要、宿主 busy 错误经 `dispatch` 后
   JSONL 响应保留 `code`）、`copy_paste_bound_text_placement_and_undo`（容器连带绑定文字、
   成对 `x`/`y` 定位与默认 +10 偏移、新 id/组/端点绑定重映射、z 置顶、单条 undo 回滚与
-  redo、空缓冲与单边坐标错误不改文档）；schema↔实现断言 `ops` 27 个 + 手写 7 个 =
-  34 个工具（2026-12-31 删 3 个 redundant op 后），`list` 的 `readOnlyHint` 为 true；`select` schema 覆盖 `mode`/`ids`/`additive`。
+  redo、空缓冲与单边坐标错误不改文档）；schema↔实现断言 `ops` 19 个 + 手写 7 个 =
+  26 个工具（2026-12-31 删 3 个 redundant op、C 合并创建类后），`list` 的 `readOnlyHint` 为 true；`select` schema 覆盖 `mode`/`ids`/`additive`。
 
 ### 7.10 C2 创建参数与 `update` 字段表对齐（2026-12-29）
+
+> **2026-12-31 C 合并后（§7.12）**：本节按 op 名（`add_shape` 等）与 `stroke`/`color`
+> 别名的历史描述已由 §7.12 取代——统一为 `add(kind=...)`，`color` 为唯一颜色字段，
+> 别名 `stroke`/`width`/`height` 删除，非适用字段由「忽略」改为报错，主题注入只按
+> `add` 的 kind 分流。C2 的机制（共享字段 clone 自 `props::field_specs()`、`PropPatch`
+> + `props::plan` 在临时场景预演、单条 `AddItem` undo）全部保留。
 
 > 目标：创建时可直接带 `link` 与样式（及适用线类的 `label` / 端点绑定、线类的 `color`
 > 对齐字段），创建后复用**同一份 `props::PropPatch` + `props::plan` 字段引擎**，不再为
@@ -711,11 +727,46 @@ pub struct OpSpec {
   the schema."）。工具名、字段名、枚举值、默认值均不变。
 - 实测（debug 二进制 `--mcp` 走 initialize + `tools/list`）：**48,827 → 43,157 B（-11.6%）**，
   其中 B −2.56 KB、A −3.11 KB。剩余大头是 `add_*` 之间仍重复的共享字段 schema（~9 KB）
-  与 `update` 的字段表，属结构问题——治理方案见后续 C（`add` 单工具 + `kind`），未实施。
-- 测试锚点：`tools.rs::has_thirty_four_tools_unique_and_sorted`（7 + 27 = 34）、
-  `ops/tests.rs::registry_is_sorted_unique_and_every_op_is_dispatchable`（`all().len() == 27`）、
-  `rpc/mcp.rs` 的 tools/list 计数、`tests/mcp.rs` 的 34 断言与 `ops_registry_tools_end_to_end`
-  （crop / z_order 改走 `update` 字段，单条 undo 不变）。
+  与 `update` 的字段表，属结构问题——治理方案见 §7.12（C 已于同日实施，34 → 26 工具）。
+- 测试锚点：`tools.rs::has_thirty_four_tools_unique_and_sorted`（当时 7 + 27 = 34，C 后改名
+  `has_twenty_six_tools_unique_and_sorted`）、`ops/tests.rs::registry_is_sorted_unique_and_every_op_is_dispatchable`
+  （当时 `all().len() == 27`，C 后 19）、`rpc/mcp.rs` 的 tools/list 计数、`tests/mcp.rs`
+  的 34 断言与 `ops_registry_tools_end_to_end`（crop / z_order 改走 `update` 字段，单条 undo 不变）。
+
+### 7.12 C：创建类工具合并为 `add`（平铺 union，2026-12-31）
+
+> 动机：A+B 后 `tools/list` 仍 43,157 B，其中 10 个 `add_*` 约 16 KB（共享字段 schema
+> 逐份重复约 9 KB）。用户拍板做 C，并确认「使用面小、不做兼容层」（仓库内无依赖旧工具名
+> 的 skill/脚本；下个版本 release note 标 breaking 即可）。
+
+- **工具与命令**：`add_shape` / `add_text` / `add_line` / `add_polygon` / `add_elbow` /
+  `add_freedraw` / `add_mermaid` / `add_chart` / `add_image` 合并为 `add`（必填 `kind`
+  枚举 9 值，其余字段平铺）；`add_item` 改名 `add_raw`（参数 `kind` → `item`）。
+  JSONL 与 MCP 同步替换（工具名即 cmd 约定不破）；旧命令直接 unknown command，不做别名。
+- **schema（C1）**：`add` 为平铺 union——`kind` + 9 个 kind 专属字段（`shape` `w` `h`
+  `points` `pressures` `data` `path` `mermaid`）+ 29 个共享字段；共享字段 clone 自
+  `props::field_specs()`（与 `update` 同源，C2），每个只声明一次；`required: ["kind"]`、
+  `additionalProperties: false`；kind 专属必填条件写在 `description` 并在运行期校验
+  （不用 `oneOf`/`$ref`）。
+- **字段统一（不做兼容）**：`stroke` 别名删除，统一 `color`（mermaid 的创建色也改
+  `color`）；`width`/`height` 创建别名删除，统一 `w`/`h`；shape 值别名 `rect`/`circle`
+  删除，仅 `rectangle`/`ellipse`/`diamond`。
+- **严格字段校验**：每个 kind 有允许字段集合（`SHAPE_FIELDS` 等 = kind 专属 + 共享 +
+  本地解析字段）；请求里出现不属于该 kind 的键（含其它 kind 字段）直接报错
+  `field '<name>' is not supported for kind '<kind>'`（旧别名附 `use 'color'/'w'/'h'`
+  提示），不再静默忽略；`cmd`/`req_id` 信封键跳过。共享字段仍按 C2 经
+  `PropPatch::parse` + `props::plan` 在临时场景预演后随单条 `AddItem` 提交。
+- **GUI 主题注入**：`mcp_serve.rs::inject_theme_defaults` 改为只匹配 `add`，按
+  `arguments.kind` 分流：`shape`/`mermaid` 注入 `color`+`stroke_width`，`text` 仅注入
+  `color`；`color` 显式存在（非 null）不覆盖；其它 kind 与旧行为一致不注入。
+- **实测**（debug 二进制 `--mcp`，initialize + `tools/list`）：**43,157 → 32,313 B
+  （-25.1%；相对最初 48,827 B 为 -33.8%）**；工具 34 → **26**（7 手写 + 19 ops），
+  `add` 单工具 7,831 B（desc 880 + schema 6,844），`update` 7,641 B。
+- **影响与测试**：旧 `add_*` 工具名在 JSONL、MCP、CLI `--help`、spec/README/AGENTS/
+  CHANGELOG 全部同步；core 测试 helper/断言改走 `add` + `kind`；新增
+  `tools.rs::add_schema_matches_implementation`（kind 最小参数逐项回投 + 旧别名/旧工具名
+  消失）、`ops/tests.rs` 严格字段校验与 schema 同源断言、GUI 主题注入测试改写。
+  下一版 release note 需把 `add_*` → `add` 标为 breaking。
 
 ## 8. 回归测试锚点
 
@@ -723,12 +774,12 @@ pub struct OpSpec {
   discover、`-32022` 及 `error.data`、现代 `_meta` 校验、`precheck_classifies_requests`、
   `every_success_result_carries_server_info_meta`、`tools/list` 排序与缓存字段、
   `tools/call` 往返/isError/未知工具）；`tools.rs` 的
-  `add_shape_schema_matches_implementation` 与 `update` schema 字段覆盖测试；
+  `add_schema_matches_implementation` 与 `update` schema 字段覆盖测试；
   `update.rs` 的 update 全字段/副作用/错误策略单测（含几何 `geometry_*`、`pixmap_crop_*`、
   `chart_*`、`frame_*`）；`ops/tests.rs` 的注册表契约与各 op 行为（含 `export_*`）；
   `props.rs` 的 `field_specs_are_unique_and_described`、`shared_rule_helpers_match_rpc_and_gui_semantics`；
   `dispatch.rs` 的
-  `add_shape_accepts_documented_aliases_and_canonical_names`。
+  `add_shape_accepts_canonical_names_and_rejects_old_aliases`。
 - 单测（GUI）：`preferz_app/mcp_serve.rs` 的
   `gui_poll_mcp_screenshot_interception_shares_protocol_validation`（直接驱动 `poll_mcp`：
   通知静默、版本错 `-32022` 带 data、缺 `clientCapabilities` `-32602`、`id:null` `-32600`、
@@ -753,6 +804,13 @@ pub struct OpSpec {
 - C2 创建参数对齐锚点（详见 §7.10 测试锚点清单）：`ops/tests.rs` 的
   `c2_create_shared_fields_match_update_and_single_undo` 与
   `c2_create_shared_fields_validation_atomic_and_schema`、`mcp_serve.rs` 的
-  `theme_defaults_skip_stroke_when_color_given`、集成 `tests/mcp.rs` 的
+  `theme_defaults_fill_color_only_when_absent_or_null`、集成 `tests/mcp.rs` 的
   `c2_creation_style_fields_end_to_end`。
+- C 合并锚点（§7.12）：`tools.rs::add_schema_matches_implementation` 与
+  `has_twenty_six_tools_unique_and_sorted`、`dispatch.rs::add_shape_accepts_canonical_names_and_rejects_old_aliases`、
+  `ops/tests.rs` 的 `migrated_create_ops_keep_results_and_single_undo` /
+  `c2_create_shared_fields_validation_atomic_and_schema`（严格字段校验 + add schema 同源）
+  与 `registry_is_sorted_unique_and_every_op_is_dispatchable`（19 ops）、`mcp_serve.rs` 的
+  `theme_defaults_injected_only_when_absent` / `theme_defaults_fill_color_only_when_absent_or_null`、
+  集成 `tests/mcp.rs` 的 `creation_ops_end_to_end` 等（旧名全部改 `add` + `kind`）。
 - 契约一旦变更，先改本文件再改代码与测试。

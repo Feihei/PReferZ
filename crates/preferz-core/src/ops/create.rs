@@ -1,12 +1,18 @@
-//! 创建类操作：S3 迁移的旧手写命令（`add_shape` / `add_text` / `add_item` /
-//! `add_mermaid` / `add_chart` / `add_image`）与 C1 新增的 `add_line` /
-//! `add_polygon` / `add_elbow` / `add_freedraw`。
+//! 创建类操作：10 个 `add_*` 工具于 2026-12-31 合并为单个 `add` 操作（C1 平铺
+//! union：`kind` 必填枚举 + 各 kind 字段各声明一次），`add_item` 转义舱改名
+//! `add_raw` 独立保留。
 //!
-//! - 迁移的 6 个行为、参数与返回保持不变，schema 从 `tools.rs` 手写层搬到此处与
-//!   执行同源；`add_image` 经 [`OpsHost::load_image`] 走宿主解码。
-//! - 新增 4 个接收**画布坐标**点列，统一归一化为 AABB 局部坐标（`transform.pos` =
-//!   AABB 左上角、`base_size` = AABB 宽高，同 GUI `drag.rs` 约定）。
+//! - `add` 按 `kind` 路由到各类型创建执行器；共享字段 schema 直接 clone 自
+//!   `props::field_specs()`（与 `update` 同源，C2），经 [`apply_update_fields`]
+//!   在临时场景预演后随创建一条 `AddItem` undo 提交。
+//! - 与所选 `kind` 无关的字段一律报错（旧行为是静默忽略）；旧创建端别名
+//!   `stroke` / `width` / `height` 与 shape 别名 `rect` / `circle` 已移除，
+//!   统一用 `color` / `w` / `h` 与 `rectangle` / `ellipse` / `diamond`。
+//! - 点列类（line / polygon / elbow / freedraw）接收**画布坐标**点列，统一归一化为
+//!   AABB 局部坐标（`transform.pos` = AABB 左上角、`base_size` = AABB 宽高，同 GUI
+//!   `drag.rs` 约定）。
 //! - 先完成全部参数校验再 `AddItem`（单条 undo）；失败不改文档。
+//! - `add_raw` 是任意 `ItemKind` 的转义舱（Frame 的唯一创建入口），参数 `item`。
 
 use std::path::Path;
 
@@ -14,13 +20,64 @@ use serde_json::{json, Value};
 
 use crate::rpc::RpcError;
 
-use super::{parse_enum_value, OpSpec, OpsHost};
+use super::{parse_enum_value, req_enum, OpSpec, OpsHost};
 use crate::commands::{AddItem, AddItems};
 use crate::item::{ChartType, Item, ItemKind};
 use crate::props;
 use crate::rpc::protocol::{opt_f32, opt_str, req_f32, req_str};
 use crate::scene::Scene;
 use crate::shape::{ArrowHeadStyle, CurveType, FontFamily, ShapeType, Sloppiness, StrokeStyle};
+
+/// `add` 的 `kind` 枚举。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreateKind {
+    Shape,
+    Text,
+    Chart,
+    Image,
+    Line,
+    Polygon,
+    Elbow,
+    Freedraw,
+    Mermaid,
+}
+
+const CREATE_KINDS: &[(&str, CreateKind)] = &[
+    ("shape", CreateKind::Shape),
+    ("text", CreateKind::Text),
+    ("chart", CreateKind::Chart),
+    ("image", CreateKind::Image),
+    ("line", CreateKind::Line),
+    ("polygon", CreateKind::Polygon),
+    ("elbow", CreateKind::Elbow),
+    ("freedraw", CreateKind::Freedraw),
+    ("mermaid", CreateKind::Mermaid),
+];
+
+impl CreateKind {
+    fn name(self) -> &'static str {
+        CREATE_KINDS
+            .iter()
+            .find(|(_, k)| *k == self)
+            .map(|(n, _)| *n)
+            .unwrap_or("?")
+    }
+
+    /// 该 kind 允许出现的字段（`kind` 自身由调用方跳过）。
+    fn allowed_fields(self) -> &'static [&'static str] {
+        match self {
+            CreateKind::Shape => SHAPE_FIELDS,
+            CreateKind::Text => TEXT_FIELDS,
+            CreateKind::Chart => CHART_FIELDS,
+            CreateKind::Image => IMAGE_FIELDS,
+            CreateKind::Line => LINE_FIELDS,
+            CreateKind::Polygon => POLYGON_FIELDS,
+            CreateKind::Elbow => ELBOW_FIELDS,
+            CreateKind::Freedraw => FREEDRAW_FIELDS,
+            CreateKind::Mermaid => MERMAID_FIELDS,
+        }
+    }
+}
 
 /// C2：各创建 op 复用 `update` 字段表的共享字段白名单（`props::field_specs` 中的名字）。
 const SHAPE_UPDATE_FIELDS: &[&str] = &[
@@ -57,59 +114,324 @@ const FREEDRAW_UPDATE_FIELDS: &[&str] = &["link"];
 const CHART_UPDATE_FIELDS: &[&str] = &["link", "color", "stroke_width", "sloppiness"];
 const IMAGE_UPDATE_FIELDS: &[&str] = &["link", "opacity", "grayscale", "crop"];
 
+/// 每个 kind 的全部可接受字段（kind 专属字段 + 共享字段 + 本地解析字段）。
+const SHAPE_FIELDS: &[&str] = &[
+    "shape",
+    "x",
+    "y",
+    "w",
+    "h",
+    "color",
+    "stroke_width",
+    "fill",
+    "link",
+    "dash",
+    "fill_style",
+    "sloppiness",
+    "roundness",
+];
+const TEXT_FIELDS: &[&str] = &[
+    "text",
+    "x",
+    "y",
+    "font_size",
+    "color",
+    "link",
+    "background",
+    "font_family",
+    "align_h",
+    "align_v",
+];
+const CHART_FIELDS: &[&str] = &[
+    "data",
+    "labels",
+    "values",
+    "chart_type",
+    "x",
+    "y",
+    "link",
+    "color",
+    "stroke_width",
+    "sloppiness",
+];
+const IMAGE_FIELDS: &[&str] = &[
+    "path",
+    "x",
+    "y",
+    "w",
+    "h",
+    "link",
+    "opacity",
+    "grayscale",
+    "crop",
+];
+const LINE_FIELDS: &[&str] = &[
+    "points",
+    "closed",
+    "curve_type",
+    "start_arrow",
+    "end_arrow",
+    "color",
+    "stroke_width",
+    "fill",
+    "link",
+    "dash",
+    "fill_style",
+    "sloppiness",
+    "label",
+    "start_binding",
+    "end_binding",
+];
+const POLYGON_FIELDS: &[&str] = &[
+    "points",
+    "curve_type",
+    "color",
+    "stroke_width",
+    "fill",
+    "link",
+    "dash",
+    "fill_style",
+    "sloppiness",
+    "label",
+];
+const ELBOW_FIELDS: &[&str] = &[
+    "points",
+    "start_arrow",
+    "end_arrow",
+    "color",
+    "stroke_width",
+    "roundness",
+    "link",
+    "dash",
+    "sloppiness",
+    "label",
+    "start_binding",
+    "end_binding",
+];
+const FREEDRAW_FIELDS: &[&str] = &["points", "pressures", "stroke_width", "color", "link"];
+const MERMAID_FIELDS: &[&str] = &["mermaid", "x", "y", "color", "stroke_width"];
+
+/// `add` 的 schema 从 `props::field_specs()` 复用（clone）的字段名。
+const ADD_SHARED_FIELDS: &[&str] = &[
+    "link",
+    "x",
+    "y",
+    "crop",
+    "color",
+    "stroke_width",
+    "dash",
+    "fill",
+    "fill_style",
+    "sloppiness",
+    "chart_type",
+    "labels",
+    "values",
+    "roundness",
+    "closed",
+    "curve_type",
+    "start_arrow",
+    "end_arrow",
+    "text",
+    "font_size",
+    "background",
+    "font_family",
+    "align_h",
+    "align_v",
+    "opacity",
+    "grayscale",
+    "label",
+    "start_binding",
+    "end_binding",
+];
+
 pub(super) fn specs() -> Vec<OpSpec> {
-    vec![
-        add_shape_op(),
-        add_text_op(),
-        add_item_op(),
-        add_mermaid_op(),
-        add_chart_op(),
-        add_image_op(),
-        add_line_op(),
-        add_polygon_op(),
-        add_elbow_op(),
-        add_freedraw_op(),
-    ]
+    vec![add_op(), add_raw_op()]
 }
 
-/// C2：把共享字段的 JSON Schema 直接 clone 自 `props::field_specs()`，与 `update` 同源。
-fn shared_schema(mut schema: Value, fields: &[&str], color_alias_of_stroke: bool) -> Value {
-    let obj = schema
-        .get_mut("properties")
-        .and_then(Value::as_object_mut)
-        .expect("create schema properties object");
-    for &name in fields {
-        let spec = props::field_specs()
-            .iter()
-            .find(|s| s.name == name)
-            .expect("C2 field present in props::field_specs");
-        let mut field_schema = spec.schema.clone();
-        if color_alias_of_stroke && name == "color" {
-            if let Some(desc) = field_schema
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-            {
-                field_schema["description"] = Value::String(format!(
-                    "{desc} Here it aliases 'stroke' on creation (pass only one of 'stroke' and 'color')."
-                ));
-            }
+fn add_op() -> OpSpec {
+    OpSpec {
+        name: "add",
+        description: "Create an item; 'kind' selects the type and which fields apply. \
+Kinds: shape (shape + w + h, optional x/y, fill, roundness on rectangle); \
+text (text, optional x/y, font_size, background, font_family, align_h/v); \
+line (points >=2; closed needs >=3 and allows fill; optional curve_type, start_arrow, end_arrow); \
+polygon (points >=3; optional curve_type, fill); \
+elbow (points exactly 2; end_arrow defaults to arrow; optional roundness); \
+freedraw (points >=2; optional pressures); \
+chart (data TSV/CSV or labels+values; optional chart_type, x/y); \
+image (path; optional x/y, w/h); \
+mermaid (mermaid DSL; optional x/y). \
+Shared fields apply per kind: color, stroke_width, fill, dash, fill_style, sloppiness, link, \
+label, start_binding, end_binding. Fields not applicable to the chosen kind are rejected. \
+One undo step. Returns the new item id (image also sizes; chart points; mermaid ids).",
+        input_schema: add_schema(),
+        read_only: false,
+        destructive: false,
+        execute: |host, req| add_run(host, req).map_err(RpcError::from),
+    }
+}
+
+/// `add` 的平铺 union schema：kind 专属字段 + 共享字段各声明一次。
+fn add_schema() -> Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "kind".to_string(),
+        json!({
+            "type": "string",
+            "enum": CREATE_KINDS.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            "description": "Item kind to create; selects which other fields apply"
+        }),
+    );
+    properties.insert(
+        "shape".to_string(),
+        json!({
+            "type": "string",
+            "enum": ["rectangle", "ellipse", "diamond"],
+            "description": "Shape kind (kind=shape)"
+        }),
+    );
+    properties.insert(
+        "w".to_string(),
+        json!({
+            "type": "number",
+            "description": "Width in canvas px: required >0 for shape; optional for image (default original; giving only one of w/h keeps aspect)"
+        }),
+    );
+    properties.insert(
+        "h".to_string(),
+        json!({
+            "type": "number",
+            "description": "Height in canvas px: required >0 for shape; same rule as w for image"
+        }),
+    );
+    properties.insert(
+        "points".to_string(),
+        json!({
+            "type": "array",
+            "items": {
+                "type": "array",
+                "items": {"type": "number"},
+                "minItems": 2,
+                "maxItems": 2
+            },
+            "minItems": 2,
+            "description": "Canvas [x, y] points: line >=2 (closed needs >=3), polygon >=3, elbow exactly 2, freedraw >=2"
+        }),
+    );
+    properties.insert(
+        "pressures".to_string(),
+        json!({
+            "type": "array",
+            "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+            "description": "Freedraw per-point width multiplier in (0, 1], same length as points; omitted = all 1.0"
+        }),
+    );
+    properties.insert(
+        "data".to_string(),
+        json!({
+            "type": "string",
+            "description": "Chart two-column TSV/CSV text: label<TAB>value per line (alternative to labels+values)"
+        }),
+    );
+    properties.insert(
+        "path".to_string(),
+        json!({
+            "type": "string",
+            "description": "Image file path (absolute; png/jpg/gif/webp/bmp)"
+        }),
+    );
+    properties.insert(
+        "mermaid".to_string(),
+        json!({
+            "type": "string",
+            "description": "Mermaid flowchart DSL (flowchart/graph): TD/TB/BT/LR/RL; node shapes [] () {} (( )) approximated as rectangle/ellipse/diamond; edges --> --- -.-> -.- ==> === <--> with labels via -->|text| or -- text -->; & branching; <br>; no subgraph/style/classDef. e.g. \"flowchart TD\\n a[Start] -->|yes| b{Check?}\""
+        }),
+    );
+    for spec in props::field_specs() {
+        if ADD_SHARED_FIELDS.contains(&spec.name) {
+            properties.insert(spec.name.to_string(), spec.schema.clone());
         }
-        obj.insert(name.to_string(), field_schema);
     }
-    schema
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind"],
+        "properties": Value::Object(properties),
+    })
 }
 
-fn has_non_null(req: &Value, key: &str) -> bool {
-    req.get(key).is_some_and(|v| !v.is_null())
+fn add_raw_op() -> OpSpec {
+    OpSpec {
+        name: "add_raw",
+        description: "Escape hatch: create an arbitrary item from a raw ItemKind JSON object \
+(same shape as stored inside .prz files; the only way to create a Frame). \
+Prefer add(kind=...) when it fits.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "item": {
+                    "type": "object",
+                    "description": "ItemKind JSON, e.g. {\"Frame\": {\"base_size\": [800.0, 600.0], \"number\": 1}}"
+                },
+                "x": {"type": "number", "description": "Top-left x, default 0"},
+                "y": {"type": "number", "description": "Top-left y, default 0"}
+            },
+            "required": ["item"]
+        }),
+        read_only: false,
+        destructive: false,
+        execute: |host, req| add_raw_run(host, req).map_err(RpcError::from),
+    }
 }
 
-/// 创建参数 `stroke` 与 `update` 对齐字段 `color` 同指描边色，同时非 null 给出视为冲突。
-fn check_stroke_color_conflict(req: &Value) -> Result<(), String> {
-    if has_non_null(req, "stroke") && has_non_null(req, "color") {
-        return Err("fields 'stroke' and 'color' are aliases here; pass only one".to_string());
+/// 拒绝与所选 kind 无关的字段（含旧别名），错误从简且确定性排序。
+fn check_kind_fields(kind: CreateKind, req: &Value) -> Result<(), String> {
+    let Some(obj) = req.as_object() else {
+        return Ok(());
+    };
+    let allowed = kind.allowed_fields();
+    let mut unknown: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !matches!(*k, "cmd" | "req_id" | "kind") && !allowed.contains(k))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    unknown.sort_unstable();
+    let msgs: Vec<String> = unknown
+        .iter()
+        .map(|field| {
+            let hint = match *field {
+                "stroke" => " (use 'color' instead)",
+                "width" => " (use 'w' instead)",
+                "height" => " (use 'h' instead)",
+                _ => "",
+            };
+            format!(
+                "field '{field}' is not supported for kind '{}'{hint}",
+                kind.name()
+            )
+        })
+        .collect();
+    Err(msgs.join("; "))
+}
+
+/// `add` 的唯一入口：解析 `kind` → 校验字段集合 → 路由到各类型创建执行器。
+fn add_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+    let kind = req_enum(req, "kind", CREATE_KINDS)?;
+    check_kind_fields(kind, req)?;
+    match kind {
+        CreateKind::Shape => add_shape_run(host, req),
+        CreateKind::Text => add_text_run(host, req),
+        CreateKind::Chart => add_chart_run(host, req),
+        CreateKind::Image => add_image_run(host, req),
+        CreateKind::Line => add_line_run(host, req),
+        CreateKind::Polygon => add_polygon_run(host, req),
+        CreateKind::Elbow => add_elbow_run(host, req),
+        CreateKind::Freedraw => add_freedraw_run(host, req),
+        CreateKind::Mermaid => add_mermaid_run(host, req),
+    }
 }
 
 /// C2 核心：把白名单内出现的字段交给 `PropPatch::parse` + `props::plan` 在临时 `Scene`
@@ -147,423 +469,32 @@ fn apply_update_fields(
     Ok(final_item)
 }
 
-fn add_shape_op() -> OpSpec {
-    OpSpec {
-        name: "add_shape",
-        description: "Create a basic shape (rectangle / ellipse / diamond) at (x, y) with \
-size w×h. Aliases: 'rect' = rectangle, 'circle' = ellipse, 'width'/'height' = 'w'/'h'. \
-Also takes the update-aligned fields in the schema. Returns the new item id.",
-        input_schema: shared_schema(
-            json!({
-                "type": "object",
-                "properties": {
-                    "shape": {
-                        "type": "string",
-                        "enum": ["rectangle", "rect", "ellipse", "circle", "diamond"],
-                        "description": "Shape kind ('rect' = rectangle, 'circle' = ellipse)"
-                    },
-                    "x": {"type": "number", "description": "Top-left x, default 0"},
-                    "y": {"type": "number", "description": "Top-left y, default 0"},
-                    "w": {"type": "number", "description": "Width (alternative: 'width')"},
-                    "h": {"type": "number", "description": "Height (alternative: 'height')"},
-                    "width": {"type": "number", "description": "Alias of 'w'"},
-                    "height": {"type": "number", "description": "Alias of 'h'"},
-                    "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
-                    "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
-                    "fill": {"type": "string", "description": "Fill color; omit for no fill"}
-                },
-                "required": ["shape"],
-                "anyOf": [
-                    {"required": ["w", "h"]},
-                    {"required": ["w", "height"]},
-                    {"required": ["width", "h"]},
-                    {"required": ["width", "height"]}
-                ]
-            }),
-            SHAPE_UPDATE_FIELDS,
-            true,
-        ),
-        read_only: false,
-        destructive: false,
-        execute: |host, req| add_shape_run(host, req).map_err(RpcError::from),
-    }
-}
-
-fn add_text_op() -> OpSpec {
-    OpSpec {
-        name: "add_text",
-        description: "Create a free text item at (x, y). Also takes the update-aligned fields \
-in the schema. Returns the new item id.",
-        input_schema: shared_schema(
-            json!({
-                "type": "object",
-                "properties": {
-                    "text": {"type": "string", "description": "Text content"},
-                    "x": {"type": "number", "description": "Top-left x, default 0"},
-                    "y": {"type": "number", "description": "Top-left y, default 0"},
-                    "font_size": {"type": "number", "description": "Font size, default 20"},
-                    "color": {"type": "string", "description": "Color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"}
-                },
-                "required": ["text"]
-            }),
-            TEXT_UPDATE_FIELDS,
-            false,
-        ),
-        read_only: false,
-        destructive: false,
-        execute: |host, req| add_text_run(host, req).map_err(RpcError::from),
-    }
-}
-
-fn add_item_op() -> OpSpec {
-    OpSpec {
-        name: "add_item",
-        description: "Escape hatch: create an arbitrary item from a raw ItemKind JSON object \
-(same shape as stored inside .prz files). Prefer add_shape / add_text / add_mermaid \
-/ add_chart / add_line / add_polygon / add_elbow / add_freedraw when they fit.",
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "kind": {
-                    "type": "object",
-                    "description": "ItemKind JSON, e.g. {\"Frame\": {\"base_size\": [800.0, 600.0], \"number\": 1}}"
-                },
-                "x": {"type": "number", "description": "Top-left x, default 0"},
-                "y": {"type": "number", "description": "Top-left y, default 0"}
-            },
-            "required": ["kind"]
-        }),
-        read_only: false,
-        destructive: false,
-        execute: |host, req| add_item_run(host, req).map_err(RpcError::from),
-    }
-}
-
-fn add_mermaid_op() -> OpSpec {
-    OpSpec {
-        name: "add_mermaid",
-        description: "Create a flowchart on the canvas from a mermaid `flowchart`/`graph` DSL \
-snippet. Supported: TD/TB/BT/LR/RL direction, node shapes [] () {} (( )) etc. \
-(approximated as rectangle/ellipse/diamond), edges --> --- -.-> -.- ==> === <--> \
-with labels (`-->|text|` or `-- text -->`), `&` branching, `<br>` line breaks. \
-NOT supported: subgraph/style/classDef and non-flowchart diagram kinds. Nodes get \
-an auto layered layout with orthogonal elbow connectors; the whole batch is one \
-undo step. Anchor (x, y) is the top-left of the generated bounding box.",
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "mermaid": {
-                    "type": "string",
-                    "description": "Mermaid flowchart DSL, e.g. \"flowchart TD\\n a[Start] -->|yes| b{Check?}\""
-                },
-                "x": {"type": "number", "description": "Anchor top-left x, default 0"},
-                "y": {"type": "number", "description": "Anchor top-left y, default 0"},
-                "stroke": {"type": "string", "description": "Stroke/label color for all generated nodes and edges, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
-                "stroke_width": {"type": "number", "description": "Stroke width in canvas px; omitted = app default"}
-            },
-            "required": ["mermaid"]
-        }),
-        read_only: false,
-        destructive: false,
-        execute: |host, req| add_mermaid_run(host, req).map_err(RpcError::from),
-    }
-}
-
-fn add_chart_op() -> OpSpec {
-    OpSpec {
-        name: "add_chart",
-        description: "Create a single-series bar or line chart from two-column data: either \
-'data' (TSV/CSV text, label<TAB>value per line) or 'labels' + 'values' arrays. Top-left \
-corner at (x, y). Also takes the update-aligned fields in the schema.",
-        input_schema: shared_schema(
-            json!({
-                "type": "object",
-                "properties": {
-                    "data": {
-                        "type": "string",
-                        "description": "Two-column TSV/CSV text: label<TAB>value per line"
-                    },
-                    "labels": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Category labels (alternative to 'data')"
-                    },
-                    "values": {
-                        "type": "array",
-                        "items": {"type": "number"},
-                        "description": "Numeric values, same length as 'labels'"
-                    },
-                    "chart_type": {
-                        "type": "string",
-                        "enum": ["bar", "line"],
-                        "description": "Chart kind, default bar"
-                    },
-                    "x": {"type": "number", "description": "Top-left x, default 0"},
-                    "y": {"type": "number", "description": "Top-left y, default 0"}
-                }
-            }),
-            CHART_UPDATE_FIELDS,
-            false,
-        ),
-        read_only: false,
-        destructive: false,
-        execute: |host, req| add_chart_run(host, req).map_err(RpcError::from),
-    }
-}
-
-fn add_image_op() -> OpSpec {
-    OpSpec {
-        name: "add_image",
-        description: "Import an image file from disk as a picture item. Decodes the file \
-(absolute path), registers the asset so save embeds it into the .prz. Also takes the \
-update-aligned fields in the schema. Returns the new item id and sizes (original \
-width/height, displayed w/h).",
-        input_schema: shared_schema(
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Absolute image file path (png/jpg/gif/webp/bmp)"
-                    },
-                    "x": {"type": "number", "description": "Top-left x, default 0"},
-                    "y": {"type": "number", "description": "Top-left y, default 0"},
-                    "w": {"type": "number", "description": "Display width in canvas px; default = original; giving only one of w/h keeps the aspect ratio"},
-                    "h": {"type": "number", "description": "Display height in canvas px; same default/aspect rule as w"}
-                },
-                "required": ["path"]
-            }),
-            IMAGE_UPDATE_FIELDS,
-            false,
-        ),
-        read_only: false,
-        destructive: false,
-        execute: |host, req| add_image_run(host, req).map_err(RpcError::from),
-    }
-}
-
-fn add_line_op() -> OpSpec {
-    OpSpec {
-        name: "add_line",
-        description: "Create a polyline (straight or curved) from points in canvas coordinates. \
-closed:true makes a closed shape (needs >= 3 points, can take a fill); arrowheads optional \
-at either end. Points are normalized to the item's bounding box. Also takes the \
-update-aligned fields in the schema. Returns the new item id.",
-        input_schema: shared_schema(
-            json!({
-                "type": "object",
-                "properties": {
-                    "points": {
-                        "type": "array",
-                        "items": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "minItems": 2,
-                            "maxItems": 2
-                        },
-                        "minItems": 2,
-                        "description": "Polyline vertices as [x, y] canvas coordinates, at least 2"
-                    },
-                    "closed": {"type": "boolean", "description": "Close the path; requires >= 3 points, default false"},
-                    "curve_type": {
-                        "type": "string",
-                        "enum": ["straight", "curved"],
-                        "description": "Line interpolation, default straight"
-                    },
-                    "start_arrow": {
-                        "anyOf": [
-                            {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
-                            {"type": "null"}
-                        ],
-                        "description": "Arrowhead at the first point; null/omitted = none"
-                    },
-                    "end_arrow": {
-                        "anyOf": [
-                            {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
-                            {"type": "null"}
-                        ],
-                        "description": "Arrowhead at the last point; null/omitted = none"
-                    },
-                    "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
-                    "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
-                    "fill": {"type": "string", "description": "Fill color for a closed line (closed: true only); omit for no fill"}
-                },
-                "required": ["points"]
-            }),
-            LINE_UPDATE_FIELDS,
-            true,
-        ),
-        read_only: false,
-        destructive: false,
-        execute: |host, req| add_line_run(host, req).map_err(RpcError::from),
-    }
-}
-
-fn add_polygon_op() -> OpSpec {
-    OpSpec {
-        name: "add_polygon",
-        description: "Create a closed polygon from points in canvas coordinates (at least 3, \
-e.g. a triangle or pentagon). Optional curved sides (curve_type) and fill. Points are \
-normalized to the item's bounding box. Also takes the update-aligned fields in the schema. \
-Returns the new item id.",
-        input_schema: shared_schema(
-            json!({
-                "type": "object",
-                "properties": {
-                    "points": {
-                        "type": "array",
-                        "items": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "minItems": 2,
-                            "maxItems": 2
-                        },
-                        "minItems": 3,
-                        "description": "Polygon vertices as [x, y] canvas coordinates, at least 3"
-                    },
-                    "curve_type": {
-                        "type": "string",
-                        "enum": ["straight", "curved"],
-                        "description": "Edge interpolation, default straight"
-                    },
-                    "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
-                    "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
-                    "fill": {"type": "string", "description": "Fill color; omit for no fill"}
-                },
-                "required": ["points"]
-            }),
-            POLYGON_UPDATE_FIELDS,
-            true,
-        ),
-        read_only: false,
-        destructive: false,
-        execute: |host, req| add_polygon_run(host, req).map_err(RpcError::from),
-    }
-}
-
-fn add_elbow_op() -> OpSpec {
-    OpSpec {
-        name: "add_elbow",
-        description: "Create an orthogonal (elbow) connector between two canvas points; \
-routing is derived from the endpoints. An arrowhead at the end is on by default (end_arrow: \
-null removes it; start_arrow optional); roundness rounds corners (0..1). Also takes the \
-update-aligned fields in the schema. Returns the new item id.",
-        input_schema: shared_schema(
-            json!({
-                "type": "object",
-                "properties": {
-                    "points": {
-                        "type": "array",
-                        "items": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "minItems": 2,
-                            "maxItems": 2
-                        },
-                        "minItems": 2,
-                        "maxItems": 2,
-                        "description": "Exactly two endpoints as [x, y] canvas coordinates"
-                    },
-                    "start_arrow": {
-                        "anyOf": [
-                            {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
-                            {"type": "null"}
-                        ],
-                        "description": "Arrowhead at the first endpoint; null/omitted = none"
-                    },
-                    "end_arrow": {
-                        "anyOf": [
-                            {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
-                            {"type": "null"}
-                        ],
-                        "description": "Arrowhead at the second endpoint; default arrow, null removes it"
-                    },
-                    "stroke": {"type": "string", "description": "Stroke color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"},
-                    "stroke_width": {"type": "number", "description": "Stroke width in canvas px"},
-                    "roundness": {
-                        "type": "number",
-                        "minimum": 0,
-                        "maximum": 1,
-                        "description": "Corner roundness ratio, default 0 (right angles)"
-                    }
-                },
-                "required": ["points"]
-            }),
-            ELBOW_UPDATE_FIELDS,
-            true,
-        ),
-        read_only: false,
-        destructive: false,
-        execute: |host, req| add_elbow_run(host, req).map_err(RpcError::from),
-    }
-}
-
-fn add_freedraw_op() -> OpSpec {
-    OpSpec {
-        name: "add_freedraw",
-        description: "Create a freehand ink stroke from explicit canvas points (at least 2). \
-Optional per-point pressures in (0, 1] (default 1.0 = uniform width); stroke_width is the \
-base pen width in canvas px (default 4); color is the ink color. Points are stored as given \
-(no smoothing). Returns the new item id.",
-        input_schema: shared_schema(
-            json!({
-                "type": "object",
-                "properties": {
-                    "points": {
-                        "type": "array",
-                        "items": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "minItems": 2,
-                            "maxItems": 2
-                        },
-                        "minItems": 2,
-                        "description": "Centerline points as [x, y] canvas coordinates, at least 2"
-                    },
-                    "pressures": {
-                        "type": "array",
-                        "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
-                        "description": "Per-point relative width multiplier in (0, 1], same length as points; omitted = all 1.0"
-                    },
-                    "stroke_width": {"type": "number", "description": "Base pen width in canvas px, default 4"},
-                    "color": {"type": "string", "description": "Ink color, \"#rrggbb\" or [r,g,b,a]; omitted = app theme default"}
-                },
-                "required": ["points"]
-            }),
-            FREEDRAW_UPDATE_FIELDS,
-            false,
-        ),
-        read_only: false,
-        destructive: false,
-        execute: |host, req| add_freedraw_run(host, req).map_err(RpcError::from),
-    }
-}
-
 // ─────────────────────────── 迁移的旧创建命令 ───────────────────────────
 
 fn add_shape_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
-    check_stroke_color_conflict(req)?;
     let shape = match req_str(req, "shape")?.to_ascii_lowercase().as_str() {
-        "rectangle" | "rect" => ShapeType::Rectangle,
-        "ellipse" | "circle" => ShapeType::Ellipse,
+        "rectangle" => ShapeType::Rectangle,
+        "ellipse" => ShapeType::Ellipse,
         "diamond" => ShapeType::Diamond,
         other => {
             return Err(format!(
-                "unknown shape '{other}' (supported: rectangle/rect, ellipse/circle, diamond)"
+                "unknown shape '{other}' (supported: rectangle, ellipse, diamond)"
             ))
         }
     };
     let x = opt_f32(req, "x", 0.0)?;
     let y = opt_f32(req, "y", 0.0)?;
-    let w = req_f32(req, "w").or_else(|_| req_f32(req, "width"))?;
-    let h = req_f32(req, "h").or_else(|_| req_f32(req, "height"))?;
+    let w = req_f32(req, "w")?;
+    let h = req_f32(req, "h")?;
     if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
         return Err("w/h must be positive finite numbers".to_string());
     }
 
     let mut stroke = StrokeStyle::default();
-    if let Some(v) = req.get("stroke") {
-        stroke.color = props::parse_color(v)?;
+    if let Some(v) = req.get("color") {
+        if !v.is_null() {
+            stroke.color = props::parse_color(v)?;
+        }
     }
     let stroke_width = opt_f32(req, "stroke_width", stroke.width)?;
     if stroke_width > 0.0 && stroke_width.is_finite() {
@@ -614,12 +545,12 @@ fn add_text_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
     Ok(json!({ "id": id.to_string() }))
 }
 
-/// 通用转义舱：直接传 `kind`（ItemKind 的 JSON 形态，与 `.prz` 内 kind blob 同源）
+/// 通用转义舱：直接传 `item`（ItemKind 的 JSON 形态，与 `.prz` 内 kind blob 同源）
 /// 创建任意类型元素，可选 `x`/`y` 指定位置。
-fn add_item_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
+fn add_raw_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
     let kind_value = req
-        .get("kind")
-        .ok_or("missing 'kind' object (ItemKind JSON, same shape as in .prz files)")?
+        .get("item")
+        .ok_or("missing 'item' object (ItemKind JSON, same shape as in .prz files)")?
         .clone();
     let kind: ItemKind =
         serde_json::from_value(kind_value).map_err(|e| format!("invalid ItemKind: {e}"))?;
@@ -653,7 +584,7 @@ fn add_mermaid_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String>
     let x = opt_f32(req, "x", 0.0)?;
     let y = opt_f32(req, "y", 0.0)?;
     let mut stroke = StrokeStyle::default();
-    if let Some(v) = req.get("stroke") {
+    if let Some(v) = req.get("color") {
         if !v.is_null() {
             stroke.color = props::parse_color(v)?;
         }
@@ -880,10 +811,10 @@ fn parse_optional_color(req: &Value, key: &str) -> Result<Option<[u8; 4]>, Strin
     }
 }
 
-/// 描边样式：`stroke` 颜色 + `stroke_width`（>0 有限数，默认 4.0）。
+/// 描边样式：`color` + `stroke_width`（>0 有限数，默认 4.0）。
 fn parse_stroke(req: &Value) -> Result<StrokeStyle, String> {
     let mut stroke = StrokeStyle::default();
-    if let Some(v) = req.get("stroke") {
+    if let Some(v) = req.get("color") {
         if !v.is_null() {
             stroke.color = props::parse_color(v)?;
         }
@@ -940,7 +871,6 @@ fn parse_roundness(req: &Value) -> Result<f32, String> {
 }
 
 fn add_line_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
-    check_stroke_color_conflict(req)?;
     let points = parse_points(req)?;
     if points.len() < 2 {
         return Err(format!(
@@ -1002,7 +932,6 @@ fn add_line_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
 }
 
 fn add_polygon_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
-    check_stroke_color_conflict(req)?;
     let points = parse_points(req)?;
     if points.len() < 3 {
         return Err(format!(
@@ -1048,11 +977,10 @@ fn add_polygon_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String>
 }
 
 fn add_elbow_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
-    check_stroke_color_conflict(req)?;
     let points = parse_points(req)?;
     if points.len() != 2 {
         return Err(format!(
-            "add_elbow requires exactly 2 points (got {})",
+            "'elbow' needs exactly 2 points (got {})",
             points.len()
         ));
     }

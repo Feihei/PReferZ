@@ -145,7 +145,7 @@ mod tests {
         // 加一个矩形
         let r = handle(
             &mut doc,
-            json!({"cmd": "add_shape", "shape": "rect", "x": 10.0, "y": 20.0, "w": 100.0, "h": 50.0}),
+            json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "x": 10.0, "y": 20.0, "w": 100.0, "h": 50.0}),
         );
         assert!(r["ok"].as_bool().unwrap(), "{r}");
         let id = r["id"].as_str().unwrap().to_string();
@@ -197,7 +197,7 @@ mod tests {
         // 文字
         let r = handle(
             &mut doc,
-            json!({"cmd": "add_text", "text": "hello", "x": 1.0, "y": 2.0}),
+            json!({"cmd": "add", "kind": "text", "text": "hello", "x": 1.0, "y": 2.0}),
         );
         assert!(r["ok"].as_bool().unwrap(), "{r}");
         assert_eq!(handle(&mut doc, json!({"cmd": "stats"}))["items"], 2);
@@ -218,36 +218,43 @@ mod tests {
     }
 
     #[test]
-    fn add_shape_accepts_documented_aliases_and_canonical_names() {
+    fn add_shape_accepts_canonical_names_and_rejects_old_aliases() {
         for (input, expected) in [
             ("rectangle", "Rectangle"),
-            ("rect", "Rectangle"),
             ("ellipse", "Ellipse"),
-            ("circle", "Ellipse"),
             ("diamond", "Diamond"),
         ] {
             let mut doc = TestDoc::new();
             let r = handle(
                 &mut doc,
-                json!({"cmd": "add_shape", "shape": input, "w": 10.0, "h": 5.0}),
+                json!({"cmd": "add", "kind": "shape", "shape": input, "w": 10.0, "h": 5.0}),
             );
             assert_eq!(r["ok"], true, "{input}: {r}");
             let listed = handle(&mut doc, json!({"cmd": "list"}));
             assert_eq!(listed["items"][0]["shape"], expected, "{input}: {listed}");
         }
-        // 四种 w/width × h/height 别名组合都应成功
-        for (kw, kh) in [
-            ("w", "h"),
-            ("w", "height"),
-            ("width", "h"),
-            ("width", "height"),
+        // 旧别名（shape 值 rect/circle、字段 width/height/stroke）已移除
+        for (req, needle) in [
+            (
+                json!({"cmd": "add", "kind": "shape", "shape": "rect", "w": 10.0, "h": 5.0}),
+                "unknown shape 'rect'",
+            ),
+            (
+                json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "width": 10.0, "height": 5.0}),
+                "not supported for kind 'shape'",
+            ),
+            (
+                json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "w": 10.0, "h": 5.0, "stroke": "#f00"}),
+                "use 'color' instead",
+            ),
         ] {
             let mut doc = TestDoc::new();
-            let mut req = json!({"cmd": "add_shape", "shape": "rectangle"});
-            req[kw] = json!(10.0);
-            req[kh] = json!(5.0);
             let r = handle(&mut doc, req);
-            assert_eq!(r["ok"], true, "{kw}/{kh}: {r}");
+            assert_eq!(r["ok"], false, "{r}");
+            assert!(
+                r["error"].as_str().unwrap_or_default().contains(needle),
+                "expected '{needle}' in {r}"
+            );
         }
     }
 
@@ -307,7 +314,7 @@ mod tests {
         let mut doc = TestDoc::new();
         let r = handle(
             &mut doc,
-            json!({"cmd": "add_mermaid", "mermaid": "flowchart TD\n a[开始] -->|是| b{判断}"}),
+            json!({"cmd": "add", "kind": "mermaid", "mermaid": "flowchart TD\n a[开始] -->|是| b{判断}"}),
         );
         assert!(r["ok"].as_bool().unwrap(), "{r}");
         assert_eq!(r["nodes"], 2);
@@ -318,7 +325,7 @@ mod tests {
         // 坏语法报错不 panic
         let r = handle(
             &mut doc,
-            json!({"cmd": "add_mermaid", "mermaid": "subgraph x"}),
+            json!({"cmd": "add", "kind": "mermaid", "mermaid": "subgraph x"}),
         );
         assert!(!r["ok"].as_bool().unwrap());
         // 一条 undo 撤掉整批
@@ -329,14 +336,14 @@ mod tests {
     }
 
     #[test]
-    fn add_mermaid_accepts_explicit_stroke() {
+    fn add_mermaid_accepts_explicit_color() {
         let mut doc = TestDoc::new();
         let r = handle(
             &mut doc,
-            json!({"cmd": "add_mermaid", "mermaid": "flowchart TD\n a --> b", "stroke": [10, 20, 30, 255], "stroke_width": 5.0}),
+            json!({"cmd": "add", "kind": "mermaid", "mermaid": "flowchart TD\n a --> b", "color": [10, 20, 30, 255], "stroke_width": 5.0}),
         );
         assert!(r["ok"].as_bool().unwrap(), "{r}");
-        // 全批元素的描边色 / 标签文字色都取显式 stroke（full list 反序列化回
+        // 全批元素的描边色 / 标签文字色都取显式 color（full list 反序列化回
         // Item 后按类型断言，避开 full JSON 的 kind 枚举形态差异）。
         let list = handle(&mut doc, json!({"cmd": "list", "full": true}));
         for v in list["items"].as_array().unwrap() {
@@ -354,7 +361,7 @@ mod tests {
         // 坏的 stroke_width 报结构化错误
         assert!(!handle(
             &mut doc,
-            json!({"cmd": "add_mermaid", "mermaid": "flowchart TD\n a --> b", "stroke_width": -1})
+            json!({"cmd": "add", "kind": "mermaid", "mermaid": "flowchart TD\n a --> b", "stroke_width": -1})
         )["ok"]
             .as_bool()
             .unwrap());
@@ -366,31 +373,32 @@ mod tests {
         // TSV 文本（与 GUI 剪贴板同源解析器）
         let r = handle(
             &mut doc,
-            json!({"cmd": "add_chart", "data": "一月\t10\n二月\t20", "chart_type": "line"}),
+            json!({"cmd": "add", "kind": "chart", "data": "一月\t10\n二月\t20", "chart_type": "line"}),
         );
         assert!(r["ok"].as_bool().unwrap(), "{r}");
         assert_eq!(r["points"], 2);
         // labels/values 数组
         let r = handle(
             &mut doc,
-            json!({"cmd": "add_chart", "labels": ["a", "b"], "values": [1, 2]}),
+            json!({"cmd": "add", "kind": "chart", "labels": ["a", "b"], "values": [1, 2]}),
         );
         assert!(r["ok"].as_bool().unwrap(), "{r}");
         // 长度不一致 / 坏数据 / 未知类型报错
         assert!(!handle(
             &mut doc,
-            json!({"cmd": "add_chart", "labels": ["a"], "values": [1, 2]})
+            json!({"cmd": "add", "kind": "chart", "labels": ["a"], "values": [1, 2]})
         )["ok"]
             .as_bool()
             .unwrap());
-        assert!(
-            !handle(&mut doc, json!({"cmd": "add_chart", "data": "not numbers"}))["ok"]
-                .as_bool()
-                .unwrap()
-        );
         assert!(!handle(
             &mut doc,
-            json!({"cmd": "add_chart", "labels": ["a"], "values": [1], "chart_type": "pie"})
+            json!({"cmd": "add", "kind": "chart", "data": "not numbers"})
+        )["ok"]
+            .as_bool()
+            .unwrap());
+        assert!(!handle(
+            &mut doc,
+            json!({"cmd": "add", "kind": "chart", "labels": ["a"], "values": [1], "chart_type": "pie"})
         )["ok"]
             .as_bool()
             .unwrap());
@@ -410,7 +418,7 @@ mod tests {
         });
         let r = handle(
             &mut doc,
-            json!({"cmd": "add_item", "kind": kind, "x": 0.0, "y": 0.0}),
+            json!({"cmd": "add_raw", "item": kind, "x": 0.0, "y": 0.0}),
         );
         assert!(r["ok"].as_bool().unwrap(), "{r}");
         let list = handle(&mut doc, json!({"cmd": "list"}));
@@ -435,7 +443,7 @@ mod tests {
         // 缺省尺寸 = 原始尺寸
         let r = handle(
             &mut doc,
-            json!({"cmd": "add_image", "path": "C:/pics/a.png", "x": 10.0, "y": 20.0}),
+            json!({"cmd": "add", "kind": "image", "path": "C:/pics/a.png", "x": 10.0, "y": 20.0}),
         );
         assert!(r["ok"].as_bool().unwrap(), "{r}");
         assert_eq!(r["width"], 200);
@@ -480,7 +488,7 @@ mod tests {
         // 只给 w：h 按宽高比推（100 → 50）
         let r = handle(
             &mut doc,
-            json!({"cmd": "add_image", "path": "a.png", "w": 100.0}),
+            json!({"cmd": "add", "kind": "image", "path": "a.png", "w": 100.0}),
         );
         assert!(r["ok"].as_bool().unwrap(), "{r}");
         assert_eq!(r["w"], 100.0);
@@ -489,7 +497,7 @@ mod tests {
         // 只给 h：w 按宽高比推（60 → 120）
         let r = handle(
             &mut doc,
-            json!({"cmd": "add_image", "path": "a.png", "h": 60.0}),
+            json!({"cmd": "add", "kind": "image", "path": "a.png", "h": 60.0}),
         );
         assert!(r["ok"].as_bool().unwrap(), "{r}");
         assert_eq!(r["w"], 120.0);
@@ -498,7 +506,7 @@ mod tests {
         // 非法尺寸 → 结构化报错
         let r = handle(
             &mut doc,
-            json!({"cmd": "add_image", "path": "a.png", "w": 0.0}),
+            json!({"cmd": "add", "kind": "image", "path": "a.png", "w": 0.0}),
         );
         assert_eq!(r["ok"], false, "{r}");
     }
@@ -506,7 +514,10 @@ mod tests {
     #[test]
     fn add_image_without_asset_is_structured_error() {
         let mut doc = TestDoc::new();
-        let r = handle(&mut doc, json!({"cmd": "add_image", "path": "missing.png"}));
+        let r = handle(
+            &mut doc,
+            json!({"cmd": "add", "kind": "image", "path": "missing.png"}),
+        );
         assert_eq!(r["ok"], false);
         assert!(r["error"].as_str().unwrap().contains("load_image"));
     }
@@ -521,7 +532,7 @@ mod tests {
         {
             let r = handle(
                 &mut doc,
-                json!({"cmd": "add_shape", "shape": "rect", "x": x, "y": y,
+                json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "x": x, "y": y,
                        "w": 100.0 + i as f64, "h": 50.0}),
             );
             ids.push(r["id"].as_str().unwrap().to_string());
@@ -576,7 +587,7 @@ mod tests {
         for (x, y) in [(500.0, 300.0), (100.0, 900.0)] {
             handle(
                 &mut doc,
-                json!({"cmd": "add_shape", "shape": "rect", "x": x, "y": y,
+                json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "x": x, "y": y,
                        "w": 100.0, "h": 50.0}),
             );
         }
@@ -611,7 +622,7 @@ mod tests {
         // 未知 mode
         let r = handle(
             &mut doc,
-            json!({"cmd": "add_shape", "shape": "rect", "w": 10.0, "h": 10.0}),
+            json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "w": 10.0, "h": 10.0}),
         );
         let _ = r;
         let r = handle(&mut doc, json!({"cmd": "arrange", "mode": "spiral"}));

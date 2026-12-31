@@ -132,14 +132,13 @@ fn legacy_stack_full_session() {
         "preferz"
     );
 
-    // 3) tools/list：34 个工具 + 缓存元数据
+    // 3) tools/list：26 个工具 + 缓存元数据
     p.send(&rpc(3, "tools/list", json!({})));
     let resp = p.read();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 34);
-    assert!(tools.iter().any(|t| t["name"] == "add_mermaid"));
-    assert!(tools.iter().any(|t| t["name"] == "add_chart"));
-    assert!(tools.iter().any(|t| t["name"] == "add_image"));
+    assert_eq!(tools.len(), 26);
+    assert!(tools.iter().any(|t| t["name"] == "add"));
+    assert!(tools.iter().any(|t| t["name"] == "add_raw"));
     assert!(tools.iter().any(|t| t["name"] == "arrange"));
     for op in [
         "rotate",
@@ -149,10 +148,6 @@ fn legacy_stack_full_session() {
         "frame_preset",
         "frame_renumber",
         "move",
-        "add_line",
-        "add_polygon",
-        "add_elbow",
-        "add_freedraw",
         "export",
         "viewport",
         "present",
@@ -167,11 +162,11 @@ fn legacy_stack_full_session() {
     assert!(tools.iter().any(|t| t["name"] == "screenshot"));
     assert!(tools.iter().any(|t| t["name"] == "update"));
 
-    // 4) tools/call add_shape → 成功 result
+    // 4) tools/call add(kind=shape) → 成功 result
     p.send(&rpc(
         4,
         "tools/call",
-        json!({"name": "add_shape", "arguments": {"shape": "rectangle", "w": 100, "h": 50}}),
+        json!({"name": "add", "arguments": {"kind": "shape", "shape": "rectangle", "w": 100, "h": 50}}),
     ));
     let resp = p.read();
     assert_eq!(resp["result"]["isError"], false);
@@ -184,7 +179,7 @@ fn legacy_stack_full_session() {
     p.send(&rpc(
         5,
         "tools/call",
-        json!({"name": "add_mermaid", "arguments": {"mermaid": "flowchart TD\n a[开始] --> b[结束]"}}),
+        json!({"name": "add", "arguments": {"kind": "mermaid", "mermaid": "flowchart TD\n a[开始] --> b[结束]"}}),
     ));
     let resp = p.read();
     assert_eq!(resp["result"]["isError"], false, "{}", resp);
@@ -198,7 +193,7 @@ fn legacy_stack_full_session() {
     p.send(&rpc(
         6,
         "tools/call",
-        json!({"name": "add_chart", "arguments": {"labels": ["a", "b"], "values": [1, 2]}}),
+        json!({"name": "add", "arguments": {"kind": "chart", "labels": ["a", "b"], "values": [1, 2]}}),
     ));
     let resp = p.read();
     let inner: Value =
@@ -251,7 +246,7 @@ fn legacy_stack_full_session() {
     p.send(&rpc(
         11,
         "tools/call",
-        json!({"name": "add_shape", "arguments": {"shape": "hexagon", "w": 1, "h": 1}}),
+        json!({"name": "add", "arguments": {"kind": "shape", "shape": "hexagon", "w": 1, "h": 1}}),
     ));
     let resp = p.read();
     assert_eq!(resp["result"]["isError"], true);
@@ -291,7 +286,7 @@ fn new_stack_discover_and_meta_validation() {
     p.send(&rpc(
         3,
         "tools/call",
-        json!({"_meta": pv.clone(), "name": "add_shape", "arguments": {"shape": "ellipse", "w": 40, "h": 40}}),
+        json!({"_meta": pv.clone(), "name": "add", "arguments": {"kind": "shape", "shape": "ellipse", "w": 40, "h": 40}}),
     ));
     let resp = p.read();
     assert_eq!(resp["result"]["isError"], false, "{}", resp);
@@ -646,8 +641,8 @@ fn headless_add_image_roundtrip_via_prz() {
         &mut p,
         tools_call(
             2,
-            "add_image",
-            json!({"path": png_path.to_string_lossy(), "x": 5.0, "y": 6.0, "w": 128.0}),
+            "add",
+            json!({"kind": "image", "path": png_path.to_string_lossy(), "x": 5.0, "y": 6.0, "w": 128.0}),
         ),
     );
     assert_eq!(inner["ok"], true, "{inner}");
@@ -713,8 +708,8 @@ fn update_tool_end_to_end() {
     let inner = call(
         &mut p,
         2,
-        "add_shape",
-        json!({"shape": "rectangle", "x": 10, "y": 20, "w": 100, "h": 50}),
+        "add",
+        json!({"kind": "shape", "shape": "rectangle", "x": 10, "y": 20, "w": 100, "h": 50}),
     );
     assert_eq!(inner["ok"], true, "{inner}");
     let shape_id = inner["id"].as_str().unwrap().to_string();
@@ -856,24 +851,24 @@ fn ops_registry_tools_end_to_end() {
     let inner = call(
         &mut p,
         2,
-        "add_shape",
-        json!({"shape": "rectangle", "x": 0.0, "y": 0.0, "w": 100.0, "h": 50.0}),
+        "add",
+        json!({"kind": "shape", "shape": "rectangle", "x": 0.0, "y": 0.0, "w": 100.0, "h": 50.0}),
     );
     assert_eq!(inner["ok"], true, "{inner}");
     let s1 = inner["id"].as_str().unwrap().to_string();
     let inner = call(
         &mut p,
         3,
-        "add_shape",
-        json!({"shape": "ellipse", "x": 200.0, "y": 0.0, "w": 100.0, "h": 50.0}),
+        "add",
+        json!({"kind": "shape", "shape": "ellipse", "x": 200.0, "y": 0.0, "w": 100.0, "h": 50.0}),
     );
     assert_eq!(inner["ok"], true, "{inner}");
     let s2 = inner["id"].as_str().unwrap().to_string();
     let inner = call(
         &mut p,
         4,
-        "add_image",
-        json!({"path": png_path.to_string_lossy(), "x": 0.0, "y": 200.0}),
+        "add",
+        json!({"kind": "image", "path": png_path.to_string_lossy(), "x": 0.0, "y": 200.0}),
     );
     assert_eq!(inner["ok"], true, "{inner}");
     let pix = inner["id"].as_str().unwrap().to_string();
@@ -1022,17 +1017,16 @@ fn update_chart_and_frame_end_to_end() {
     let inner = call(
         &mut p,
         2,
-        "add_chart",
-        json!({"labels": ["a", "b"], "values": [1, 2]}),
+        "add",
+        json!({"kind": "chart", "labels": ["a", "b"], "values": [1, 2]}),
     );
     assert_eq!(inner["ok"], true, "{inner}");
     let chart = inner["id"].as_str().unwrap().to_string();
     let inner = call(
         &mut p,
         3,
-        "add_item",
-        json!({
-            "kind": {
+        "add_raw",
+        json!({"item": {
                 "Frame": {
                     "base_size": [200.0, 100.0],
                     "number": 1,
@@ -1166,8 +1160,8 @@ fn creation_ops_end_to_end() {
     let inner = call(
         &mut p,
         2,
-        "add_line",
-        json!({
+        "add",
+        json!({"kind": "line",
             "points": [[10.0, 10.0], [60.0, 10.0], [60.0, 40.0]],
             "closed": true,
             "fill": "#00ff00",
@@ -1180,8 +1174,8 @@ fn creation_ops_end_to_end() {
     let inner = call(
         &mut p,
         3,
-        "add_freedraw",
-        json!({"points": [[0.0, 0.0], [10.0, 5.0], [20.0, 0.0]], "stroke_width": 6.0}),
+        "add",
+        json!({"kind": "freedraw", "points": [[0.0, 0.0], [10.0, 5.0], [20.0, 0.0]], "stroke_width": 6.0}),
     );
     assert_eq!(inner["ok"], true, "{inner}");
     let ink = inner["id"].as_str().unwrap().to_string();
@@ -1189,8 +1183,8 @@ fn creation_ops_end_to_end() {
     let inner = call(
         &mut p,
         4,
-        "add_elbow",
-        json!({"points": [[0.0, 0.0], [100.0, 60.0]], "end_arrow": null}),
+        "add",
+        json!({"kind": "elbow", "points": [[0.0, 0.0], [100.0, 60.0]], "end_arrow": null}),
     );
     assert_eq!(inner["ok"], true, "{inner}");
     let elbow = inner["id"].as_str().unwrap().to_string();
@@ -1198,8 +1192,8 @@ fn creation_ops_end_to_end() {
     let inner = call(
         &mut p,
         5,
-        "add_polygon",
-        json!({"points": [[0.0, 0.0], [30.0, 0.0], [15.0, 25.0]]}),
+        "add",
+        json!({"kind": "polygon", "points": [[0.0, 0.0], [30.0, 0.0], [15.0, 25.0]]}),
     );
     assert_eq!(inner["ok"], true, "{inner}");
     let poly = inner["id"].as_str().unwrap().to_string();
@@ -1225,7 +1219,7 @@ fn creation_ops_end_to_end() {
     p.send(&rpc(
         9,
         "tools/call",
-        json!({"name": "add_line", "arguments": {"points": [[0.0, 0.0]]}}),
+        json!({"name": "add", "arguments": {"kind": "line", "points": [[0.0, 0.0]]}}),
     ));
     let resp = p.read();
     assert_eq!(resp["result"]["isError"], true, "{resp}");
@@ -1295,7 +1289,7 @@ fn export_headless_reports_structured_error() {
     p.send(&rpc(
         3,
         "tools/call",
-        json!({"name": "add_shape", "arguments": {"shape": "rect", "w": 10, "h": 10}}),
+        json!({"name": "add", "arguments": {"kind": "shape", "shape": "rectangle", "w": 10, "h": 10}}),
     ));
     let resp = p.read();
     assert_eq!(resp["result"]["isError"], false, "{resp}");
@@ -1372,14 +1366,14 @@ fn viewport_tool_controls_session_view() {
     call(
         &mut p,
         3,
-        "add_shape",
-        json!({"shape": "rect", "x": 0, "y": 0, "w": 100, "h": 100}),
+        "add",
+        json!({"kind": "shape", "shape": "rectangle", "x": 0, "y": 0, "w": 100, "h": 100}),
     );
     call(
         &mut p,
         4,
-        "add_shape",
-        json!({"shape": "rect", "x": 300, "y": 100, "w": 100, "h": 100}),
+        "add",
+        json!({"kind": "shape", "shape": "rectangle", "x": 300, "y": 100, "w": 100, "h": 100}),
     );
 
     // zoom：绝对缩放（100% = 1），返回生效值
@@ -1539,16 +1533,16 @@ fn clipboard_and_select_modes_end_to_end() {
     let (e, r1) = tool_call(
         &mut p,
         3,
-        "add_shape",
-        json!({"shape": "rect", "x": 0, "y": 0, "w": 100, "h": 60}),
+        "add",
+        json!({"kind": "shape", "shape": "rectangle", "x": 0, "y": 0, "w": 100, "h": 60}),
     );
     assert!(!e, "{r1}");
     let a_id = r1["id"].as_str().unwrap().to_string();
     let (e, r2) = tool_call(
         &mut p,
         4,
-        "add_shape",
-        json!({"shape": "rect", "x": 300, "y": 0, "w": 80, "h": 40}),
+        "add",
+        json!({"kind": "shape", "shape": "rectangle", "x": 300, "y": 0, "w": 80, "h": 40}),
     );
     assert!(!e, "{r2}");
     let b_id = r2["id"].as_str().unwrap().to_string();
@@ -1686,22 +1680,22 @@ fn v4_binding_fields_end_to_end() {
     let (_, a) = tool_call(
         &mut p,
         3,
-        "add_shape",
-        json!({"shape": "rect", "x": 0, "y": 0, "w": 100, "h": 60}),
+        "add",
+        json!({"kind": "shape", "shape": "rectangle", "x": 0, "y": 0, "w": 100, "h": 60}),
     );
     let aid = a["id"].as_str().unwrap().to_string();
     let (_, b) = tool_call(
         &mut p,
         4,
-        "add_shape",
-        json!({"shape": "rect", "x": 300, "y": 0, "w": 100, "h": 60}),
+        "add",
+        json!({"kind": "shape", "shape": "rectangle", "x": 300, "y": 0, "w": 100, "h": 60}),
     );
     let bid = b["id"].as_str().unwrap().to_string();
     let (e, l) = tool_call(
         &mut p,
         5,
-        "add_line",
-        json!({"points": [[150, 30], [220, 30]]}),
+        "add",
+        json!({"kind": "line", "points": [[150, 30], [220, 30]]}),
     );
     assert!(!e, "{l}");
     let lid = l["id"].as_str().unwrap().to_string();
@@ -1734,7 +1728,7 @@ fn v4_binding_fields_end_to_end() {
     );
 
     // 容器文字绑定 → undo → 解绑
-    let (_, t) = tool_call(&mut p, 10, "add_text", json!({"text": "in box"}));
+    let (_, t) = tool_call(&mut p, 10, "add", json!({"kind": "text", "text": "in box"}));
     let tid = t["id"].as_str().unwrap().to_string();
     let (e, _) = tool_call(
         &mut p,
@@ -1791,28 +1785,40 @@ fn c2_creation_style_fields_end_to_end() {
 
     p.send(&rpc(2, "tools/list", json!({})));
     let tools = p.read()["result"]["tools"].as_array().unwrap().clone();
-    assert_eq!(tools.len(), 34);
-    for (name, fields) in [
-        ("add_shape", &["link", "sloppiness", "dash", "color"][..]),
-        ("add_line", &["label", "start_binding", "fill_style"][..]),
-        ("add_chart", &["color", "sloppiness", "stroke_width"][..]),
-        ("add_image", &["opacity", "grayscale", "crop"][..]),
+    assert_eq!(tools.len(), 26);
+    let add_def = tools.iter().find(|t| t["name"] == "add").unwrap();
+    for f in [
+        "kind",
+        "color",
+        "link",
+        "sloppiness",
+        "dash",
+        "label",
+        "start_binding",
+        "fill_style",
+        "stroke_width",
+        "opacity",
+        "grayscale",
+        "crop",
     ] {
-        let def = tools.iter().find(|t| t["name"] == name).unwrap();
-        for f in fields {
-            assert!(
-                def["inputSchema"]["properties"].get(f).is_some(),
-                "{name} schema missing {f}"
-            );
-        }
+        assert!(
+            add_def["inputSchema"]["properties"].get(f).is_some(),
+            "add schema missing {f}"
+        );
+    }
+    for gone in ["stroke", "width", "height"] {
+        assert!(
+            add_def["inputSchema"]["properties"].get(gone).is_none(),
+            "add schema must not expose {gone}"
+        );
     }
 
     let (e, a) = tool_call(
         &mut p,
         3,
-        "add_shape",
-        json!({
-            "shape": "rect", "x": 10, "y": 20, "w": 120, "h": 60,
+        "add",
+        json!({"kind": "shape",
+            "shape": "rectangle", "x": 10, "y": 20, "w": 120, "h": 60,
             "color": "#112233", "fill": "#fff0aa", "fill_style": "crosshatch",
             "dash": "dashed", "sloppiness": "artist", "link": "https://example.com/item"
         }),
@@ -1850,23 +1856,26 @@ fn c2_creation_style_fields_end_to_end() {
     let (e, c) = tool_call(
         &mut p,
         9,
-        "add_chart",
-        json!({"labels": ["a", "b"], "values": [1, 2], "color": "#445566", "sloppiness": "artist"}),
+        "add",
+        json!({"kind": "chart", "labels": ["a", "b"], "values": [1, 2], "color": "#445566", "sloppiness": "artist"}),
     );
     assert!(!e, "{c}");
 
-    // stroke 与 color 同时给 → 冲突报错、无残留 item、会话继续可用
+    // 旧别名 stroke → 不适用字段报错、无残留 item、会话继续可用
     let (e, bad) = tool_call(
         &mut p,
         10,
-        "add_shape",
-        json!({"shape": "rect", "w": 10, "h": 10, "stroke": "#ff0000", "color": "#00ff00"}),
+        "add",
+        json!({"kind": "shape", "shape": "rectangle", "w": 10, "h": 10, "stroke": "#ff0000"}),
     );
-    assert!(e, "expected isError for stroke+color conflict");
-    assert!(bad["error"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("pass only one"));
+    assert!(e, "expected isError for unsupported 'stroke' field");
+    assert!(
+        bad["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not supported for kind 'shape'"),
+        "{bad}"
+    );
     let (_, listed) = tool_call(&mut p, 11, "list", json!({}));
     assert_eq!(listed["items"].as_array().unwrap().len(), 2);
 

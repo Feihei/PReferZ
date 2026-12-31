@@ -286,7 +286,7 @@ mod tests {
         let mut seed = CliDoc::new();
         let r = dispatch(
             &mut seed,
-            &json!({"cmd": "add_shape", "shape": "rect", "x": 0, "y": 0, "w": 10, "h": 10}),
+            &json!({"cmd": "add", "kind": "shape", "shape": "rectangle", "x": 0, "y": 0, "w": 10, "h": 10}),
         );
         assert_eq!(r["ok"], true, "{r}");
         let r = dispatch(

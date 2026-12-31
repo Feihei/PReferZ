@@ -85,11 +85,11 @@ The same binary doubles as a headless interface for scripts and AI agents (Blend
 ```bash
 preferz --mcp                    # MCP stdio server (JSON-RPC 2.0)
 preferz --headless board.prz     # JSONL REPL on stdin/stdout, one JSON request per line
-preferz --exec '{"cmd":"add_shape","shape":"rect","x":0,"y":0,"w":10,"h":10}' board.prz
+preferz --exec '{"cmd":"add","kind":"shape","shape":"rectangle","x":0,"y":0,"w":10,"h":10}' board.prz
 ```
 
 - **`--mcp` is a proxy bridge**: if a PReferZ GUI window is already open, the MCP server attaches to it and every tool call operates the opened canvas in real time (rendered as you watch); with no GUI running it falls back to a headless single-document server.
-- 34 tools mirror the JSONL commands one-to-one (`open` / `save` / `list` / `add_shape` / `add_text` / `add_line` / `add_polygon` / `add_elbow` / `add_freedraw` / `add_mermaid` / `add_chart` / `update` / `move` / `rotate` / `scale` / `flip` / `normalize` / `arrange` / `frame_preset` / `undo` / `export` / `viewport` / `present` / `copy` / `paste` / `select` / …), all sharing the same undo channel; write conflicts on a locked or externally modified document fail with structured codes (`document_busy` / `document_changed`).
+- 26 tools mirror the JSONL commands one-to-one (`open` / `save` / `list` / `add` / `add_raw` / `update` / `move` / `rotate` / `scale` / `flip` / `normalize` / `arrange` / `frame_preset` / `undo` / `export` / `viewport` / `present` / `copy` / `paste` / `select` / …), all sharing the same undo channel; write conflicts on a locked or externally modified document fail with structured codes (`document_busy` / `document_changed`).
 - Dual-stack MCP: speaks both the stateless 2026-07-28 spec and the legacy `initialize` handshake (≤ 2025-11-25).
 
 Run `preferz --help` for the full protocol reference.
@@ -191,11 +191,11 @@ PReferZ 不写注册表、也不注册 LaunchServices，所以 `.prz` **不会**
 ```bash
 preferz --mcp                    # MCP stdio 服务器（JSON-RPC 2.0）
 preferz --headless board.prz     # stdin/stdout 的 JSONL 会话，每行一个 JSON 请求
-preferz --exec '{"cmd":"add_shape","shape":"rect","x":0,"y":0,"w":10,"h":10}' board.prz
+preferz --exec '{"cmd":"add","kind":"shape","shape":"rectangle","x":0,"y":0,"w":10,"h":10}' board.prz
 ```
 
 - **`--mcp` 是代理桥**：若已有 PReferZ GUI 窗口打开，MCP 服务器会挂到该实例上，每次工具调用都实时操作当前画布（边调边渲染）；无 GUI 运行时降级为无头单文档服务器。
-- 34 个工具与 JSONL 命令一一对应（`open` / `save` / `list` / `add_shape` / `add_text` / `add_line` / `add_polygon` / `add_elbow` / `add_freedraw` / `add_mermaid` / `add_chart` / `update` / `move` / `rotate` / `scale` / `flip` / `normalize` / `arrange` / `frame_preset` / `undo` / `export` / `viewport` / `present` / `copy` / `paste` / `select` 等），共享同一 undo 通道；文档被占用或已被外部修改时写操作返回结构化错误码（`document_busy` / `document_changed`）。
+- 26 个工具与 JSONL 命令一一对应（`open` / `save` / `list` / `add` / `add_raw` / `update` / `move` / `rotate` / `scale` / `flip` / `normalize` / `arrange` / `frame_preset` / `undo` / `export` / `viewport` / `present` / `copy` / `paste` / `select` 等），共享同一 undo 通道；文档被占用或已被外部修改时写操作返回结构化错误码（`document_busy` / `document_changed`）。
 - MCP 双栈协议：同时支持 2026-07-28 最新无状态规范与旧版 `initialize` 握手（≤ 2025-11-25）。
 
 完整协议说明运行 `preferz --help` 查看。
