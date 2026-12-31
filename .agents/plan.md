@@ -9,7 +9,8 @@
 > 确认观感，才算交付。**一条已交付项从本文件清空的条件**：质量门全绿 + commit 落库 +
 > CHANGELOG 有对应小节（并标注复验日期）。历次人工复验清账记录见 CHANGELOG（`§人工复验清账`
 > 及各批次「已人工复验」小节）。2026-12-30 清理：升级复验、多进程防护、F/CB/G/M/U/R 各批次
-> 章节已清空（归档见 CHANGELOG），本文件只保留下列未完成与远期项。
+> 章节已清空（归档见 CHANGELOG）；2026-12-31 交互增强批次 T1–T4 与窗口标题已人工复验清空，
+> 本文件只保留下列未完成与远期项。
 
 **整体目标**：BeeRef 的 Rust 精神继承者——启动更快、包更小的极简参考图聚合桌面应用（egui + eframe），交互向 Excalidraw 对齐。
 
@@ -49,25 +50,6 @@
 | E8 | 非破坏亮度/对比度/饱和度调节（可选，后置） | 压淡参考图当底稿、看明暗大关系；对标 PureRef 图像调节方向 | 与现有 `grayscale` 一样只存参数到 `ItemKind::Pixmap`（`#[serde(default)]` 零迁移），参数化纹理缓存（key 含亮度/对比度/饱和度哈希或只生成当前参数纹理）；排在后面不抢 P0/P1 资源。工作量：中 |
 
 **E 批次建议点菜顺序（供拍板参考，2026-12-30 同步）**：`E3` / `E4` / `E5` / `E2-Lite` 已随 v0.9.0 交付，`E7 拖拽对齐参考线`已交付（归档见 `CHANGELOG.md`），均从顺序中移除；剩余建议顺序为 `E1 .bee 导入`（BeeRef 覆盖唯一硬缺口）→ `E6 色板` → `E2-Full 逐项防误触锁`（成本主要在修改入口与复验矩阵）→ `E8 调色`（可选后置）。
-
----
-
-## 交互增强批次（2026-12-31 立项，拍板记录）
-
-> 来源：用户试用反馈三项（跨实例剪贴板、多选/编组统一缩放旋转、按类别全选）及追加两项
-> （右侧栏跨类型多选分区批量属性、自由文本输入换行）。**拍板顺序 T1 → T2 → T3 → T4**。
-> 原「按类别全选」由 T2 覆盖诉求，**已取消**。每项独立 commit，交付后按惯例蒸馏进 CHANGELOG。
-
-| # | 项 | 拍板 / 约束 | 实现思路（已对代码核实） | 工作量 |
-|---|---|---|---|---|
-| T1 | 自由文本换行（Enter 提交 / Ctrl+Enter 换行 / Esc 取消） | 自由文本与**形状内绑定文字语义统一**：Enter 提交、Ctrl+Enter 换行、Esc 取消。MCP / 存储 / 渲染对 `\n` 本就支持（`render.rs:84` `layout_no_wrap` 仅不自动折行，硬换行正常），只改编辑层 | `text_edit.rs:343` 自由文本 `singleline` → `multiline`；两者都用 `TextEdit::return_key(KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter))`（egui 0.38.1 `builder.rs:1347-1358` 已核实：裸 Enter 不匹配 return_key 时不插换行也不失焦）→ 业务层检测 `key_pressed(Enter)` 且无 ctrl/cmd 时提交；自由文本需自定义 `layouter` 把 `wrap.max_width` 设为无穷，避免编辑框按可用宽度软换行与画布不一致 | 小 ~80–150 行 + ui 级测试（`run_ui_frame`） |
-| T2 | 右侧栏跨类型多选按类型分区批量改属性 | **方案 A**：去掉 `props.rs:249` 的 `families>=2` 早退；跨类型时**保留公共属性节在顶部**（只显示所有选中类型都支持的属性：颜色 / 线宽），各类型节**隐藏已被公共节覆盖的同名属性**；**形状绑定文字并入跨类型文字节**（改字号会同时改形状里的字）；各节沿用 D3 交集语义与既有批量 apply。场景：图文混排多选时出现文字节，可改字号 | `render_common_props` 把「颜色/线宽是否上提公共节」暴露给各类型节做过滤；`render_text_props`/`render_shape_props`/`render_freedraw_props` 增加 `hide_common` 开关或按 `&PropsVisibility` 渲染 | 小 ~100–180 行 + 测试 |
-| T3 | 多选 / 编组统一缩放与旋转 | **Frame 不参与旋转**：选区含 Frame 时无旋转手柄（保留移动 + 缩放，Frame 随 AABB 缩放）；**Shape 放开旋转**（几何/渲染/命中已支持）；组框恒轴对齐 AABB；翻转手柄、双击复位不扩到多选；多选对齐吸附不做；core 的 `ops/transform.rs:177-282` 批量中心/缩放/旋转数学抽纯函数供 GUI 与 MCP 共用 | 多选覆盖层 4 角缩放 + 旋转手柄（仅无 Frame 时显示，复用 `resize_handle_cursor`）；`DragState` 新增群组变换态（快照参与项起始 transform / font_size / 起始 AABB，每帧从起点重算，`resolve_bindings` 覆盖全部参与项）；释放打包 `MultiCommand`（TransformItem + SetTextStyle），零位移不建命令；`should_show_rotate` 放开 Shape、Frame 排除 | 中大 ~500–800 行 |
-| T4 | 跨实例复制粘贴 | 仅 Windows 自定义剪贴板格式（非 Windows 退化为现状）；载荷 `{version, items, images:[{texture_id, bytes}]}`（JSON 头 + 原始图像字节分帧，不引新依赖，可选 flate2 压缩）；写入自定义格式同时保留单图写系统位图；读取优先级状态机不改（对方写剪贴板推进令牌自然走 SystemFirst）；版本号不识别则忽略并回退现有链路 | 新增剪贴板格式模块：`RegisterClipboardFormatW("PReferZ.Items")` + `OpenClipboard` / `SetClipboardData` / `GetClipboardData`（raw Win32，类似 `clipboard_token.rs`）；`actions.rs:143-162` `store_copied_items` 写入；`file_io.rs:516-574` `try_paste_system` 最前面探测自定义格式 → 反序列化 → 为 Pixmap 分配新 `texture_id` 并重建 `texture_bytes`/`rgba`/`texture`/`dirty` 缓存、推进 `next_texture_id` → 复用 `duplicate_items` + `AddItems`（新 UUID + 组/绑定/容器重映射，单条 undo） | 中大 ~350–550 行（含编解码单测；双实例行为需手工冒烟） |
-| — | 按类别全选（原反馈 #3） | **已取消**：诉求（图文混排批量改字号）由 T2 覆盖，不做独立入口与快捷键 | — | — |
-
-> **交付状态（2026-12-31）**：T1–T4 代码已交付并通过质量门（`09af178` / `9ec9c7a` / `10aa2c4` / `9c40cd3`），
-> 实现归档见 `CHANGELOG.md`「交互增强批次 T1–T4」。🔶 待人工 `cargo run` 复验通过后从本节清空。
 
 ---
 
