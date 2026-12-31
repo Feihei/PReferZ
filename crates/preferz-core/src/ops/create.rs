@@ -251,19 +251,12 @@ pub(super) fn specs() -> Vec<OpSpec> {
 fn add_op() -> OpSpec {
     OpSpec {
         name: "add",
-        description: "Create an item; 'kind' selects the type and which fields apply. \
-Kinds: shape (shape + w + h, optional x/y, fill, roundness on rectangle); \
-text (text, optional x/y, font_size, background, font_family, align_h/v); \
-line (points >=2; closed needs >=3 and allows fill; optional curve_type, start_arrow, end_arrow); \
-polygon (points >=3; optional curve_type, fill); \
-elbow (points exactly 2; end_arrow defaults to arrow; optional roundness); \
-freedraw (points >=2; optional pressures); \
-chart (data TSV/CSV or labels+values; optional chart_type, x/y); \
-image (path; optional x/y, w/h); \
-mermaid (mermaid DSL; optional x/y). \
-Shared fields apply per kind: color, stroke_width, fill, dash, fill_style, sloppiness, link, \
-label, start_binding, end_binding. Fields not applicable to the chosen kind are rejected. \
-One undo step. Returns the new item id (image also sizes; chart points; mermaid ids).",
+        description: "Create an item; 'kind' selects the type and allowed fields (others \
+rejected). Required: shape -> shape + w + h; text -> text; line -> points >=2 (closed >=3, \
+allows fill); polygon -> points >=3; elbow -> exactly 2 points (end_arrow defaults to arrow); \
+freedraw -> points >=2; chart -> data (TSV/CSV) or labels+values; image -> path; mermaid -> \
+mermaid DSL. Optional fields and defaults are in the schema. One undo step. Returns the new \
+item id (image also sizes; chart points; mermaid ids).",
         input_schema: add_schema(),
         read_only: false,
         destructive: false,
@@ -363,9 +356,8 @@ fn add_schema() -> Value {
 fn add_raw_op() -> OpSpec {
     OpSpec {
         name: "add_raw",
-        description: "Escape hatch: create an arbitrary item from a raw ItemKind JSON object \
-(same shape as stored inside .prz files; the only way to create a Frame). \
-Prefer add(kind=...) when it fits.",
+        description: "Escape hatch: create an arbitrary item from raw ItemKind JSON (same shape \
+as stored in .prz; the only way to create a Frame). Prefer add(kind=...) when it fits.",
         input_schema: json!({
             "type": "object",
             "properties": {

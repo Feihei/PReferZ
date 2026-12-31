@@ -21,10 +21,9 @@ fn copy_op() -> OpSpec {
     OpSpec {
         name: "copy",
         description: "Copy items to the internal canvas clipboard (also writes visible pixels \
-to the system clipboard when exactly one image item is copied in the GUI). Bound texts follow \
-their container shapes (frames do not pull in their members). Omit 'ids' to copy the current \
-selection. Works in headless and GUI; does not change the selection, document or undo stack. \
-Use 'paste' afterwards to insert duplicates. Returns {copied} including linked bound texts.",
+to the system clipboard when exactly one image is copied in the GUI). Bound texts follow their \
+container; frames do not pull in members. Omit 'ids' for the current selection. Works headless; \
+no document, selection or undo change. Returns {copied} (including linked bound texts).",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -40,13 +39,12 @@ Use 'paste' afterwards to insert duplicates. Returns {copied} including linked b
 fn paste_op() -> OpSpec {
     OpSpec {
         name: "paste",
-        description: "Paste items from the internal canvas clipboard (populated by 'copy') as \
-new item duplicates. Pastes the whole buffer: by default shifts items by (10, 10) canvas px; \
-when both 'x' and 'y' are given, aligns the pasted content's bounding-box center to canvas point \
-(x, y). Assigns new UUIDs and remaps group membership, container text and connector bindings \
-within the pasted set (references outside it are dropped). Pasted items are placed on top, become \
-the new selection, and form a single undo step. Works in headless and GUI; does not import \
-external system-clipboard files/bitmaps/chart dialogs. Returns {pasted, ids}.",
+        description: "Paste the internal canvas clipboard (filled by 'copy') as new duplicates; \
+whole buffer. Default shift is (10, 10) canvas px; if both 'x' and 'y' are given, aligns the \
+pasted content's bbox center to (x, y). New UUIDs; remaps groups, container text and connector \
+bindings inside the pasted set (external references dropped). On top, becomes the selection, \
+single undo step. Works headless; does not import system clipboard files/bitmaps/chart dialogs. \
+Returns {pasted, ids}.",
         input_schema: json!({
             "type": "object",
             "properties": {

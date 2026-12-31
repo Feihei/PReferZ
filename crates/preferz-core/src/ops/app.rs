@@ -21,13 +21,12 @@ pub(super) fn specs() -> Vec<OpSpec> {
 fn viewport_op() -> OpSpec {
     OpSpec {
         name: "viewport",
-        description: "Control the canvas viewport. This is view state only: no undo step and no \
-document change. action 'zoom' sets an absolute zoom factor (1 = 100%, clamped to the interactive \
-0.1-10 range), 'center' moves the viewport center to canvas point (x, y), 'fit' fits content into \
-the view with 90% fill (target 'all' | 'selection' | 'ids', 'ids' implying target 'ids'), and \
-'reset' returns to 100% at the canvas origin. Returns the applied state {action, zoom, pan_x, \
-pan_y}. Works in headless mode too, but the effect is only visible in the GUI window; while a \
-presentation is active the viewport follows the current slide.",
+        description: "Control the viewport (view state only: no undo step, no document change). \
+action: 'zoom' (absolute factor, 1 = 100%, clamped 0.1-10), 'center' (viewport center to x, \
+y), 'fit' (content at 90% fill; target 'all' | 'selection' | 'ids', giving ids implies target \
+ids), 'reset' (100% at origin). See fields for details. Returns {action, zoom, pan_x, pan_y}. \
+Works headless but only visible in GUI; during a presentation the viewport follows the current \
+slide.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -72,14 +71,12 @@ presentation is active the viewport follows the current slide.",
 fn present_op() -> OpSpec {
     OpSpec {
         name: "present",
-        description: "Control the slide presentation (GUI only; headless mode returns a \
-structured error). Slides are frames ordered by number whose width and height are at least 10 \
-canvas px. action 'start' enters fullscreen presentation at slide 1 (idempotent when already \
-active; errors when no frame is eligible), 'exit' leaves it (idempotent; restores the previous \
-viewport), 'next' / 'prev' step pages (no-op at either end), 'goto' jumps to 'index' (1-based \
-page, must be within 1..count), and 'status' only reports state. Returns {active, index, count} \
-where index is the 1-based current page (0 when inactive) and count the number of available \
-slides.",
+        description: "Control the slide presentation (GUI only; headless returns a structured \
+error). Slides are frames ordered by number, width and height >= 10 canvas px. action: 'start' \
+enters fullscreen at slide 1 (idempotent; errors if no eligible frame), 'exit' leaves it \
+(idempotent; restores previous viewport), 'next'/'prev' step (no-op at ends), 'goto' jumps to \
+1-based 'index' (1..count), 'status' reports only. Returns {active, index, count} (index 0 when \
+inactive).",
         input_schema: json!({
             "type": "object",
             "properties": {

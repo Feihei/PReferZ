@@ -122,14 +122,14 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 name: "x",
                 schema: json!({
                     "type": "number",
-                    "description": "Canvas X of the unrotated bbox top-left (rotation does not change it; bound text excluded)"
+                    "description": "Canvas X of unrotated bbox top-left (unchanged by rotation; bound text skipped)"
                 }),
             },
             FieldSpec {
                 name: "y",
                 schema: json!({
                     "type": "number",
-                    "description": "Canvas Y of the unrotated bbox top-left (rotation does not change it; bound text excluded)"
+                    "description": "Canvas Y of unrotated bbox top-left (unchanged by rotation; bound text skipped)"
                 }),
             },
             FieldSpec {
@@ -170,7 +170,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                         },
                         {"type": "null"}
                     ],
-                    "description": "Pixmap crop rect in original-image pixels; null removes it. Keeps the visible region in place and adjusts transform"
+                    "description": "Pixmap crop rect in original-image px; null removes it (visible region stays in place, transform adjusts)"
                 }),
             },
             FieldSpec {
@@ -377,7 +377,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 schema: json!({
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "Frame effective width in canvas px (top-left anchored; writes base_size, resets scale to 1, turns off follow-global-ratio)"
+                    "description": "Frame width in canvas px (top-left anchored; writes base_size, resets scale to 1, disables follow-global-ratio)"
                 }),
             },
             FieldSpec {
@@ -385,14 +385,14 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 schema: json!({
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "Frame effective height in canvas px (top-left anchored; writes base_size, resets scale to 1, turns off follow-global-ratio)"
+                    "description": "Frame height in canvas px (top-left anchored; writes base_size, resets scale to 1, disables follow-global-ratio)"
                 }),
             },
             FieldSpec {
                 name: "label",
                 schema: json!({
                     "anyOf": [{"type": "string"}, {"type": "null"}],
-                    "description": "Edge label on a Polyline/Elbow connector (drawn at the segment midpoint); empty string or null clears. Not for Rectangle/Ellipse/Diamond."
+                    "description": "Connector edge label on Polyline/Elbow (at segment midpoint); '' or null clears; not for Rectangle/Ellipse/Diamond"
                 }),
             },
             FieldSpec {
@@ -407,7 +407,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 name: "container_id",
                 schema: json!({
                     "anyOf": [{"type": "string"}, {"type": "null"}],
-                    "description": "Bind this Text into a closed-shape container (item UUID: Rectangle/Ellipse/Diamond or closed Polyline), or null to unbind to a free text at its current transform position; text lays out inside the container bounds."
+                    "description": "Bind this Text into a closed-shape container (UUID: Rectangle/Ellipse/Diamond or closed Polyline), or null to unbind as free text at its current position; text lays out inside the container bounds"
                 }),
             },
         ]
@@ -436,12 +436,11 @@ fn binding_field_schema(side: &str) -> Value {
             }
         ],
         "description": format!(
-            "Bind the {side} endpoint to a target item: null (unbind, endpoint stays in place), \
-    a target UUID string (auto anchor = nearest outline point to the other endpoint), or \
-    {{\"target\": \"<uuid>\", \"anchor\"?: [x, y]}} with anchor in target-local coordinates \
-    (e.g. [100, 30] = right edge of an unscaled 100x60 shape; omit or null = auto). \
-    Target must be Rectangle/Ellipse/Diamond, Pixmap, Frame, Chart or free Text; \
-    applies to Polyline and Elbow only."
+            "Bind the {side} endpoint: null unbinds; a UUID string binds that target (auto \
+    anchor = nearest outline point to the other endpoint); or \
+    {{\"target\": \"<uuid>\", \"anchor\"?: [x, y]}} in target-local coords (null = auto; \
+    e.g. [100, 30] = right edge of unscaled 100x60). Target: Rectangle/Ellipse/Diamond, \
+    Pixmap, Frame, Chart, free Text; Polyline/Elbow only."
         )
     })
 }

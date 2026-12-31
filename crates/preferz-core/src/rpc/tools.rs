@@ -71,9 +71,9 @@ current file connection.",
         },
         ToolDef {
             name: "screenshot",
-            description: "Capture the visible GUI viewport as a PNG image (MCP image content) to \
-visually verify the canvas after changes. Requires a running GUI instance (headless errors); \
-the window must not be minimized.",
+            description: "Capture the visible GUI viewport as a PNG image (MCP image content) \
+to verify the canvas after changes. Requires a running GUI (headless errors); the window must \
+not be minimized.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -104,14 +104,12 @@ depth, next z and viewport state.",
         },
         ToolDef {
             name: "update",
-            description: "Update properties of existing items (all fields are in the schema): \
-position, rotation, flip, z_order, group, link, colors/styles, text, crop/opacity/grayscale, frame \
-name/number/size, chart data/style, connector label/bindings, container_id. Give 'ids' or omit \
-for the current selection, plus at least one field. Each field applies only to compatible kinds; \
-bound text follows its container, so geometry fields skip it and flip skips text; fails if no \
-target supports a field. Everything is validated before any change; one undo step. Unchanged \
-values create no undo entry (changed:false). Returns {updated, changed}. normalize / export / \
-viewport / present are separate tools.",
+            description: "Set properties of existing items (all fields are in the schema). Give \
+'ids' or omit for the current selection, plus at least one field. Fields apply only to \
+compatible kinds; bound text follows its container (geometry fields skip it; flip skips all \
+text); fails if no target supports a field. Validated before any change; one undo step; \
+unchanged values create no undo entry (changed:false). Returns {updated, changed}. \
+normalize/export/viewport/present are separate.",
             input_schema: update_schema(),
             read_only: false,
             destructive: false,

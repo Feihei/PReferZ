@@ -19,11 +19,11 @@ pub(super) fn specs() -> Vec<OpSpec> {
 fn frame_preset_op() -> OpSpec {
     OpSpec {
         name: "frame_preset",
-        description: "Apply a slide ratio or paper preset to frame items (non-frame targets are \
-skipped). Ratio presets (16:9, 16:10, 4:3, 3:2, 1:1) keep the current effective long edge and \
-recompute the short edge; paper presets (a4_portrait, a4_landscape) use fixed pixels at 96 DPI. \
-Geometry is re-centered on the frame center with scale reset to 1, and 'follow global ratio' is \
-turned off (same as the GUI preset menu). One undo step. Returns {applied, preset}.",
+        description: "Apply a slide ratio or paper preset to frame items (others skipped). \
+Ratio presets (16:9, 16:10, 4:3, 3:2, 1:1) keep the current effective long edge and recompute \
+the short edge; paper presets (a4_portrait, a4_landscape) use fixed 96 DPI pixels. Re-centers \
+on the frame center, resets scale to 1 and turns off follow-global-ratio (same as GUI menu). \
+One undo step. Returns {applied, preset}.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -45,10 +45,9 @@ turned off (same as the GUI preset menu). One undo step. Returns {applied, prese
 fn frame_renumber_op() -> OpSpec {
     OpSpec {
         name: "frame_renumber",
-        description: "Change a frame's number (exactly one frame target). If another frame \
-already uses a number >= the requested one, conflicting frames shift up by one (same conflict \
-resolution as editing the frame badge in the GUI). Same number is a no-op. One undo step. \
-Returns {renumbered, number, shifted}.",
+        description: "Set a frame's number (exactly one frame target). Frames already using a \
+number >= the requested one shift up by one (same as editing the GUI frame badge). Same number \
+is a no-op. One undo step. Returns {renumbered, number, shifted}.",
         input_schema: json!({
             "type": "object",
             "properties": {

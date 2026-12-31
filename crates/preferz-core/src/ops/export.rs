@@ -24,11 +24,11 @@ pub(super) fn specs() -> Vec<OpSpec> {
 fn export_op() -> OpSpec {
     OpSpec {
         name: "export",
-        description: "Export the selected items (or the whole canvas when the selection is empty) \
-to a PNG raster or SVG vector file. Offscreen rendering requires a running GUI instance \
-(headless mode errors); the call is synchronous and writes 'path' directly (no extension \
-rewriting, parent directory must exist). Bound text follows its container both ways. \
-Does not modify the document or create an undo step. Returns {path, format, width, height, bytes}.",
+        description: "Export selected items (or the whole canvas if the selection is empty) to \
+a PNG raster or SVG file. Offscreen rendering requires a running GUI (headless errors); \
+synchronous; writes 'path' as-is (no extension rewriting; parent dir must exist). Bound text \
+follows its container both ways. No document/undo change. Returns {path, format, width, height, \
+bytes}.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -44,7 +44,7 @@ Does not modify the document or create an undo step. Returns {path, format, widt
                 "ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Item UUIDs to export (bound text is included both ways); omit to use the current selection, and an empty selection exports the whole canvas"
+                    "description": "Item UUIDs to export (bound text included both ways); omit = selection, empty selection = whole canvas"
                 },
                 "scale": {
                     "type": "number",

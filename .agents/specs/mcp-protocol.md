@@ -768,6 +768,24 @@ pub struct OpSpec {
   消失）、`ops/tests.rs` 严格字段校验与 schema 同源断言、GUI 主题注入测试改写。
   下一版 release note 需把 `add_*` → `add` 标为 breaking。
 
+### 7.13 描述文案二轮瘦身（2026-12-31，不改结构）
+
+> 在 §7.12 的 26 工具 / 32,313 B 基础上只改文字层（工具 `description` 与字段 schema 的
+> `description`），不动字段名、类型、枚举、默认值、校验与行为。
+
+- **工具描述**：`add`/`update` 不再复述 schema 已声明的字段分类；`viewport`/`present`/
+  `select` 的枚举值语义下沉到字段描述或压缩为短句；`paste`/`copy`/`export`/`frame_preset`/
+  `normalize`/`list`/`save`/`arrange`/`frame_renumber`/`rotate`/`scale`/`flip`/`open`/
+  `add_raw`/`screenshot` 去掉冗词，保留边界规则、默认值、幂等、undo 步数与返回结构。
+- **字段描述**：`start_binding`/`end_binding`（439/437 → 349/347 B，每字段在 `add`/`update`
+  各出现一次）、`x`/`y`、`crop`、`label`、`container_id`、`width`/`height`、`export.ids` 收紧。
+- **实测**（debug 二进制 `--mcp`，initialize + `tools/list`）：**32,313 → 29,858 B（-7.6%）**；
+  其中工具描述 8,954 → 7,047 B（-1,907），schema 20,316 → 19,769 B（-547）；
+  相对最初 48,827 B 为 **-38.9%**。工具数仍 26，`add` 7,206 B、`update` 7,155 B。
+- **未做**：`$defs`/`$ref` 去重（§7.12 前的 C 决策已选平铺 union，且客户端/constrained
+  decoding 兼容性不确定，理论可省约 4.8 KB 但不采用）；`readOnlyHint`/`anyOf` 等微项。
+- **测试**：行为与 schema 同源断言不变；全工作区 `cargo test --workspace` 通过（仅文案变动）。
+
 ## 8. 回归测试锚点
 
 - 单测（core）：`preferz-core/src/rpc/mcp.rs` tests（版本协商、通知静默、ping 分栈、

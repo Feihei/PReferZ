@@ -18,11 +18,11 @@ pub(super) fn specs() -> Vec<OpSpec> {
 fn normalize_op() -> OpSpec {
     OpSpec {
         name: "normalize",
-        description: "Normalize the size of pixmap items while keeping aspect ratio: 'width' \
-(target rendered width), 'height' (target rendered height) or 'area' (target rendered area). \
-'target' defaults to the first pixmap target's current value (explicit ids order; selection \
-picked by ascending z), which requires at least 2 pixmap targets. Non-pixmap targets are \
-skipped; positions are unchanged. One undo step. Returns {normalized, target}.",
+        description: "Normalize pixmap sizes keeping aspect ratio: 'width' (rendered width), \
+'height' (rendered height) or 'area' (rendered area). 'target' defaults to the first pixmap \
+target's current value (explicit ids order; selection by ascending z), which needs at least 2 \
+pixmap targets. Non-pixmaps skipped; positions unchanged. One undo step. Returns \
+{normalized, target}.",
         input_schema: json!({
             "type": "object",
             "properties": {

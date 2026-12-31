@@ -16,10 +16,10 @@ use crate::spaces::{CanvasPoint, CanvasVector};
 pub(super) fn specs() -> Vec<OpSpec> {
     vec![OpSpec {
         name: "arrange",
-        description: "Auto-arrange items (the GUI 'arrange' feature): linear row, grid, or \
-optimal MaxRects packing. Whole scene by default (bound texts excluded); pass 'ids' to arrange \
-a subset. With 'x'/'y' the layout top-left is placed at that point; otherwise it keeps the \
-current top-left. One undo step. Returns {arranged}.",
+        description: "Auto-arrange items (GUI 'arrange' feature): linear row, grid, or optimal \
+MaxRects packing (default). Whole scene by default (bound texts excluded); 'ids' arranges a \
+subset. 'x'/'y' anchors the layout top-left; otherwise keeps the current top-left. One undo \
+step. Returns {arranged}.",
         input_schema: json!({
             "type": "object",
             "properties": {

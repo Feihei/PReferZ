@@ -20,9 +20,9 @@ pub(super) fn specs() -> Vec<OpSpec> {
 fn open_op() -> OpSpec {
     OpSpec {
         name: "open",
-        description: "Open a .prz file, replacing the current document. Replaces the scene, \
-images and viewport state via the host (GUI or headless); returns {path, items} with the number \
-of loaded items. Does not push an undo step.",
+        description: "Open a .prz file, replacing the current document (scene, images and \
+viewport state) via the host (GUI or headless). Returns {path, items} with the loaded item \
+count. No undo step.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -39,10 +39,9 @@ of loaded items. Does not push an undo step.",
 fn save_op() -> OpSpec {
     OpSpec {
         name: "save",
-        description: "Save the document. Without 'path' saves to the current file (errors if \
-never saved); with a different 'path' performs save-as. Returns {path}. If another process holds \
-the document write lock or the file changed on disk, fails with structured code document_busy \
-or document_changed in the error payload.",
+        description: "Save the document: current file without 'path' (errors if never saved), \
+or save-as with a different 'path'. Returns {path}. Fails with structured code document_busy or \
+document_changed if another process holds the write lock or the file changed on disk.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -59,9 +58,9 @@ fn list_op() -> OpSpec {
     OpSpec {
         name: "list",
         description: "List items, topmost first (z descending). Default entries are compact \
-summaries (id, kind, x/y, rotation, selected, kind-specific fields, group, link). Use 'ids' to \
-fetch specific item UUIDs (an unknown id errors the whole call) and 'full' to get complete item \
-JSON (the same representation stored in .prz files). Does not modify anything.",
+summaries (id, kind, x/y, rotation, selected, kind-specific fields, group, link). 'ids': fetch \
+specific UUIDs (unknown id errors the whole call); 'full': complete item JSON (as stored in \
+.prz). Does not modify anything.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -85,13 +84,11 @@ JSON (the same representation stored in .prz files). Does not modify anything.",
 fn select_op() -> OpSpec {
     OpSpec {
         name: "select",
-        description: "Change the item selection (session state only: no undo step, not saved as \
-document content). Returns {selected} = total selected count after the call. mode: 'replace' \
-(default; 'ids' [] deselects all), 'add' (add to selection; 'additive': true with no mode is the \
-legacy alias), 'toggle' (flip membership), 'remove' (deselect given ids), 'all' (select all items \
-except bound texts, which follow their containers) and 'none' (clear selection). 'ids' is required \
-for replace/add/toggle/remove and must not be given for all/none. Nonexistent ids in 'ids' are \
-skipped. Explicit 'ids' select exact items without expanding groups.",
+        description: "Change the selection (session state only: no undo step, not saved). \
+Returns {selected} = count after. mode: 'replace' (default; 'ids' [] deselects all), 'add' \
+('additive': true without mode = legacy 'add'), 'toggle', 'remove', 'all' (all except bound \
+texts), 'none'. 'ids' required for replace/add/toggle/remove, forbidden for all/none; unknown \
+ids skipped; explicit 'ids' select exact items without expanding groups.",
         input_schema: json!({
             "type": "object",
             "properties": {

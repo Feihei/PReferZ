@@ -3123,3 +3123,12 @@ G2–G8 其余问题的证据与修复见上文「G2–G8 代码审计问题批�
 - `ui()` 每帧顶部据 `current_file` / `dirty` / 只读状态计算窗口标题，仅在变化时发 `ViewportCommand::Title`。格式 `[* ]{文件名} — {所在目录} — PReferZ`，只读模式追加 `[只读]` / `(Read-only)` 后缀；未命名档用 i18n `Untitled` / `未命名` 文案；帮助窗口保持 `PReferZ Help`。
 - 新增 i18n 键 `WindowTitleUntitled` / `WindowTitleReadOnly`；纯函数 `window_title()` 单测 + kittest ui 级测试（断言 `Title` 命令只在变化时发出）。
 - **已人工复验**（2026-12-31，Feihei `cargo run` 确认通过）。
+
+## MCP 描述文案二轮瘦身（2026-12-31）
+
+> 只改工具/字段 `description` 文字，不动 schema 结构、字段名、枚举、默认值、校验与行为（spec §7.13）。
+
+- 压缩 `add`/`update`/`viewport`/`present`/`select`/`paste`/`copy`/`export`/`frame_preset`/`normalize`/`list`/`save`/`arrange`/`rotate`/`scale`/`flip`/`open` 等工具描述：删除与 schema 字段描述重复的信息，保留边界规则、默认值、幂等、undo 步数与返回结构。
+- 收紧 `start_binding`/`end_binding`（439/437 → 349/347 B，add/update 各一份）、`x`/`y`、`crop`、`label`、`container_id`、`width`/`height`、`export.ids` 字段描述。
+- 实测 `tools/list`（debug `--mcp`）：32,313 → **29,858 B（-7.6%）**；工具描述 -1,907 B、schema -547 B；相对最初 48,827 B 为 -38.9%。工具数仍 26。
+- 未做：`$defs`/`$ref` 结构去重（与 C1 平铺 union 决策冲突，客户端兼容不确定）、`readOnlyHint:false` 等微项。

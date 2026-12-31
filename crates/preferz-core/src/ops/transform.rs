@@ -42,9 +42,8 @@ fn rotate_op() -> OpSpec {
     OpSpec {
         name: "rotate",
         description: "Rotate items by 'angle' degrees (clockwise positive) around the common \
-visual center of all participating items (a single item rotates around its own center). \
-Applies to all kinds; bound text follows its container and is skipped. One undo step. \
-Returns {rotated, angle}.",
+visual center (a single item around its own center). Applies to all kinds; bound text follows \
+its container and is skipped. One undo step. Returns {rotated, angle}.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -65,10 +64,10 @@ Returns {rotated, angle}.",
 fn scale_op() -> OpSpec {
     OpSpec {
         name: "scale",
-        description: "Scale items uniformly by 'factor' (> 0) around the common visual center \
-of all participating items. Regular items scale their transform and position; free text \
-scales its font size and position; bound text follows its container and is skipped. \
-factor = 1 changes nothing. One undo step. Returns {scaled, factor}.",
+        description: "Scale items uniformly by 'factor' (> 0) around the common visual center. \
+Regular items scale their transform and position; free text scales its font size and position; \
+bound text follows its container and is skipped. factor = 1 changes nothing. One undo step. \
+Returns {scaled, factor}.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -91,8 +90,8 @@ fn flip_op() -> OpSpec {
     OpSpec {
         name: "flip",
         description: "Flip items horizontally or vertically by toggling the flip flag. Text \
-items have no mirror semantics and are skipped; the call fails when no target can be \
-flipped. One undo step. Returns {flipped, axis}.",
+items have no mirror semantics and are skipped; fails when no target can be flipped. One undo \
+step. Returns {flipped, axis}.",
         input_schema: json!({
             "type": "object",
             "properties": {
