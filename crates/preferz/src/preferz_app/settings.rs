@@ -480,11 +480,14 @@ impl PReferZApp {
         });
     }
 
-    /// 渲染「关于」窗口：显示当前版本（编译期 `CARGO_PKG_VERSION`）、仓库链接
-    /// 与手动「检查更新」。
+    /// 渲染「关于」窗口：显示当前版本（编译期 `CARGO_PKG_VERSION`）、仓库/反馈链接、
+    /// 复制诊断信息与手动「检查更新」；`link::DONATE_URL` 填好后自动多出赞助链接。
     pub(crate) fn render_about_window(&mut self, ctx: &egui::Context) {
         let mut open = self.about_open;
         let mut open_repo = false;
+        let mut open_feedback = false;
+        let mut open_donate: Option<&str> = None;
+        let mut copy_diagnostics = false;
         let mut open_release = false;
         let mut check_clicked = false;
         egui::Window::new(t(self.lang, T::AboutTitle))
@@ -505,6 +508,20 @@ impl PReferZApp {
                     ui.add_space(6.0);
                     if ui.link(t(self.lang, T::AboutRepository)).clicked() {
                         open_repo = true;
+                    }
+                    ui.add_space(4.0);
+                    if ui.link(t(self.lang, T::Feedback)).clicked() {
+                        open_feedback = true;
+                    }
+                    ui.add_space(6.0);
+                    if ui.button(t(self.lang, T::AboutCopyDiagnostics)).clicked() {
+                        copy_diagnostics = true;
+                    }
+                    if let Some(url) = super::link::DONATE_URL {
+                        ui.add_space(4.0);
+                        if ui.link(t(self.lang, T::AboutDonate)).clicked() {
+                            open_donate = Some(url);
+                        }
                     }
                     ui.add_space(8.0);
                     ui.separator();
@@ -546,6 +563,16 @@ impl PReferZApp {
         self.about_open = open;
         if open_repo {
             super::link::open_url_in_browser(env!("CARGO_PKG_REPOSITORY"));
+        }
+        if open_feedback {
+            super::link::open_url_in_browser(&super::link::feedback_url());
+        }
+        if let Some(url) = open_donate {
+            super::link::open_url_in_browser(url);
+        }
+        if copy_diagnostics {
+            ctx.copy_text(super::diagnostics_info(self.lang));
+            self.flash(t(self.lang, T::FlashDiagnosticsCopied));
         }
         if open_release {
             super::link::open_url_in_browser(&format!(

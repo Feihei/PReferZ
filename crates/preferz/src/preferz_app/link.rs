@@ -119,6 +119,15 @@ pub(crate) fn open_url_in_browser(url: &str) -> bool {
     open_with_system_handler(std::ffi::OsStr::new(url))
 }
 
+/// 「反馈与建议」入口：GitHub issue 新建页（有 issue 模板时展示模板选择器）。
+pub(crate) fn feedback_url() -> String {
+    format!("{}/issues/new/choose", env!("CARGO_PKG_REPOSITORY"))
+}
+
+/// 捐赠/赞助链接。暂无受捐账户时为 `None`（关于窗口不显示入口）；
+/// 开通后填入爱发电等页面 URL，「支持 PReferZ」链接自动出现。
+pub(crate) const DONATE_URL: Option<&str> = None;
+
 /// 用系统默认程序打开本地文件 / 文件夹（issue #1）。
 fn open_local_path(path: &Path) -> bool {
     open_with_system_handler(path.as_os_str())

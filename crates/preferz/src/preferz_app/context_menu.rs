@@ -196,6 +196,13 @@ impl PReferZApp {
             self.settings_open = true;
         }
         if ui
+            .button(format!("\u{1F4AC} {}", t(self.lang, T::Feedback)))
+            .clicked()
+        {
+            super::link::open_url_in_browser(&super::link::feedback_url());
+            ui.close();
+        }
+        if ui
             .button(format!("\u{2139} {}", t(self.lang, T::About)))
             .clicked()
         {

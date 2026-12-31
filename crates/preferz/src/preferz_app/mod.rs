@@ -1987,6 +1987,21 @@ fn window_title(
     }
 }
 
+/// 「复制诊断信息」文本：版本、OS（架构）、界面语言。给反馈 issue 贴环境用；
+/// 纯函数便于单测。调用点见 [`PReferZApp::render_about_window`]。
+fn diagnostics_info(lang: Lang) -> String {
+    format!(
+        "PReferZ {}\nOS: {} ({})\nLanguage: {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        match lang {
+            Lang::En => "en",
+            Lang::Zh => "zh-CN",
+        }
+    )
+}
+
 impl PReferZApp {
     /// 窗口标题跟随当前文档（文件名 + 所在目录 + 未保存 `*` / 未命名 / 只读标记）：
     /// 每帧在 `ui()` 开头调用；只有算出标题与上次不同才发 `ViewportCommand::Title`，
@@ -8390,6 +8405,29 @@ mod image_perf_tests {
         app.current_file = None;
         let t7 = run_title_frame(&mut app, &ctx, 0.12);
         assert_eq!(t7, vec!["未命名 — PReferZ".to_string()]);
+    }
+
+    // ───────── 反馈入口与诊断信息 ─────────
+
+    #[test]
+    fn diagnostics_info_lists_version_os_and_language() {
+        let en = diagnostics_info(Lang::En);
+        let zh = diagnostics_info(Lang::Zh);
+        for text in [&en, &zh] {
+            assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+            assert!(text.contains(std::env::consts::OS), "{text}");
+            assert!(text.contains(std::env::consts::ARCH), "{text}");
+        }
+        assert!(en.contains("Language: en"), "{en}");
+        assert!(zh.contains("Language: zh-CN"), "{zh}");
+    }
+
+    #[test]
+    fn feedback_url_points_to_issue_chooser() {
+        assert_eq!(
+            super::link::feedback_url(),
+            format!("{}/issues/new/choose", env!("CARGO_PKG_REPOSITORY"))
+        );
     }
 
     /// 以当前选区装配 GroupTransform 拖拽态（起始快照 = 选区当前状态）。
