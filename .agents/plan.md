@@ -66,6 +66,9 @@
 | T4 | 跨实例复制粘贴 | 仅 Windows 自定义剪贴板格式（非 Windows 退化为现状）；载荷 `{version, items, images:[{texture_id, bytes}]}`（JSON 头 + 原始图像字节分帧，不引新依赖，可选 flate2 压缩）；写入自定义格式同时保留单图写系统位图；读取优先级状态机不改（对方写剪贴板推进令牌自然走 SystemFirst）；版本号不识别则忽略并回退现有链路 | 新增剪贴板格式模块：`RegisterClipboardFormatW("PReferZ.Items")` + `OpenClipboard` / `SetClipboardData` / `GetClipboardData`（raw Win32，类似 `clipboard_token.rs`）；`actions.rs:143-162` `store_copied_items` 写入；`file_io.rs:516-574` `try_paste_system` 最前面探测自定义格式 → 反序列化 → 为 Pixmap 分配新 `texture_id` 并重建 `texture_bytes`/`rgba`/`texture`/`dirty` 缓存、推进 `next_texture_id` → 复用 `duplicate_items` + `AddItems`（新 UUID + 组/绑定/容器重映射，单条 undo） | 中大 ~350–550 行（含编解码单测；双实例行为需手工冒烟） |
 | — | 按类别全选（原反馈 #3） | **已取消**：诉求（图文混排批量改字号）由 T2 覆盖，不做独立入口与快捷键 | — | — |
 
+> **交付状态（2026-12-31）**：T1–T4 代码已交付并通过质量门（`09af178` / `9ec9c7a` / `10aa2c4` / `9c40cd3`），
+> 实现归档见 `CHANGELOG.md`「交互增强批次 T1–T4」。🔶 待人工 `cargo run` 复验通过后从本节清空。
+
 ---
 
 ## 远期 / 未决
