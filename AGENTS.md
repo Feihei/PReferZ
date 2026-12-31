@@ -116,8 +116,7 @@ JSONL 协议与 MCP stdio JSON-RPC 的**协议核心下沉在 `preferz-core/src/
 
 ## 发布流程
 
-手动流程（**不用** `cargo-release` / `scripts/release.ps1`——项目 `publish = false`
-不发 crates.io，cargo-release 的 crates.io 版本冲突检查无意义且本地网络不通）。
+手动流程（不用发布脚本，也不依赖 cargo-release——项目 `publish = false` 不发 crates.io）。
 
 ### 发布步骤（v0.4.0 起的惯例）
 
@@ -126,14 +125,13 @@ JSONL 协议与 MCP stdio JSON-RPC 的**协议核心下沉在 `preferz-core/src/
 2. 手动 bump 版本：根 `Cargo.toml` `[workspace.package] version`（三个 crate
    均 `version.workspace = true`，一处 bump 全同步）；跑 `cargo check` 更新
    `Cargo.lock`
-3. 提交：`chore: release vX.Y.Z`（先例 `e0549ca`）
-4. 手动打轻量 tag：`git tag vX.Y.Z`，然后 `git push && git push --tags`
-5. push 触发 GitHub Actions `.github/workflows/release.yml`，构建三平台产物并创建 GitHub Release
+3. 重跑 `cargo run -p preferz --example gen_help_doc` 刷新 `assets/help.prz` /
+   `assets/help-en.prz` 里的版本号
+4. 提交：`chore(release): ...`
+5. 手动打轻量 tag：`git tag vX.Y.Z`，然后 `git push && git push --tags`
+6. push 触发 GitHub Actions `.github/workflows/release.yml`，构建三平台产物并创建 GitHub Release
 
-### 残留配置（未清理，无害）
-
-- `Cargo.toml` — `[workspace.metadata.release]` 段（cargo-release 专用，不再使用）
-- `scripts/release.ps1` — 旧发布脚本（不再使用）
+note 写法与细节见 `.agents/release-notes/README.md`。
 
 ## Docs
 

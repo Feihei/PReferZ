@@ -1,6 +1,6 @@
 # Release Notes
 
-每个版本一份 release note，**文件名必须与发布 tag 完全一致**（`cargo-release` 默认 `v` 前缀）：
+每个版本一份 release note，**文件名必须与发布 tag 完全一致**（tag 使用 `v` 前缀，如 `v0.11.0`）：
 
 ```
 .agents/release-notes/
@@ -17,14 +17,14 @@
 release note 必须在**打 tag 之前**写好并提交。tag 一旦推送，CI 立刻开始构建，
 没有机会补文件。
 
-推荐流程：
+发布流程（手动，与根目录 `AGENTS.md`「发布流程」一致）：
 
 1. 写 `.agents/release-notes/v<next>.md`，从 [TEMPLATE.md](TEMPLATE.md) 复制
 2. 提交（可与功能提交分开，便于 `git log v0.1.0..HEAD --oneline` 归纳）
-3. `.\scripts\release.ps1 patch` —— 脚本会先校验 note 文件存在再 bump + tag
-4. 推 tag → CI 构建三平台产物并创建 Release，note 自动填入
+3. bump `Cargo.toml` 的 `[workspace.package] version` 到目标版本、跑 `cargo check` 更新 `Cargo.lock`，并重跑帮助文档生成器（见下方版本号同步提醒），提交
+4. 推 main + 手动打轻量 tag：`git tag v<next> && git push --tags` → CI 构建三平台产物并创建 Release，note 自动填入
 
-**版本号同步提醒**：内置帮助的中英文档（`assets/help.prz` / `assets/help-en.prz`）把 `v{CARGO_PKG_VERSION}` 写进了画布，由 `cargo run -p preferz --example gen_help_doc` 生成。`release.ps1` 用 cargo-release 一步 bump + tag，若直接跑，帮助页会停留在旧版本号；发版前需先 bump `Cargo.toml` 到目标版本、重跑生成器并提交，再打 tag。
+**版本号同步提醒**：内置帮助的中英文档（`assets/help.prz` / `assets/help-en.prz`）把 `v{CARGO_PKG_VERSION}` 写进了画布，由 `cargo run -p preferz --example gen_help_doc` 生成。bump 版本后必须重跑生成器并提交，否则帮助页会停留在旧版本号。
 
 ## 模板
 
