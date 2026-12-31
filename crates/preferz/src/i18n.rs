@@ -553,6 +553,11 @@ pub enum T {
     SaveConflictOverwrite,
     /// 「放弃并重载」按钮（丢弃本地改动并载入磁盘内容）。
     SaveConflictReload,
+    // ── 窗口标题 ──
+    /// 窗口标题里的未保存文档占位名（有文件时用文件名本身，不翻译）。
+    WindowTitleUntitled,
+    /// 窗口标题里的只读态标记（与标题主文以空格分隔）。
+    WindowTitleReadOnly,
 }
 
 /// 查表翻译。未命中的 key 返回 debug 字符串（开发期易发现遗漏）。
@@ -982,6 +987,8 @@ fn translate_en(key: T) -> &'static str {
         }
         T::SaveConflictOverwrite => "Overwrite",
         T::SaveConflictReload => "Discard && Reload",
+        T::WindowTitleUntitled => "Untitled",
+        T::WindowTitleReadOnly => "(Read-only)",
     }
 }
 
@@ -1398,6 +1405,8 @@ fn translate_zh(key: T) -> &'static str {
         }
         T::SaveConflictOverwrite => "覆盖保存",
         T::SaveConflictReload => "放弃并重载",
+        T::WindowTitleUntitled => "未命名",
+        T::WindowTitleReadOnly => "[只读]",
     }
 }
 

@@ -463,6 +463,12 @@ pub struct PReferZApp {
     present_anim: Option<(f32, CanvasVector)>,
     /// 当前打开的文件路径（保存时若 None 则弹出对话框）
     current_file: Option<PathBuf>,
+    /// 帮助实例标记（`--help-doc` 启动，见 `new_help_doc`）：窗口标题固定为
+    /// "PReferZ Help"，不因 `current_file` 恒为 None 显示成「未命名」。
+    is_help_doc: bool,
+    /// 最近一次下发给窗口的标题：仅当按当前状态算出的标题与它不同才发
+    /// `ViewportCommand::Title`（避免每帧触发 winit `set_title`）。
+    last_window_title: String,
     /// 当前磁盘文档的跨进程写锁状态（ADR-0009 / T1）：生命周期跟随
     /// `current_file`——打开/切换文档时经 `acquire_doc_lock` 获取；新建画布
     /// 释放；窗口关闭随 App Drop 自动释放。只读态 UI 与保存拦截见 T2。
@@ -1127,6 +1133,8 @@ impl PReferZApp {
             app_mode: AppMode::Edit,
             present_anim: None,
             current_file: None,
+            is_help_doc: false,
+            last_window_title: String::new(),
             doc_lock: DocLockState::NoDocument,
             clipboard_items: Vec::new(),
             clipboard_token_at_copy: None,
@@ -1217,6 +1225,8 @@ impl PReferZApp {
     /// 首帧即弹提示观感差）。
     pub fn new_help_doc(ctx: &egui::Context) -> Self {
         let mut app = Self::new();
+        // 标题固定为 "PReferZ Help"（见 `window_title`）：帮助实例不走文件路径。
+        app.is_help_doc = true;
         app.load_embedded_help(ctx);
         app
     }
@@ -1943,6 +1953,60 @@ fn edge_anchor_local(dir: FlowDir, w: f32, h: f32) -> (f32, f32) {
     }
 }
 
+/// 按当前文档状态拼窗口标题：`[* ]{文件名|未命名} — [{目录} — ]PReferZ[ 只读标记]`；
+/// 帮助实例固定 `PReferZ Help`。目录省略时（相对路径/根下无父目录）只剩文件名。
+/// 纯函数便于单测；调用点见 [`PReferZApp::sync_window_title`]。
+fn window_title(
+    current_file: Option<&Path>,
+    dirty: bool,
+    read_only: bool,
+    is_help_doc: bool,
+    lang: Lang,
+) -> String {
+    if is_help_doc {
+        return "PReferZ Help".to_string();
+    }
+    let star = if dirty { "* " } else { "" };
+    let base = match current_file {
+        Some(path) => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                Some(dir) => format!("{star}{name} — {} — PReferZ", dir.display()),
+                None => format!("{star}{name} — PReferZ"),
+            }
+        }
+        None => format!("{star}{} — PReferZ", t(lang, T::WindowTitleUntitled)),
+    };
+    if read_only {
+        format!("{base} {}", t(lang, T::WindowTitleReadOnly))
+    } else {
+        base
+    }
+}
+
+impl PReferZApp {
+    /// 窗口标题跟随当前文档（文件名 + 所在目录 + 未保存 `*` / 未命名 / 只读标记）：
+    /// 每帧在 `ui()` 开头调用；只有算出标题与上次不同才发 `ViewportCommand::Title`，
+    /// 避免每帧触发 winit `set_title`。打开/另存为/新建/MCP 改文档等所有改
+    /// `current_file` 的路径都由这一处兜住，不用逐个挂点。
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let title = window_title(
+            self.current_file.as_deref(),
+            self.dirty,
+            self.is_read_only(),
+            self.is_help_doc,
+            self.lang,
+        );
+        if title != self.last_window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_window_title = title;
+        }
+    }
+}
+
 impl eframe::App for PReferZApp {
     /// 隐藏/最小化窗口时的逻辑钩子（eframe 0.36）：UI pass 完全不跑，但
     /// `logic` 仍会被调用（任何线程的 `request_repaint` 都能唤醒）。
@@ -1971,6 +2035,9 @@ impl eframe::App for PReferZApp {
         // 函数体里 `ctx` 的原有类型零改动，又不会让 `ui` 被不可变借用而挡住后续 `&mut ui` 使用。
         let ctx_owned = ui.ctx().clone();
         let ctx = &ctx_owned;
+
+        // 窗口标题跟随当前文档（文件名 + 目录 + 未保存 `*` / 未命名 / 只读标记）；状态不变不下发。
+        self.sync_window_title(ctx);
 
         // 每帧重置连续编辑标记；本帧结束时据此决定是否结算待合并的拖拽编辑（Phase H）。
         self.prop_changed_this_frame = false;
@@ -8191,6 +8258,138 @@ mod image_perf_tests {
         assert!(app.set_canvas_locked(false));
         assert!(!app.canvas_locked);
         assert_eq!(app.dirty, dirty0);
+    }
+
+    // ───────── 窗口标题（文件名 + 目录 + 未保存 `*` / 未命名） ─────────
+
+    #[test]
+    fn window_title_formats_path_name_dirty_and_untitled() {
+        let file = Path::new("/tmp/docs/board.prz");
+        assert_eq!(
+            window_title(Some(file), false, false, false, Lang::Zh),
+            "board.prz — /tmp/docs — PReferZ",
+            "已存文档：文件名 — 目录 — 应用名"
+        );
+        assert_eq!(
+            window_title(Some(file), true, false, false, Lang::En),
+            "* board.prz — /tmp/docs — PReferZ",
+            "dirty 加 `* ` 前缀"
+        );
+        assert_eq!(
+            window_title(Some(Path::new("board.prz")), false, false, false, Lang::En),
+            "board.prz — PReferZ",
+            "无父目录时省略目录段"
+        );
+        assert_eq!(
+            window_title(None, false, false, false, Lang::Zh),
+            "未命名 — PReferZ"
+        );
+        assert_eq!(
+            window_title(None, true, false, false, Lang::En),
+            "* Untitled — PReferZ",
+            "未命名走 i18n 且同样带 dirty 前缀"
+        );
+        assert_eq!(
+            window_title(Some(file), false, true, false, Lang::Zh),
+            "board.prz — /tmp/docs — PReferZ [只读]",
+            "只读态加 [只读] 后缀"
+        );
+        assert_eq!(
+            window_title(Some(file), true, true, false, Lang::En),
+            "* board.prz — /tmp/docs — PReferZ (Read-only)",
+            "dirty 与只读可叠加"
+        );
+        assert_eq!(
+            window_title(None, false, true, false, Lang::Zh),
+            "未命名 — PReferZ [只读]",
+            "未命名只读同样带后缀"
+        );
+        assert_eq!(
+            window_title(Some(file), true, true, true, Lang::Zh),
+            "PReferZ Help",
+            "帮助实例标题固定，不跟随 current_file/dirty/只读"
+        );
+    }
+
+    /// 驱动一帧完整 `App::ui` 并取回本帧下发的 Title 命令。
+    fn run_title_frame(app: &mut PReferZApp, ctx: &egui::Context, t: f64) -> Vec<String> {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                time: Some(t),
+                screen_rect: Some(screen),
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                let mut frame = eframe::Frame::_new_kittest();
+                <PReferZApp as eframe::App>::ui(app, ui, &mut frame);
+            },
+        );
+        let titles: Vec<String> = out
+            .viewport_output
+            .values()
+            .flat_map(|vo| vo.commands.iter())
+            .filter_map(|c| match c {
+                egui::ViewportCommand::Title(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        out.textures_delta.clear();
+        titles
+    }
+
+    #[test]
+    fn ui_window_title_command_emitted_only_when_title_changes() {
+        let mut app = PReferZApp::new();
+        app.lang = Lang::Zh;
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::app_font_definitions());
+
+        // 首帧：未命名、干净。
+        let t1 = run_title_frame(&mut app, &ctx, 0.0);
+        assert_eq!(
+            t1,
+            vec!["未命名 — PReferZ".to_string()],
+            "首帧应下发未命名标题"
+        );
+
+        // 状态不变：不再下发（避免每帧触发 winit set_title）。
+        let t2 = run_title_frame(&mut app, &ctx, 0.02);
+        assert!(t2.is_empty(), "标题未变不应重复下发: {t2:?}");
+
+        // 换成已存的 dirty 文档：`* ` 前缀 + 文件名 + 目录。
+        app.current_file = Some(PathBuf::from("/tmp/docs/board.prz"));
+        app.dirty = true;
+        let t3 = run_title_frame(&mut app, &ctx, 0.04);
+        assert_eq!(
+            t3,
+            vec!["* board.prz — /tmp/docs — PReferZ".to_string()],
+            "改文档/变脏应重新下发标题"
+        );
+
+        // 保存完成（dirty 清零）：`*` 消失。
+        app.dirty = false;
+        let t4 = run_title_frame(&mut app, &ctx, 0.06);
+        assert_eq!(t4, vec!["board.prz — /tmp/docs — PReferZ".to_string()]);
+
+        // 只读态（写锁被另一窗口持有）：追加 [只读] 后缀。
+        app.doc_lock = DocLockState::ReadOnly { holder: None };
+        let t5 = run_title_frame(&mut app, &ctx, 0.08);
+        assert_eq!(
+            t5,
+            vec!["board.prz — /tmp/docs — PReferZ [只读]".to_string()],
+            "进只读态应追加只读标记"
+        );
+
+        // 升级回可写：后缀消失。
+        app.doc_lock = DocLockState::NoDocument;
+        let t6 = run_title_frame(&mut app, &ctx, 0.10);
+        assert_eq!(t6, vec!["board.prz — /tmp/docs — PReferZ".to_string()]);
+
+        // 新建空白画布：回到未命名。
+        app.current_file = None;
+        let t7 = run_title_frame(&mut app, &ctx, 0.12);
+        assert_eq!(t7, vec!["未命名 — PReferZ".to_string()]);
     }
 
     /// 以当前选区装配 GroupTransform 拖拽态（起始快照 = 选区当前状态）。
