@@ -44,7 +44,7 @@
 | 方法 | 适用栈 | 行为 |
 |---|---|---|
 | `server/discover` | 现代专属 | 必须实现。缺现代 `_meta` → `-32602`。结果字段：`resultType:"complete"`、`supportedVersions:["2026-07-28"]`、`capabilities:{tools:{}}`、`instructions`、`ttlMs`、`cacheScope`；**无顶层 `serverInfo`**，身份在 `result._meta["io.modelcontextprotocol/serverInfo"]`（见 §4） |
-| `tools/list` | 两栈 | 37 工具按**字典序**确定性排列；结果带 `resultType`、`ttlMs`、`cacheScope`，以及统一的 `_meta.serverInfo` |
+| `tools/list` | 两栈 | 34 工具按**字典序**确定性排列；结果带 `resultType`、`ttlMs`、`cacheScope`，以及统一的 `_meta.serverInfo` |
 | `tools/call` | 两栈 | 未知工具 → JSON-RPC `-32602`（协议错误示例：`Unknown tool: <name>`）；缺 `name`/`arguments` 非对象 → `-32602`；参数错误与领域失败 → `isError:true` 的 result（会话不死）；成功 result 带 `content`（序列化 JSON 的 text block）+ `resultType:"complete"` + `_meta.serverInfo`，**不带** `ttlMs`/`cacheScope` |
 | `initialize` | 仅旧栈 | 现代 `_meta` 调用 → `-32601`（现代栈无握手）。旧栈版本协商集合：`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`；客户端报其他版本（**含 `2026-07-28`**）一律协商到 `2025-11-25`。回 `protocolVersion` / `capabilities` / `serverInfo`（旧栈契约顶层字段）/ `instructions`，另附带结果 `_meta.serverInfo` |
 | `ping` | 仅旧栈 | 现代 → `-32601`（已移除）；旧栈 → `{}` 外加结果 `_meta.serverInfo` |
@@ -75,14 +75,15 @@
 
 ## 5. 工具表与 schema 约定
 
-- 37 个工具（X3 / S4 后）：7 个手写非注册表工具（`delete` `new` `redo` `screenshot`
-  `stats` `undo` `update`）+ 30 个 ops 注册表工具——S2 的 11 个文档操作（`arrange` `crop`
-  `flip` `frame_preset` `frame_renumber` `group` `move` `normalize` `rotate` `scale`
-  `z_order`）、S3 迁移的 6 个创建类（`add_chart` `add_image` `add_item` `add_mermaid`
+- 34 个工具（X3 / S4 后；2026-12-31 起）：7 个手写非注册表工具（`delete` `new` `redo` `screenshot`
+  `stats` `undo` `update`）+ 27 个 ops 注册表工具——S2 的 9 个文档操作（`arrange`
+  `flip` `frame_preset` `frame_renumber` `move` `normalize` `rotate` `scale`）、
+  S3 迁移的 6 个创建类（`add_chart` `add_image` `add_item` `add_mermaid`
   `add_shape` `add_text`）、C1 新增的 4 个创建类（`add_elbow` `add_freedraw` `add_line`
   `add_polygon`）、X1 新增的 `export`（§7.4）、X2 新增的 `present` / `viewport`（§7.5）、
   X3 触发 S4 迁入的 4 个会话/文件与选择命令（`list` `open` `save` `select`，§7.6）与
-  X3 新增的 2 个剪贴板命令（`copy` `paste`，§7.7）；
+  X3 新增的 2 个剪贴板命令（`copy` `paste`，§7.7）；原独立 `crop` / `group` / `z_order`
+  三个工具与 `update` 字段完全同义，已于 2026-12-31 移除（§7.11）。
   合并后按名称字典序输出；`readOnlyHint` 只给只读工具，`destructiveHint` 只给 `delete`。
 - 工具 schema 必须与实际接受参数一致：`add_shape` 的 `inputSchema` 已声明实现接受的全部
   别名——`shape.enum = ["rectangle","rect","ellipse","circle","diamond"]`，
@@ -317,9 +318,14 @@ pub struct OpSpec {
 | 适用性 | 操作按 kind 跳过不适用目标（混选合法）；若某操作对全部目标都不适用 → 错误（不静默 no-op）。`arrange` 无目标时保持旧错误 `nothing to arrange` |
 | 先校验后应用 | 参数类型/范围、目标存在性、crop 越界、preset 名称等在写入前校验完毕；任一错误不改文档、不入 undo |
 | 单条 undo | 一次调用至多一条命令（多命令类操作装入一条 `MultiCommand`）；无实际变化不入栈，计数返回 0 |
-| 与 update 同源 | `group` / `z_order` / `crop` 与 `update` 对应字段共用 `props::plan_group` / `props::plan_z_order` / `props::plan_crop_change`；画框预设几何与 GUI 共用 `item::frame_preset_spec` / `item::frame_geom_for_preset` |
+| 与 update 同源 | `update.group` / `update.z_order` / `update.crop` 共用 `props::plan_group` / `props::plan_z_order` / `props::plan_crop_change`（原独立 `group` / `z_order` / `crop` 工具 2026-12-31 移除，见 §7.11）；画框预设几何与 GUI 共用 `item::frame_preset_spec` / `item::frame_geom_for_preset` |
 
 ### 7.2 操作清单
+
+> **2026-12-31 移除**：`crop` / `group` / `z_order` 三个独立 op 原在此表，行为与
+> `update.crop` / `update.group` / `update.z_order` 完全同义（共用 `props::plan_crop_change` /
+> `plan_group` / `plan_z_order`），为工具表瘦身已从注册表与 JSONL/MCP 命令集删除——
+> 改走 `update` 对应字段。见 §7.11。
 
 | op | 参数 | 语义 | 返回 |
 |---|---|---|---|
@@ -327,11 +333,8 @@ pub struct OpSpec {
 | `rotate` | `ids?`、`angle`（度，必填有限数） | 相对旋转增量（屏幕坐标顺时针为正）；绕全部参与目标视觉包围盒（AABB 并集）中心的**公共中心**刚体旋转（单目标即绕自身视觉中心）；自由 Text 可旋转；绑定文字随容器 → 跳过 | `{rotated, angle}` |
 | `scale` | `ids?`、`factor`（>0 有限数） | 等比缩放，绕参与目标公共视觉中心：普通项 `scale *= factor` 且 `pos` 绕中心缩放；自由 Text 改 `font_size`（夹在 `TEXT_FONT_SIZE_MIN..MAX`）并随中心缩放位置；绑定文字跳过；`factor=1` 不入栈 | `{scaled, factor}` |
 | `flip` | `ids?`、`axis: horizontal\|vertical` | 切换目标翻转开关（绝对布尔见 `update.flip_h/flip_v`）；Text 无镜像语义 → 跳过，全为 Text 时报错；实现走 `FlipItems`（undo 自反） | `{flipped, axis}` |
-| `crop` | `ids?`、`crop: {x,y,width,height} \| null`（必填键） | 与 `update.crop` 同语义（原图像素坐标、越界报错、整图归一 null、保持可见区原位）；仅作用于 Pixmap 目标，跳过其余；每项 `CropItems` 装入一条 `MultiCommand` | `{cropped}` |
 | `normalize` | `ids?`、`mode: width\|height\|area`、`target?`（>0） | 仅作用于 Pixmap 目标（跳过其余；无 Pixmap 报错）；`target` 缺省取首个目标当前宽度/高度/面积（显式 `ids` 按给出顺序，选区按 z 升序取首个），此时需 ≥2 个 Pixmap 目标；用 `NormalizeItems`（等比缩放、不改位置）；无变化不入栈 | `{normalized, target}` |
 | `arrange` | `ids?`、`mode?: linear\|grid\|optimal`（默认 optimal）、`spacing?`（默认 16）、`x?`、`y?` | 同旧 `arrange`（迁移）：`ids` 缺省整场景且排除绑定文本；`x`/`y` 任一给出时布局左上角落在该点（缺省轴按 0），都不给保持参与项当前包围盒左上角；位移小于 1e-4 不记 | `{arranged}` |
-| `group` | `ids?`、`action?: group\|ungroup`（默认 group） | `group`：全部目标编为一组（需 ≥2 目标，新组 id；已属别组则换组）；`ungroup`：仅解组已编组目标（其余忽略，无可解组则不入栈）；与 `update.group` 共用 `props::plan_group` | `{grouped}` 或 `{ungrouped}` |
-| `z_order` | `ids?`、`mode: front\|back\|forward\|backward`（必填） | 与 `update.z_order` 共用 `props::plan_z_order`：多目标先按当前 z 排序；Frame 恒底层不参与（跳过；全为 Frame 报错） | `{reordered, mode}` |
 | `frame_preset` | `ids?`、`preset` | `preset ∈ 16:9 / 16:10 / 4:3 / 3:2 / 1:1 / a4_portrait / a4_landscape`；仅作用于 Frame 目标（跳过其余；无 Frame 报错）。比例预设保持当前有效长边、中心锚定、scale 归 1；纸张预设固定像素（A4 按 96 DPI：794×1123 / 1123×794）；同时解除「跟随全局比例」（`follow_global=false`），与 GUI `apply_frame_preset` 同语义；整批 `SetFrameSize` + `SetFrameFollowGlobal` 一条 `MultiCommand`；无变化不入栈 | `{applied, preset}` |
 | `frame_renumber` | `ids?`、`number`（整数 ≥1，必填） | 目标必须恰好一个 Frame（否则报错）；与当前编号相同不入栈；否则走 `Scene::plan_frame_renumber` + `RenumberFrame`（编号冲突时其余画框顺移 +1，同 GUI 编号角标编辑） | `{renumbered, number, shifted}` |
 
@@ -572,7 +575,8 @@ pub struct OpSpec {
   样式与参数校验（点数下限、闭合线 `fill`、箭头枚举、`pressures` 长度/范围）。
 - schema↔实现一致性：`tools.rs` 遍历 ops 生成工具，断言 `tools/list` 含全部注册表 op 且
   与 `ops::all()` 一一对应；`add_shape` schema 枚举/别名与实现一致。
-- 集成 `crates/preferz/tests/mcp.rs`：新 op 经 `tools/call` 端到端（至少 `rotate`/`crop`/`z_order`，
+- 集成 `crates/preferz/tests/mcp.rs`：新 op 经 `tools/call` 端到端（至少 `rotate` 与
+  `update` 的 crop / z_order 字段——原独立 `crop` / `z_order` 工具 2026-12-31 移除，见 §7.11，
   以及创建类 `add_line`/`add_freedraw` 等）；`export` headless 返回结构化 `isError`
   （空画布报 `nothing to export`，有 item 报 GUI 指引），会话存活。
 - X2 锚点：`ops/tests.rs` 的 `viewport_zoom_center_fit_reset_and_validation`（zoom 钳制、
@@ -588,14 +592,15 @@ pub struct OpSpec {
   （open/save/list/select 命中 ops 表、list 只读与摘要、宿主 busy 错误经 `dispatch` 后
   JSONL 响应保留 `code`）、`copy_paste_bound_text_placement_and_undo`（容器连带绑定文字、
   成对 `x`/`y` 定位与默认 +10 偏移、新 id/组/端点绑定重映射、z 置顶、单条 undo 回滚与
-  redo、空缓冲与单边坐标错误不改文档）；schema↔实现断言 `ops` 30 个 + 手写 7 个 =
-  37 个工具，`list` 的 `readOnlyHint` 为 true；`select` schema 覆盖 `mode`/`ids`/`additive`。
+  redo、空缓冲与单边坐标错误不改文档）；schema↔实现断言 `ops` 27 个 + 手写 7 个 =
+  34 个工具（2026-12-31 删 3 个 redundant op 后），`list` 的 `readOnlyHint` 为 true；`select` schema 覆盖 `mode`/`ids`/`additive`。
 
 ### 7.10 C2 创建参数与 `update` 字段表对齐（2026-12-29）
 
 > 目标：创建时可直接带 `link` 与样式（及适用线类的 `label` / 端点绑定、线类的 `color`
 > 对齐字段），创建后复用**同一份 `props::PropPatch` + `props::plan` 字段引擎**，不再为
-> 创建另写一套会与 `update` 漂移的样式校验/联动逻辑。工具总数不变（37 = 手写 7 + ops 30），
+> 创建另写一套会与 `update` 漂移的样式校验/联动逻辑。工具总数不变（当时 37 = 手写 7 + ops 30；
+> 2026-12-31 瘦身后为 34 = 7 + 27，见 §7.11），
 > 不新增工具名；所有既有参数、默认值、返回结构与报错文案保持不变。
 
 - **同源预演机制（core L1 纯计算 + 单条 `AddItem`）**：
@@ -623,7 +628,7 @@ pub struct OpSpec {
   - 所有 op：`x` / `y`（保留创建左上角 / 点列 AABB 语义，防止二次平移）、`width` / `height`
     （`add_shape` 中它们是 `w` / `h` 的既有别名，`update` 中则专属于 Frame）、
     `rotation` / `flip_h` / `flip_v`（几何变换，创建后用 `update` / `rotate` / `flip`）、
-    `z_order` / `group`（创建后用 `z_order` / `group` 操作）。
+    `z_order` / `group`（创建后用 `update` 的 `z_order` / `group` 字段；原独立工具已移除）。
   - 各 op 的既有构造参数（下表「已由 base 处理（排除）」列）。`color` 在 `add_text` 与
     `add_freedraw` 上既是 base 参数又与 `update` 同名同义，直接走 base，不进 patch。
 
@@ -685,6 +690,32 @@ pub struct OpSpec {
     `add_shape` 带 `color`/`dash`/`fill_style`/`sloppiness`/`link` 一步创建并 `list` 回读、
     一次 `undo` 即移除、`add_chart` 带 `color`/`sloppiness` 生效、`stroke`+`color` 冲突
     返回 `isError: true` 且不产生残留元素、会话继续可用。
+
+### 7.11 工具表瘦身：删除冗余 op + 压缩 schema 文本（2026-12-31）
+
+> 动机：37 个工具的 `tools/list` 实测 48,827 B ≈ 12–13k tokens，随每次会话常驻上下文；
+> 其中 12.1 KB 是跨工具**逐字节相同**的字段 schema（`add_*` 共享字段占 10.4 KB）。
+
+- **B — 删 3 个与 `update` 完全同义的 op**：`crop` / `group` / `z_order` 从 `ops` 注册表
+  移除（`ops/organize.rs` 整文件删除，`ops/pixmap.rs` 只留 `normalize`），JSONL 命令与
+  MCP 工具同步消失——三者行为与 `update.crop` / `update.group` / `update.z_order` 完全
+  等价（共用 `props::plan_crop_change` / `plan_group` / `plan_z_order`；`update` 的 40 字段
+  表本身不动）。`update` 仍是多字段编辑入口；单参数便捷工具保留（`move` / `rotate` /
+  `scale` / `flip` 的相对语义 `update` 的绝对字段不可替代）。工具 37 → **34**，ops 30 → **27**。
+- **A — 压缩跨工具重复的字段描述**：`props::field_specs` 中在 `update` 与多个 `add_*`
+  重复出现的字段描述缩短（`start_binding`/`end_binding`、`label`、`crop`、`container_id`、
+  `x`/`y`、`link`、`width`/`height`、`labels`/`values`、`start_arrow`/`end_arrow`、`fill_style`、
+  `stroke_width`），只保留约束与单位；`ids` 共享描述（15 处）与 `update` / `screenshot`
+  工具描述缩短；`add_*` 描述里不再重复列举 schema 已声明的共享字段名
+  （"Also accepts update-aligned fields: …" 改为 "Also takes the update-aligned fields in
+  the schema."）。工具名、字段名、枚举值、默认值均不变。
+- 实测（debug 二进制 `--mcp` 走 initialize + `tools/list`）：**48,827 → 43,157 B（-11.6%）**，
+  其中 B −2.56 KB、A −3.11 KB。剩余大头是 `add_*` 之间仍重复的共享字段 schema（~9 KB）
+  与 `update` 的字段表，属结构问题——治理方案见后续 C（`add` 单工具 + `kind`），未实施。
+- 测试锚点：`tools.rs::has_thirty_four_tools_unique_and_sorted`（7 + 27 = 34）、
+  `ops/tests.rs::registry_is_sorted_unique_and_every_op_is_dispatchable`（`all().len() == 27`）、
+  `rpc/mcp.rs` 的 tools/list 计数、`tests/mcp.rs` 的 34 断言与 `ops_registry_tools_end_to_end`
+  （crop / z_order 改走 `update` 字段，单条 undo 不变）。
 
 ## 8. 回归测试锚点
 

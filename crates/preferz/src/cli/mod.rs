@@ -71,8 +71,8 @@ COMMANDS:
     select, select_all, deselect, delete, undo, redo,
     add_shape, add_text, add_item, add_mermaid, add_chart, add_image,
     add_line, add_polygon, add_elbow, add_freedraw,
-    update, move, rotate, scale, flip, crop, normalize, arrange,
-    group, z_order, frame_preset, frame_renumber, export,
+    update, move, rotate, scale, flip, normalize, arrange,
+    frame_preset, frame_renumber, export,
     viewport, present, copy, paste
 
 NOTES:
@@ -85,8 +85,8 @@ NOTES:
       omit ids to use the selection. One undo step per call; unknown or
       inapplicable fields fail before any change. See the MCP tool schema /
       .agents/specs/mcp-protocol.md §6 for the full field list.
-    - Document ops (move / rotate / scale / flip / crop / normalize /
-      arrange / group / z_order / frame_preset / frame_renumber) take
+    - Document ops (move / rotate / scale / flip / normalize /
+      arrange / frame_preset / frame_renumber) take
       \"ids\" (default: current selection; arrange defaults to the whole
       scene), skip inapplicable targets, validate everything before
       writing, and push at most one undo step (none if nothing changes).

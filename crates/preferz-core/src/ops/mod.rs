@@ -24,7 +24,6 @@ mod create;
 mod export;
 mod frame;
 mod layout;
-mod organize;
 mod pixmap;
 mod session;
 mod transform;
@@ -117,7 +116,6 @@ static OPS: LazyLock<Vec<OpSpec>> = LazyLock::new(|| {
     ops.extend(layout::specs());
     ops.extend(pixmap::specs());
     ops.extend(frame::specs());
-    ops.extend(organize::specs());
     ops.extend(create::specs());
     ops.extend(export::specs());
     ops.extend(app::specs());
@@ -144,7 +142,7 @@ pub(super) fn ids_property() -> Value {
     json!({
         "type": "array",
         "items": {"type": "string"},
-        "description": "Target item UUIDs; omit to use the current selection"
+        "description": "Item UUIDs; omit = current selection"
     })
 }
 

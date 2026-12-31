@@ -151,10 +151,8 @@ fn add_shape_op() -> OpSpec {
     OpSpec {
         name: "add_shape",
         description: "Create a basic shape (rectangle / ellipse / diamond) at (x, y) with \
-size w×h. Aliases accepted: 'rect' for 'rectangle', 'circle' for 'ellipse', and \
-'width'/'height' for 'w'/'h'. Also accepts update-aligned fields: link, color (alias of \
-'stroke'; pass only one), dash, fill_style, sloppiness, roundness (rectangle only). \
-One undo step. Returns the new item id.",
+size w×h. Aliases: 'rect' = rectangle, 'circle' = ellipse, 'width'/'height' = 'w'/'h'. \
+Also takes the update-aligned fields in the schema. Returns the new item id.",
         input_schema: shared_schema(
             json!({
                 "type": "object",
@@ -194,8 +192,8 @@ One undo step. Returns the new item id.",
 fn add_text_op() -> OpSpec {
     OpSpec {
         name: "add_text",
-        description: "Create a free text item at (x, y). Also accepts update-aligned fields: \
-link, background, font_family, align_h, align_v. Returns the new item id.",
+        description: "Create a free text item at (x, y). Also takes the update-aligned fields \
+in the schema. Returns the new item id.",
         input_schema: shared_schema(
             json!({
                 "type": "object",
@@ -274,11 +272,9 @@ undo step. Anchor (x, y) is the top-left of the generated bounding box.",
 fn add_chart_op() -> OpSpec {
     OpSpec {
         name: "add_chart",
-        description: "Create a single-series bar or line chart from two-column data. \
-Provide EITHER 'data' (TSV/CSV text: label<TAB>value per line, same parser as GUI \
-clipboard paste) OR 'labels' + 'values' arrays. The chart is placed with its \
-top-left corner at (x, y). Also accepts update-aligned fields: link, color (series \
-color), stroke_width, sloppiness.",
+        description: "Create a single-series bar or line chart from two-column data: either \
+'data' (TSV/CSV text, label<TAB>value per line) or 'labels' + 'values' arrays. Top-left \
+corner at (x, y). Also takes the update-aligned fields in the schema.",
         input_schema: shared_schema(
             json!({
                 "type": "object",
@@ -319,9 +315,9 @@ fn add_image_op() -> OpSpec {
     OpSpec {
         name: "add_image",
         description: "Import an image file from disk as a picture item. Decodes the file \
-(absolute path), registers the asset so save embeds it into the .prz. Also accepts \
-update-aligned fields: link, opacity, grayscale, crop. One undo \
-step. Returns the new item id and sizes (original width/height, displayed w/h).",
+(absolute path), registers the asset so save embeds it into the .prz. Also takes the \
+update-aligned fields in the schema. Returns the new item id and sizes (original \
+width/height, displayed w/h).",
         input_schema: shared_schema(
             json!({
                 "type": "object",
@@ -349,12 +345,10 @@ step. Returns the new item id and sizes (original width/height, displayed w/h)."
 fn add_line_op() -> OpSpec {
     OpSpec {
         name: "add_line",
-        description: "Create a polyline (straight or curved path) from explicit points in \
-canvas coordinates. Use closed:true for a closed shape (requires >= 3 points) which can \
-take a fill; arrowheads are optional at either end. Points are normalized to the item's \
-bounding box automatically. Also accepts update-aligned fields: link, color (alias of \
-'stroke'; pass only one), dash, fill_style, sloppiness, label, start_binding, end_binding. \
-One undo step. Returns the new item id.",
+        description: "Create a polyline (straight or curved) from points in canvas coordinates. \
+closed:true makes a closed shape (needs >= 3 points, can take a fill); arrowheads optional \
+at either end. Points are normalized to the item's bounding box. Also takes the \
+update-aligned fields in the schema. Returns the new item id.",
         input_schema: shared_schema(
             json!({
                 "type": "object",
@@ -408,11 +402,10 @@ One undo step. Returns the new item id.",
 fn add_polygon_op() -> OpSpec {
     OpSpec {
         name: "add_polygon",
-        description: "Create a closed polygon from explicit points in canvas coordinates \
-(at least 3 points, e.g. a triangle or pentagon). Optional curved sides via curve_type and \
-an optional fill. Points are normalized to the item's bounding box automatically. Also \
-accepts update-aligned fields: link, color (alias of 'stroke'; pass only one), dash, \
-fill_style, sloppiness, label. One undo step. Returns the new item id.",
+        description: "Create a closed polygon from points in canvas coordinates (at least 3, \
+e.g. a triangle or pentagon). Optional curved sides (curve_type) and fill. Points are \
+normalized to the item's bounding box. Also takes the update-aligned fields in the schema. \
+Returns the new item id.",
         input_schema: shared_schema(
             json!({
                 "type": "object",
@@ -451,12 +444,10 @@ fill_style, sloppiness, label. One undo step. Returns the new item id.",
 fn add_elbow_op() -> OpSpec {
     OpSpec {
         name: "add_elbow",
-        description: "Create an orthogonal (elbow) connector between two canvas points. \
-Routing is derived automatically from the two endpoints; an arrowhead at the end is enabled \
-by default (pass end_arrow: null to remove it; start_arrow optional). roundness rounds the \
-corners (0..1). Also accepts update-aligned fields: link, color (alias of 'stroke'; pass \
-only one), dash, sloppiness, label, start_binding, end_binding. One undo step. \
-Returns the new item id.",
+        description: "Create an orthogonal (elbow) connector between two canvas points; \
+routing is derived from the endpoints. An arrowhead at the end is on by default (end_arrow: \
+null removes it; start_arrow optional); roundness rounds corners (0..1). Also takes the \
+update-aligned fields in the schema. Returns the new item id.",
         input_schema: shared_schema(
             json!({
                 "type": "object",
@@ -513,7 +504,7 @@ fn add_freedraw_op() -> OpSpec {
         description: "Create a freehand ink stroke from explicit canvas points (at least 2). \
 Optional per-point pressures in (0, 1] (default 1.0 = uniform width); stroke_width is the \
 base pen width in canvas px (default 4); color is the ink color. Points are stored as given \
-(no smoothing). Also accepts update-aligned field: link. One undo step. Returns the new item id.",
+(no smoothing). Returns the new item id.",
         input_schema: shared_schema(
             json!({
                 "type": "object",

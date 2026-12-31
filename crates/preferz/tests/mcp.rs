@@ -132,11 +132,11 @@ fn legacy_stack_full_session() {
         "preferz"
     );
 
-    // 3) tools/list：37 个工具 + 缓存元数据
+    // 3) tools/list：34 个工具 + 缓存元数据
     p.send(&rpc(3, "tools/list", json!({})));
     let resp = p.read();
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 34);
     assert!(tools.iter().any(|t| t["name"] == "add_mermaid"));
     assert!(tools.iter().any(|t| t["name"] == "add_chart"));
     assert!(tools.iter().any(|t| t["name"] == "add_image"));
@@ -145,10 +145,7 @@ fn legacy_stack_full_session() {
         "rotate",
         "scale",
         "flip",
-        "crop",
         "normalize",
-        "group",
-        "z_order",
         "frame_preset",
         "frame_renumber",
         "move",
@@ -817,8 +814,8 @@ fn update_tool_end_to_end() {
     assert!(status.success());
 }
 
-/// ops 注册表工具端到端：rotate / crop / z_order 经 `tools/call` 落到同一 undo
-/// 通道（spec §7.3）。
+/// ops 注册表工具端到端：rotate 与 `update` 的 crop / z_order 字段经 `tools/call`
+/// 落到同一 undo 通道（spec §7.3）。
 #[test]
 fn ops_registry_tools_end_to_end() {
     let dir = std::env::temp_dir().join(format!(
@@ -909,15 +906,16 @@ fn ops_registry_tools_end_to_end() {
         "{full}"
     );
 
-    // crop：对导入图片裁切 → full list 可见 crop 字段
+    // crop（`update` 字段；原独立 `crop` 工具已移除）：对导入图片裁切 → full list 可见 crop 字段
     let inner = call(
         &mut p,
         9,
-        "crop",
+        "update",
         json!({"ids": [pix], "crop": {"x": 8.0, "y": 4.0, "width": 32.0, "height": 16.0}}),
     );
     assert_eq!(inner["ok"], true, "{inner}");
-    assert_eq!(inner["cropped"], 1);
+    assert_eq!(inner["updated"], 1);
+    assert_eq!(inner["changed"], true);
     let full = call(&mut p, 10, "list", json!({"ids": [pix], "full": true}));
     let crop = &full["items"][0]["kind"]["Pixmap"]["crop"];
     assert_eq!(crop["x"], 8.0, "{full}");
@@ -925,11 +923,16 @@ fn ops_registry_tools_end_to_end() {
     assert_eq!(crop["width"], 32.0, "{full}");
     assert_eq!(crop["height"], 16.0, "{full}");
 
-    // z_order：把 s1 提到最前，s1.z > s2.z
-    let inner = call(&mut p, 11, "z_order", json!({"ids": [s1], "mode": "front"}));
+    // z_order（`update` 字段；原独立 `z_order` 工具已移除）：把 s1 提到最前，s1.z > s2.z
+    let inner = call(
+        &mut p,
+        11,
+        "update",
+        json!({"ids": [s1], "z_order": "front"}),
+    );
     assert_eq!(inner["ok"], true, "{inner}");
-    assert_eq!(inner["reordered"], 1);
-    assert_eq!(inner["mode"], "front");
+    assert_eq!(inner["updated"], 1);
+    assert_eq!(inner["changed"], true);
     let summary = call(&mut p, 12, "list", json!({"ids": [s1, s2]}));
     let z1 = summary["items"]
         .as_array()
@@ -949,12 +952,12 @@ fn ops_registry_tools_end_to_end() {
         .unwrap();
     assert!(z1 > z2, "{summary}");
 
-    // 工具级失败（crop 越界）→ isError result，会话不死
+    // 工具级失败（update.crop 越界）→ isError result，会话不死
     p.send(&rpc(
         13,
         "tools/call",
         json!({
-            "name": "crop",
+            "name": "update",
             "arguments": {
                 "ids": [pix],
                 "crop": {"x": 60.0, "y": 0.0, "width": 32.0, "height": 16.0}
@@ -976,11 +979,11 @@ fn ops_registry_tools_end_to_end() {
     let inner = call(
         &mut p,
         15,
-        "crop",
+        "update",
         json!({"ids": [pix], "crop": {"x": 8.0, "y": 4.0, "width": 32.0, "height": 16.0}}),
     );
     assert_eq!(inner["ok"], true, "{inner}");
-    assert_eq!(inner["cropped"], 0);
+    assert_eq!(inner["changed"], false);
 
     p.close_stdin();
     let status = p.child.wait().expect("wait after EOF");
@@ -1788,7 +1791,7 @@ fn c2_creation_style_fields_end_to_end() {
 
     p.send(&rpc(2, "tools/list", json!({})));
     let tools = p.read()["result"]["tools"].as_array().unwrap().clone();
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 34);
     for (name, fields) in [
         ("add_shape", &["link", "sloppiness", "dash", "color"][..]),
         ("add_line", &["label", "start_binding", "fill_style"][..]),

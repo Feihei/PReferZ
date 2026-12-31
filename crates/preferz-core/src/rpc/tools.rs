@@ -1,9 +1,11 @@
-//! MCP 工具表：37 个工具的 schema（`tools/list` 返回值）。
+//! MCP 工具表：34 个工具的 schema（`tools/list` 返回值）。
 //!
 //! 设计约定：
 //! - 表按名称**字典序排列**（2026-07-28 spec 要求工具列表确定性排序）；合并手写
 //!   非注册表工具与 `ops` 注册表（S2）后统一排序。
-//! - 注册表工具（`ops::all()` 的 30 个：S2 的 11 个文档操作 + S3 迁移的 6 个创建类 +
+//! - 注册表工具（`ops::all()` 的 27 个：S2 的 9 个文档操作（原 11 个中的 `crop` /
+//!   `group` / `z_order` 与 `update` 字段完全同语义，2026-12-31 移除，改走
+//!   `update.crop` / `update.group` / `update.z_order`）+ S3 迁移的 6 个创建类 +
 //!   C1 新增的 4 个创建类 + X1 `export` + X2 `present`/`viewport` + S4（X3 触发）迁入的
 //!   `open`/`save`/`list`/`select` + X3 新增的 `copy`/`paste`）的 `description` /
 //!   `inputSchema` / annotations 直接取自 [`crate::ops::all`]，与 dispatch 查表执行
@@ -44,7 +46,7 @@ omitted). Deleting a closed shape also deletes its bound texts. One undo step.",
                     "ids": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Item UUIDs; omit to use the current selection"
+                        "description": "Item UUIDs; omit = current selection"
                     }
                 }
             }),
@@ -68,10 +70,9 @@ current file connection.",
         },
         ToolDef {
             name: "screenshot",
-            description: "Capture the visible GUI window viewport as a PNG image, returned as \
-MCP image content. Use this to visually verify what the canvas actually looks \
-like after making changes. Requires a running GUI instance (headless mode has \
-no renderer and always errors); the window must not be minimized.",
+            description: "Capture the visible GUI viewport as a PNG image (MCP image content) to \
+visually verify the canvas after changes. Requires a running GUI instance (headless errors); \
+the window must not be minimized.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -102,16 +103,14 @@ depth, next z and viewport state.",
         },
         ToolDef {
             name: "update",
-            description: "Update properties of existing items (position, rotation, flip, \
-z-order, grouping, link, colors, shapes, text, pixmap crop/opacity/grayscale, frame \
-name/number/size, chart type/data/style, connector edge labels, endpoint bindings, text container_id). \
-Give 'ids' or omit to use the current selection, plus at least one field. Fields apply only \
-to compatible kinds (shape/text/freedraw/pixmap/frame/chart); bound text follows its container so \
-geometry fields skip it and flip skips text; if none of the targets support a requested field \
-the call fails. All fields are validated before any change; the whole update is one undo step \
-(including color-follow side effects). Values already equal to the current state do not create \
-an undo entry (changed:false). Returns {updated, changed}. Pixmap normalize, PNG/SVG export \
-and viewport/presentation control are separate tools (normalize, export, viewport, present).",
+            description: "Update properties of existing items (all fields are in the schema): \
+position, rotation, flip, z_order, group, link, colors/styles, text, crop/opacity/grayscale, frame \
+name/number/size, chart data/style, connector label/bindings, container_id. Give 'ids' or omit \
+for the current selection, plus at least one field. Each field applies only to compatible kinds; \
+bound text follows its container, so geometry fields skip it and flip skips text; fails if no \
+target supports a field. Everything is validated before any change; one undo step. Unchanged \
+values create no undo entry (changed:false). Returns {updated, changed}. normalize / export / \
+viewport / present are separate tools.",
             input_schema: update_schema(),
             read_only: false,
             destructive: false,
@@ -144,7 +143,7 @@ fn update_schema() -> Value {
         json!({
             "type": "array",
             "items": {"type": "string"},
-            "description": "Target item UUIDs; omit to use the current selection"
+            "description": "Item UUIDs; omit = current selection"
         }),
     );
     for spec in crate::props::field_specs() {
@@ -199,14 +198,14 @@ mod tests {
     }
 
     #[test]
-    fn has_thirty_seven_tools_unique_and_sorted() {
+    fn has_thirty_four_tools_unique_and_sorted() {
         assert_eq!(manual_tools().len(), 7);
-        assert_eq!(crate::ops::all().len(), 30);
-        assert_eq!(tools().len(), 37);
+        assert_eq!(crate::ops::all().len(), 27);
+        assert_eq!(tools().len(), 34);
         let mut names: Vec<&str> = tools().iter().map(|t| t.name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 37, "工具名必须唯一");
+        assert_eq!(names.len(), 34, "工具名必须唯一");
         let list = tools()
             .iter()
             .find(|t| t.name == "list")

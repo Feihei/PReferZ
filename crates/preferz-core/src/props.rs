@@ -100,7 +100,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 name: "link",
                 schema: json!({
                     "anyOf": [{"type": "string"}, {"type": "null"}],
-                    "description": "Element link: web URL or local file/folder path; null or blank clears it"
+                    "description": "URL or local path (file/folder); null or blank clears"
                 }),
             },
             FieldSpec {
@@ -122,14 +122,14 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 name: "x",
                 schema: json!({
                     "type": "number",
-                    "description": "Canvas X of the unrotated bounding box top-left corner (rotation does not change it; bound text follows its container and is excluded)"
+                    "description": "Canvas X of the unrotated bbox top-left (rotation does not change it; bound text excluded)"
                 }),
             },
             FieldSpec {
                 name: "y",
                 schema: json!({
                     "type": "number",
-                    "description": "Canvas Y of the unrotated bounding box top-left corner (rotation does not change it; bound text follows its container and is excluded)"
+                    "description": "Canvas Y of the unrotated bbox top-left (rotation does not change it; bound text excluded)"
                 }),
             },
             FieldSpec {
@@ -170,7 +170,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                         },
                         {"type": "null"}
                     ],
-                    "description": "Pixmap crop rectangle in original-image pixel coordinates; null removes the crop. Crop keeps the visible region in place and adjusts transform (same as GUI crop)"
+                    "description": "Pixmap crop rect in original-image pixels; null removes it. Keeps the visible region in place and adjusts transform"
                 }),
             },
             FieldSpec {
@@ -188,7 +188,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 schema: json!({
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "Shape stroke width / freedraw base width / chart line or bar stroke width in canvas px"
+                    "description": "Shape stroke / freedraw base / chart stroke width, in canvas px"
                 }),
             },
             FieldSpec {
@@ -215,7 +215,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 schema: json!({
                     "type": "string",
                     "enum": ["solid", "hachure", "crosshatch", "zigzag", "dots"],
-                    "description": "Shape fill pattern (requires a fill on the shape or a 'fill' in the same call)"
+                    "description": "Shape fill pattern (needs a fill set or 'fill' in the same call)"
                 }),
             },
             FieldSpec {
@@ -239,7 +239,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 schema: json!({
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Chart category labels (final labels and values must have the same length >= 1; to change the point count pass both 'labels' and 'values')"
+                    "description": "Chart labels; same length as 'values' (>= 1); pass both to change point count"
                 }),
             },
             FieldSpec {
@@ -247,7 +247,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 schema: json!({
                     "type": "array",
                     "items": {"type": "number"},
-                    "description": "Chart numeric values (finite numbers, negatives allowed; final labels and values must have the same length >= 1)"
+                    "description": "Chart numeric values (finite, negatives allowed); same length as 'labels' (>= 1)"
                 }),
             },
             FieldSpec {
@@ -281,7 +281,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                         {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
                         {"type": "null"}
                     ],
-                    "description": "Arrowhead style at the start of a polyline or elbow; null removes it"
+                    "description": "Arrowhead style at the start (null removes it)"
                 }),
             },
             FieldSpec {
@@ -291,7 +291,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                         {"type": "string", "enum": ["arrow", "triangle", "triangle_outline", "dot"]},
                         {"type": "null"}
                     ],
-                    "description": "Arrowhead style at the end of a polyline or elbow; null removes it"
+                    "description": "Arrowhead style at the end (null removes it)"
                 }),
             },
             FieldSpec {
@@ -377,7 +377,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 schema: json!({
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "Frame effective width in canvas px (top-left anchored, keeps the unrotated box top-left; base_size is written and scale reset to 1; turns off follow-global-ratio)"
+                    "description": "Frame effective width in canvas px (top-left anchored; writes base_size, resets scale to 1, turns off follow-global-ratio)"
                 }),
             },
             FieldSpec {
@@ -385,14 +385,14 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 schema: json!({
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "Frame effective height in canvas px (top-left anchored, keeps the unrotated box top-left; base_size is written and scale reset to 1; turns off follow-global-ratio)"
+                    "description": "Frame effective height in canvas px (top-left anchored; writes base_size, resets scale to 1, turns off follow-global-ratio)"
                 }),
             },
             FieldSpec {
                 name: "label",
                 schema: json!({
                     "anyOf": [{"type": "string"}, {"type": "null"}],
-                    "description": "Edge label on a linear connector (Polyline/Elbow line or arrow); rendered at the segment midpoint and follows routing. String sets it (empty string clears), null clears. Rectangle/Ellipse/Diamond do not support labels."
+                    "description": "Edge label on a Polyline/Elbow connector (drawn at the segment midpoint); empty string or null clears. Not for Rectangle/Ellipse/Diamond."
                 }),
             },
             FieldSpec {
@@ -407,7 +407,7 @@ pub fn field_specs() -> &'static [FieldSpec] {
                 name: "container_id",
                 schema: json!({
                     "anyOf": [{"type": "string"}, {"type": "null"}],
-                    "description": "Bind this Text item into a closed-shape container (its item UUID: Rectangle, Ellipse, Diamond or closed Polyline), or null to unbind into a free text at its current transform position. Text lays out inside the container bounds; style fields are unchanged."
+                    "description": "Bind this Text into a closed-shape container (item UUID: Rectangle/Ellipse/Diamond or closed Polyline), or null to unbind to a free text at its current transform position; text lays out inside the container bounds."
                 }),
             },
         ]
@@ -436,12 +436,12 @@ fn binding_field_schema(side: &str) -> Value {
             }
         ],
         "description": format!(
-            "Bind the {side} endpoint to a target item. Value: null (unbind, endpoint stays in place), \
-    a target item UUID string (auto anchor = nearest outline point to the other endpoint), or an object \
-    {{\"target\": \"<uuid>\", \"anchor\"?: [x, y]}} where anchor is in target local coordinates (Item::local_to_canvas \
-    space, e.g. [100, 30] for the right edge of an unscaled 100x60 shape; omit or null anchor for automatic nearest \
-    outline point). Target must be bindable: Rectangle/Ellipse/Diamond, Pixmap, Frame, Chart or unbound free Text. \
-    Applies to Polyline (including line/arrow) and Elbow only."
+            "Bind the {side} endpoint to a target item: null (unbind, endpoint stays in place), \
+    a target UUID string (auto anchor = nearest outline point to the other endpoint), or \
+    {{\"target\": \"<uuid>\", \"anchor\"?: [x, y]}} with anchor in target-local coordinates \
+    (e.g. [100, 30] = right edge of an unscaled 100x60 shape; omit or null = auto). \
+    Target must be Rectangle/Ellipse/Diamond, Pixmap, Frame, Chart or free Text; \
+    applies to Polyline and Elbow only."
         )
     })
 }

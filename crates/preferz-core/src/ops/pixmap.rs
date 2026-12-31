@@ -1,53 +1,18 @@
-//! 位图类操作：`crop` / `normalize`（与 `update.crop` / GUI 归一化同源）。
+//! 位图类操作：`normalize`（与 `update.crop` / GUI 归一化同源）。
+//!
+//! 裁剪由 `update` 的 `crop` 字段承担（原 `crop` 独立工具与 `update.crop` 完全同语义，
+//! 已移除；`props::plan_crop_change` 仍被 update 路径使用）。
 
 use serde_json::{json, Value};
 
 use crate::rpc::RpcError;
 
 use super::{ids_property, opt_number, req_enum, targets, OpSpec, OpsHost};
-use crate::commands::{Command, CropItems, MultiCommand, NormalizeItems, NormalizeMode};
+use crate::commands::{NormalizeItems, NormalizeMode};
 use crate::item::{Item, ItemId, ItemKind};
-use crate::props::{parse_crop, plan_crop_change};
 
 pub(super) fn specs() -> Vec<OpSpec> {
-    vec![crop_op(), normalize_op()]
-}
-
-fn crop_op() -> OpSpec {
-    OpSpec {
-        name: "crop",
-        description: "Set the crop rectangle of pixmap items (original-image pixel coordinates, \
-same semantics as the update tool's 'crop' field): null removes the crop. The visible region \
-stays in place (transform follows). Non-pixmap targets are skipped; crop bounds are validated \
-per image before any change. Whole update is one undo step. Returns {cropped}.",
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "ids": ids_property(),
-                "crop": {
-                    "anyOf": [
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "x": {"type": "number", "minimum": 0},
-                                "y": {"type": "number", "minimum": 0},
-                                "width": {"type": "number", "exclusiveMinimum": 0},
-                                "height": {"type": "number", "exclusiveMinimum": 0}
-                            },
-                            "required": ["x", "y", "width", "height"]
-                        },
-                        {"type": "null"}
-                    ],
-                    "description": "Crop rectangle in original-image pixels, or null to remove the crop"
-                }
-            },
-            "required": ["crop"]
-        }),
-        read_only: false,
-        destructive: false,
-        execute: |host, req| crop_run(host, req).map_err(RpcError::from),
-    }
+    vec![normalize_op()]
 }
 
 fn normalize_op() -> OpSpec {
@@ -82,43 +47,6 @@ skipped; positions are unchanged. One undo step. Returns {normalized, target}.",
 }
 
 // ─────────────────────────── 实现 ───────────────────────────
-
-fn crop_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
-    let session = host.session();
-    let ids = targets(session, req)?;
-    let crop_val = req
-        .get("crop")
-        .ok_or_else(|| "missing 'crop' (object {x,y,width,height} or null)".to_string())?;
-    let crop_opt = parse_crop(crop_val)?;
-    let mut cmds: Vec<Box<dyn Command>> = Vec::new();
-    let mut pixmaps = 0usize;
-    for id in &ids {
-        let Some(item) = session.scene.get_item(id) else {
-            continue;
-        };
-        if !matches!(item.kind, ItemKind::Pixmap { .. }) {
-            continue;
-        }
-        pixmaps += 1;
-        if let Some(change) = plan_crop_change(item, crop_opt)? {
-            cmds.push(Box::new(CropItems::new(
-                change.id,
-                change.old_crop,
-                change.new_crop,
-                change.old_tf,
-                change.new_tf,
-            )));
-        }
-    }
-    if pixmaps == 0 {
-        return Err("no pixmap targets for 'crop'".to_string());
-    }
-    let n = cmds.len();
-    if n > 0 {
-        session.push(Box::new(MultiCommand::new(cmds)));
-    }
-    Ok(json!({ "cropped": n }))
-}
 
 #[derive(Debug, Clone, Copy)]
 enum NormalizeArg {

@@ -3082,3 +3082,13 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 **G6-ICC（风险记录，未做）**：全仓解码走 `image`，不自动应用 EXIF orientation，也不做 ICC→sRGB 转换；EXIF 已在 `da4c434` 处理，ICC 未处理——广色域参考图颜色偏灰、吸色值不准为已知风险；修复需引纯 Rust `qcms` 作为新依赖，待拍板后单独立项。
 
 G2–G8 其余问题的证据与修复见上文「G2–G8 代码审计问题批修（2026-12-24）」节。
+
+## MCP 工具表瘦身 A+B：删 crop/group/z_order 冗余 op + 压缩重复 schema 文本（2026-12-31）
+
+> 动机与实测见 `specs/mcp-protocol.md` §7.11：37 个工具的 `tools/list` 48,827 B（≈12–13k tokens）随每次会话常驻上下文，其中 12.1 KB 是跨工具逐字节相同的字段 schema。
+
+- **B：删除 3 个与 `update` 完全同义的 op**：`ops/organize.rs`（`group` / `z_order`）整文件删除，`ops/pixmap.rs` 只留 `normalize`（删 `crop`）；`crop` / `group` / `z_order` 的 JSONL 命令与 MCP 工具同步消失，改走 `update.crop` / `update.group` / `update.z_order`（共用同一 `props::plan_*`，行为等价）。工具 37 → 34、ops 30 → 27。
+- **A：压缩重复字段描述**：`props::field_specs` 中跨工具重复的字段描述缩短（start/end_binding、label、crop、container_id、x/y、link、width/height、labels/values、arrows、fill_style、stroke_width）；`ids` 共享描述（15 处）、`update` 与 `screenshot` 描述缩短；`add_*` 描述不再重复列举 schema 已声明的共享字段名。字段名/枚举/默认值不变。
+- **实测**：debug 二进制 `--mcp`（initialize + tools/list）响应 48,827 → **43,157 B（-11.6%）**；其中 B −2.56 KB、A −3.11 KB。
+- **测试**：删 ops 中 crop / group / z_order 专属测试（行为仍由 `rpc/update.rs` 的 `pixmap_crop_*` 与 `z_order_and_group` 覆盖）；`tests/mcp.rs::ops_registry_tools_end_to_end` 的 crop / z_order 改走 `update` 字段（含越界报错、同值 no-op `changed:false`、一步 undo）；计数断言 37/30 → 34/27。非沙箱 `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test --workspace` 全绿。
+- **未做**：C（`add_*` 10 个创建工具合并为 `add` + `kind`）待拍板；D（广泛子命令化）不推荐。
