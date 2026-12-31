@@ -865,25 +865,38 @@ impl PReferZApp {
             }
         }
 
-        // 多选统一外框（spec L241：多选时画一个统一 bbox
+        // 多选统一群组框（spec L241；2026-12-31 起带 4 角缩放手柄 + 旋转手柄，
+        // 框恒轴对齐 AABB；选区含 Frame 时无旋转手柄——Frame 不参与旋转）。
+        // 布局/命中/光标共用 `group_handle_layout` / `group_handle_hit_test`。
         if selection_count > 1 {
             if let Some(bbox) = self.session.scene.selection_bounding_rect() {
                 let screen_bbox = self.session.viewport.canvas_rect_to_egui(bbox);
+                let layout = group_handle_layout(screen_bbox);
                 let stroke = egui::Stroke::new(1.5_f32, overlay.selection);
                 ui.painter()
                     .rect_stroke(screen_bbox, 0.0, stroke, egui::StrokeKind::Middle);
-                // 4 角小方块标识
                 let handle_size = TransformHandles::handle_size();
                 let fill = overlay.selection;
-                for p in [
-                    screen_bbox.min,
-                    egui::pos2(screen_bbox.max.x, screen_bbox.min.y),
-                    egui::pos2(screen_bbox.min.x, screen_bbox.max.y),
-                    screen_bbox.max,
-                ] {
+                for p in layout.corners {
                     let r = egui::Rect::from_center_size(p, egui::Vec2::splat(handle_size));
                     ui.painter()
                         .rect_filled(r, egui::CornerRadius::same(1), fill);
+                }
+                let selected: Vec<Item> = self
+                    .session
+                    .scene
+                    .selection
+                    .iter()
+                    .filter_map(|id| self.session.scene.get_item(id).cloned())
+                    .collect();
+                if group_can_rotate(&selected) {
+                    let top_mid = egui::pos2(
+                        (layout.corners[0].x + layout.corners[1].x) * 0.5,
+                        layout.corners[0].y,
+                    );
+                    ui.painter().line_segment([top_mid, layout.rotate], stroke);
+                    ui.painter()
+                        .circle_filled(layout.rotate, handle_size / 2.0, fill);
                 }
             }
         }

@@ -196,7 +196,53 @@ impl PReferZApp {
 
         // 1) 手柄优先
         let hover = self.transform_handles.hover_handle;
-        if hover != Handle::None {
+        let multi_selected = self.session.scene.selection.len() > 1;
+        if hover != Handle::None && multi_selected && self.crop_mode.is_none() {
+            // 多选群组手柄（4 角等比缩放 + 旋转；含 Frame 时无旋转手柄）。
+            // 与 hover 共用同一布局 / 命中谓词；命中失败时不回落到单项手柄
+            // （多选只画群组手柄），落到下方 item 命中 / 移动。
+            let selected = self.selected_items_snapshot();
+            let hit = self.session.scene.selection_bounding_rect().map(|bbox| {
+                let sb = self.session.viewport.canvas_rect_to_egui(bbox);
+                (
+                    bbox,
+                    group_handle_hit_test(screen_pos, sb, group_can_rotate(&selected)),
+                )
+            });
+            if let Some((bbox, h)) = hit {
+                if h != Handle::None {
+                    let ids: Vec<ItemId> = self.session.scene.selection.iter().copied().collect();
+                    let start_transforms: Vec<(ItemId, preferz_core::Transform)> = ids
+                        .iter()
+                        .filter_map(|id| {
+                            self.session
+                                .scene
+                                .get_item(id)
+                                .map(|it| (*id, it.transform))
+                        })
+                        .collect();
+                    let start_font_sizes: Vec<(ItemId, f32)> = start_transforms
+                        .iter()
+                        .filter_map(|(id, _)| {
+                            match self.session.scene.get_item(id).map(|it| &it.kind) {
+                                Some(ItemKind::Text { font_size, .. }) => Some((*id, *font_size)),
+                                _ => None,
+                            }
+                        })
+                        .collect();
+                    self.drag = DragState::GroupTransform {
+                        handle: h,
+                        start_screen: screen_pos,
+                        start_transforms,
+                        start_font_sizes,
+                        start_bounds: bbox,
+                    };
+                    self.transform_handles.active_handle = h;
+                    self.transform_handles.is_dragging = true;
+                    return;
+                }
+            }
+        } else if hover != Handle::None {
             // 找到手柄所属的 item
             let selected = self.selected_items_snapshot();
             for item in selected.iter().rev() {
@@ -686,6 +732,120 @@ impl PReferZApp {
                 }
                 // plan #5：缩放/旋转形状时，实时联动重算绑定到它的线端点
                 self.session.scene.resolve_bindings(&[item_id]);
+            }
+            DragState::GroupTransform {
+                handle,
+                start_screen,
+                start_transforms,
+                start_font_sizes,
+                start_bounds,
+            } => {
+                let handle = *handle;
+                let start_screen = *start_screen;
+                let start_bounds = *start_bounds;
+                // 1) 写回起始快照：每帧从起点重算（不累加），与释放时的 undo 基准一致。
+                for (id, tf) in start_transforms {
+                    if let Some(it) = self.session.scene.get_item_mut(id) {
+                        it.transform = *tf;
+                    }
+                }
+                for (id, fs) in start_font_sizes {
+                    if let Some(it) = self.session.scene.get_item_mut(id) {
+                        if let ItemKind::Text { font_size, .. } = &mut it.kind {
+                            *font_size = *fs;
+                        }
+                    }
+                }
+                let ids: Vec<ItemId> = start_transforms.iter().map(|(id, _)| *id).collect();
+                let mouse_canvas = self.session.viewport.pos2_to_canvas(screen_pos);
+                match handle {
+                    Handle::Rotate => {
+                        // 旋转中心 = 群组框（轴对齐 AABB）中心；旋转角 = 指针相对中心
+                        // 的夹角增量。几何与 MCP `rotate` 共用 plan_group_rotate。
+                        let center = preferz_core::group_transform::bounds_center(start_bounds);
+                        let center_screen = self.session.viewport.canvas_to_screen(center);
+                        let start_angle = (start_screen.y - center_screen.y)
+                            .atan2(start_screen.x - center_screen.x);
+                        let current_angle =
+                            (screen_pos.y - center_screen.y).atan2(screen_pos.x - center_screen.x);
+                        let mut delta = current_angle - start_angle;
+                        if modifier_ctrl {
+                            // Ctrl 吸附 45°（对群组旋转增量吸附）
+                            const STEP: f32 = std::f32::consts::FRAC_PI_4;
+                            delta = (delta / STEP).round() * STEP;
+                        }
+                        let changes = preferz_core::group_transform::plan_group_rotate(
+                            &self.session.scene,
+                            &ids,
+                            center,
+                            delta,
+                        );
+                        for (id, _, new_tf) in changes {
+                            if let Some(it) = self.session.scene.get_item_mut(&id) {
+                                it.transform = new_tf;
+                            }
+                        }
+                    }
+                    Handle::ResizeTopLeft
+                    | Handle::ResizeTopRight
+                    | Handle::ResizeBottomLeft
+                    | Handle::ResizeBottomRight => {
+                        // 群组等比缩放：以被拖角的对角点为不动点（框轴对齐）。
+                        // 指针在对角向量上的投影给出标量倍率；与 MCP `scale` 共用
+                        // plan_group_scale（Free 缩放在多选/编组下不做，避免旋转项剪切）。
+                        let (anchor, drag_corner) = match handle {
+                            Handle::ResizeTopLeft => (
+                                CanvasPoint::new(start_bounds.max_x(), start_bounds.max_y()),
+                                CanvasPoint::new(start_bounds.min_x(), start_bounds.min_y()),
+                            ),
+                            Handle::ResizeTopRight => (
+                                CanvasPoint::new(start_bounds.min_x(), start_bounds.max_y()),
+                                CanvasPoint::new(start_bounds.max_x(), start_bounds.min_y()),
+                            ),
+                            Handle::ResizeBottomLeft => (
+                                CanvasPoint::new(start_bounds.max_x(), start_bounds.min_y()),
+                                CanvasPoint::new(start_bounds.min_x(), start_bounds.max_y()),
+                            ),
+                            Handle::ResizeBottomRight => (
+                                CanvasPoint::new(start_bounds.min_x(), start_bounds.min_y()),
+                                CanvasPoint::new(start_bounds.max_x(), start_bounds.max_y()),
+                            ),
+                            _ => unreachable!(),
+                        };
+                        let v = drag_corner - anchor;
+                        let w = mouse_canvas - anchor;
+                        let vv = v.x * v.x + v.y * v.y;
+                        let ratio = if vv > 1e-6 {
+                            (w.x * v.x + w.y * v.y) / vv
+                        } else {
+                            1.0
+                        };
+                        let factor = if ratio.is_finite() {
+                            ratio.max(0.05)
+                        } else {
+                            1.0
+                        };
+                        let plan = preferz_core::group_transform::plan_group_scale(
+                            &self.session.scene,
+                            &ids,
+                            anchor,
+                            factor,
+                        );
+                        for (id, _, new_tf) in &plan.transforms {
+                            if let Some(it) = self.session.scene.get_item_mut(id) {
+                                it.transform = *new_tf;
+                            }
+                        }
+                        for (id, _, new_style) in &plan.text_styles {
+                            if let Some(it) = self.session.scene.get_item_mut(id) {
+                                it.set_text_style(*new_style);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                // 绑定在参与项上的线端点实时跟随（与单项手柄同一联动）
+                self.session.scene.resolve_bindings(&ids);
             }
             DragState::MoveItems {
                 start_canvas,
@@ -1339,6 +1499,45 @@ impl PReferZApp {
                     }
                     self.transform_handles.end_drag();
                 }
+            }
+            DragState::GroupTransform {
+                start_transforms,
+                start_font_sizes,
+                ..
+            } => {
+                // 群组变换结算：变换与字号分别与起始快照比对，有变化才入 undo；
+                // 打包成一条 MultiCommand（预览已直改，子命令 skip_first_redo）。
+                let mut cmds: Vec<Box<dyn Command>> = Vec::new();
+                for (id, start_tf) in &start_transforms {
+                    let Some(item) = self.session.scene.get_item(id) else {
+                        continue;
+                    };
+                    if item.transform != *start_tf {
+                        cmds.push(Box::new(TransformItem::new(*id, *start_tf, item.transform)));
+                    }
+                }
+                let mut text_changes: Vec<(ItemId, TextStyle, TextStyle)> = Vec::new();
+                for (id, start_fs) in &start_font_sizes {
+                    let Some(item) = self.session.scene.get_item(id) else {
+                        continue;
+                    };
+                    if let Some(new_style) = item.kind.text_style() {
+                        if (new_style.font_size - *start_fs).abs() > 1e-4 {
+                            let mut old_style = new_style;
+                            old_style.font_size = *start_fs;
+                            text_changes.push((*id, old_style, new_style));
+                        }
+                    }
+                }
+                if !text_changes.is_empty() {
+                    cmds.push(Box::new(
+                        SetTextStyle::new_batch(text_changes).with_preview_applied(true),
+                    ));
+                }
+                if !cmds.is_empty() {
+                    self.push_cmd(Box::new(MultiCommand::new(cmds)));
+                }
+                self.transform_handles.end_drag();
             }
             DragState::MoveItems {
                 start_transforms,

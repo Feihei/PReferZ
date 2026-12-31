@@ -8,9 +8,10 @@ use crate::rpc::RpcError;
 
 use super::{ids_property, req_enum, req_number, targets, OpSpec, OpsHost};
 use crate::commands::{Command, FlipItems, MoveItems, MultiCommand, SetTextStyle, TransformItem};
-use crate::item::{ItemId, ItemKind, TEXT_FONT_SIZE_MAX, TEXT_FONT_SIZE_MIN};
+use crate::group_transform;
+use crate::item::{ItemId, ItemKind};
 use crate::session::Session;
-use crate::spaces::{CanvasPoint, CanvasRect, CanvasVector};
+use crate::spaces::CanvasVector;
 use crate::transform::Transform;
 
 pub(super) fn specs() -> Vec<OpSpec> {
@@ -124,28 +125,6 @@ fn move_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
     Ok(json!({ "moved": n, "dx": dx, "dy": dy }))
 }
 
-/// 参与目标视觉包围盒（AABB 并集）中心。
-fn visual_center(session: &Session, ids: &[ItemId]) -> Option<CanvasPoint> {
-    let mut bounds: Option<CanvasRect> = None;
-    for id in ids {
-        let Some(item) = session.scene.get_item(id) else {
-            continue;
-        };
-        let r = item.bounding_rect();
-        bounds = Some(match bounds {
-            Some(b) => b.union(&r),
-            None => r,
-        });
-    }
-    bounds.map(|b| CanvasPoint::new((b.min_x() + b.max_x()) * 0.5, (b.min_y() + b.max_y()) * 0.5))
-}
-
-/// 逆时针/顺时针按 `angle`（弧度，屏幕坐标 y 向下，正角 = 视觉顺时针）旋转向量。
-fn rotate_vector(v: CanvasVector, angle: f32) -> CanvasVector {
-    let (sin, cos) = angle.sin_cos();
-    CanvasVector::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos)
-}
-
 fn non_bound_targets(session: &Session, ids: &[ItemId]) -> Vec<ItemId> {
     ids.iter()
         .copied()
@@ -185,23 +164,13 @@ fn rotate_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
     if angle_deg.abs() < 1e-6 {
         return Ok(json!({ "rotated": 0, "angle": angle_deg }));
     }
-    let center = visual_center(session, &eligible)
+    // 群组几何（公共旋转中心 / 每项旋转与公转）与 GUI 拖拽共用
+    // `group_transform` 的同一套纯函数，避免两套数学漂移。
+    let bounds = group_transform::visual_bounds(&session.scene, &eligible)
         .ok_or_else(|| "cannot compute rotation center".to_string())?;
+    let center = group_transform::bounds_center(bounds);
     let delta = angle_deg.to_radians();
-    let mut changes: Vec<(ItemId, Transform, Transform)> = Vec::new();
-    for id in &eligible {
-        let Some(item) = session.scene.get_item(id) else {
-            continue;
-        };
-        let before_center = item.canvas_center();
-        // 绕自身视觉中心旋转（补偿 pos）后，再把视觉中心绕公共中心公转。
-        let mut new_tf = item.transform_with_rotation(item.transform.rotation + delta);
-        let target_center = center + rotate_vector(before_center - center, delta);
-        new_tf.pos += target_center - before_center;
-        if new_tf != item.transform {
-            changes.push((*id, item.transform, new_tf));
-        }
-    }
+    let changes = group_transform::plan_group_rotate(&session.scene, &eligible, center, delta);
     let rotated = push_transforms(session, changes);
     Ok(json!({ "rotated": rotated, "angle": angle_deg }))
 }
@@ -220,61 +189,28 @@ fn scale_run(host: &mut dyn OpsHost, req: &Value) -> Result<Value, String> {
     if (factor - 1.0).abs() < 1e-6 {
         return Ok(json!({ "scaled": 0, "factor": factor }));
     }
-    let center = visual_center(session, &eligible)
+    let bounds = group_transform::visual_bounds(&session.scene, &eligible)
         .ok_or_else(|| "cannot compute scale center".to_string())?;
-    let mut transforms: Vec<(ItemId, Transform, Transform)> = Vec::new();
-    let mut text_styles: Vec<(ItemId, crate::shape::TextStyle, crate::shape::TextStyle)> =
-        Vec::new();
-    let mut changed: HashSet<ItemId> = HashSet::new();
-    for id in &eligible {
-        let Some(item) = session.scene.get_item(id) else {
-            continue;
-        };
-        let old_tf = item.transform;
-        let scaled_pos = CanvasVector::new(
-            center.x + (old_tf.pos.x - center.x) * factor,
-            center.y + (old_tf.pos.y - center.y) * factor,
-        );
-        if let ItemKind::Text { .. } = &item.kind {
-            let Some(old_style) = item.kind.text_style() else {
-                continue;
-            };
-            let new_size =
-                (old_style.font_size * factor).clamp(TEXT_FONT_SIZE_MIN, TEXT_FONT_SIZE_MAX);
-            if (new_size - old_style.font_size).abs() > 1e-4 {
-                let mut new_style = old_style;
-                new_style.font_size = new_size;
-                text_styles.push((*id, old_style, new_style));
-                changed.insert(*id);
-            }
-            if (scaled_pos - old_tf.pos).length() > 1e-4 {
-                let mut new_tf = old_tf;
-                new_tf.pos = scaled_pos;
-                transforms.push((*id, old_tf, new_tf));
-                changed.insert(*id);
-            }
-        } else {
-            let mut new_tf = old_tf;
-            new_tf.scale.x *= factor;
-            new_tf.scale.y *= factor;
-            new_tf.pos = scaled_pos;
-            if new_tf != old_tf {
-                transforms.push((*id, old_tf, new_tf));
-                changed.insert(*id);
-            }
-        }
-    }
-    let scaled = changed.len();
-    if !transforms.is_empty() || !text_styles.is_empty() {
-        let mut cmds: Vec<Box<dyn Command>> = transforms
+    let center = group_transform::bounds_center(bounds);
+    let plan = group_transform::plan_group_scale(&session.scene, &eligible, center, factor);
+    let scaled = plan
+        .transforms
+        .iter()
+        .map(|(id, _, _)| *id)
+        .chain(plan.text_styles.iter().map(|(id, _, _)| *id))
+        .collect::<HashSet<ItemId>>()
+        .len();
+    if !plan.transforms.is_empty() || !plan.text_styles.is_empty() {
+        let mut cmds: Vec<Box<dyn Command>> = plan
+            .transforms
             .into_iter()
             .map(|(id, old, new)| {
                 Box::new(TransformItem::new(id, old, new).with_preview_applied(false))
                     as Box<dyn Command>
             })
             .collect();
-        if !text_styles.is_empty() {
-            cmds.push(Box::new(SetTextStyle::new_batch(text_styles)));
+        if !plan.text_styles.is_empty() {
+            cmds.push(Box::new(SetTextStyle::new_batch(plan.text_styles)));
         }
         session.push(Box::new(MultiCommand::new(cmds)));
     }

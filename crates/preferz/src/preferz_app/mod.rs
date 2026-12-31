@@ -11,7 +11,8 @@ use crate::ui::tool_icons;
 use crate::ui::widgets::palette;
 use crate::ui::widgets::stepper::stepper;
 use crate::ui::widgets::transform_handles::{
-    is_elbow_line, should_show_flip, should_show_rotate, Handle, TransformHandles,
+    group_can_rotate, group_handle_hit_test, group_handle_layout, is_elbow_line, should_show_flip,
+    should_show_rotate, Handle, TransformHandles,
 };
 use crate::viewport::{ViewportEgui, ViewportState};
 use crate::HANDWRITING_FONT_FAMILY;
@@ -220,6 +221,22 @@ enum DragState {
         /// 自由文字拖缩放手柄时 = 起始 `font_size`（P2：文字缩放改字号而非
         /// `transform.scale`，需要它才能算出新字号）；非文字 / 绑定文字 / 旋转 = None。
         start_font_size: Option<f32>,
+    },
+    /// 多选群组统一缩放 / 旋转（用户拍板 2026-12-31）。
+    ///
+    /// 群组框恒为选区轴对齐 AABB；角手柄等比缩放（`plan_group_scale` 以对角点为
+    /// 不动点），旋转手柄绕群组框中心旋转（`plan_group_rotate`，Ctrl 吸附 45°）。
+    /// 选区含 Frame 时不显示旋转手柄（Frame 不参与旋转）。预览每帧先写回起始快照
+    /// 再按当前指针重算（不累加），释放打包成一条 MultiCommand。
+    GroupTransform {
+        handle: Handle,
+        start_screen: egui::Pos2,
+        /// 参与项起始 transform（选区快照；绑定文字不在选区，随容器排版）。
+        start_transforms: Vec<(ItemId, preferz_core::Transform)>,
+        /// 参与自由文字起始字号（缩放改字号而非 transform.scale）。
+        start_font_sizes: Vec<(ItemId, f32)>,
+        /// 参与项起始 AABB 并集（缩放锚点 / 旋转中心由它推导）。
+        start_bounds: CanvasRect,
     },
     MoveItems {
         start_canvas: CanvasPoint,
@@ -2478,16 +2495,33 @@ impl eframe::App for PReferZApp {
                 if pointer_on_canvas {
                     if let Some(pos) = pointer_pos {
                         let selected = self.selected_items_snapshot();
-                        // 多选时只支持统一移动，不检测单独手柄（手柄不可见却有 hover 会造成混乱）
-                        // 裁剪模式下变换手柄隐藏（见 render_scene），同样不更新 hover，改由
+                        // 裁剪模式下变换手柄隐藏（见 render_scene），不更新 hover，改由
                         // crop_hover_cursor 负责裁剪角点的缩放光标。
-                        if selected.len() == 1 && self.crop_mode.is_none() {
-                            self.transform_handles.update_hover(
-                                pos,
-                                &self.session.scene,
-                                &selected,
-                                &self.session.viewport,
-                            );
+                        // 单选：items 各自的变换手柄；多选：群组框（轴对齐 AABB）的
+                        // 4 角缩放手柄 + 旋转手柄（含 Frame 时整组无旋转）。
+                        if self.crop_mode.is_none() {
+                            if selected.len() == 1 {
+                                self.transform_handles.update_hover(
+                                    pos,
+                                    &self.session.scene,
+                                    &selected,
+                                    &self.session.viewport,
+                                );
+                            } else if selected.len() > 1 {
+                                let show_rotate = group_can_rotate(&selected);
+                                let h = self
+                                    .session
+                                    .scene
+                                    .selection_bounding_rect()
+                                    .map(|bbox| {
+                                        let sb = self.session.viewport.canvas_rect_to_egui(bbox);
+                                        group_handle_hit_test(pos, sb, show_rotate)
+                                    })
+                                    .unwrap_or(Handle::None);
+                                self.transform_handles.hover_handle = h;
+                            } else {
+                                self.transform_handles.hover_handle = Handle::None;
+                            }
                         } else {
                             self.transform_handles.hover_handle = Handle::None;
                         }
@@ -2501,14 +2535,28 @@ impl eframe::App for PReferZApp {
                                 Handle::ResizeTopLeft
                                 | Handle::ResizeTopRight
                                 | Handle::ResizeBottomLeft
-                                | Handle::ResizeBottomRight => match selected.first() {
-                                    Some(item) => resize_handle_cursor(
-                                        item,
-                                        self.transform_handles.hover_handle,
-                                        &self.session.viewport,
-                                    ),
-                                    None => egui::CursorIcon::Default,
-                                },
+                                | Handle::ResizeBottomRight => {
+                                    if selected.len() > 1 {
+                                        // 多选群组框（轴对齐 AABB）的角点缩放光标
+                                        match self.session.scene.selection_bounding_rect() {
+                                            Some(bbox) => group_resize_cursor(
+                                                bbox,
+                                                self.transform_handles.hover_handle,
+                                                &self.session.viewport,
+                                            ),
+                                            None => egui::CursorIcon::Default,
+                                        }
+                                    } else {
+                                        match selected.first() {
+                                            Some(item) => resize_handle_cursor(
+                                                item,
+                                                self.transform_handles.hover_handle,
+                                                &self.session.viewport,
+                                            ),
+                                            None => egui::CursorIcon::Default,
+                                        }
+                                    }
+                                }
                                 Handle::Rotate => egui::CursorIcon::Grab,
                                 Handle::Endpoint(_) | Handle::SegmentMid(_) => {
                                     egui::CursorIcon::Grab
@@ -3681,6 +3729,7 @@ fn drag_state_name(d: &DragState) -> &'static str {
     match d {
         DragState::Idle => "Idle",
         DragState::HandleTransform { .. } => "HandleTransform",
+        DragState::GroupTransform { .. } => "GroupTransform",
         DragState::MoveItems { .. } => "MoveItems",
         DragState::BoxSelect { .. } => "BoxSelect",
         DragState::CreatingShape { .. } => "CreatingShape",
@@ -4157,6 +4206,25 @@ fn resize_handle_cursor(item: &Item, handle: Handle, viewport: &ViewportState) -
         viewport.canvas_to_pos2(corners[i]),
         viewport.canvas_to_pos2(corners[j]),
     )
+}
+
+/// 多选群组框（轴对齐 AABB）的角点缩放光标：与单选
+/// [`resize_handle_cursor`] 同一判据（按屏幕对角方向在 ↖↘ / ↗↙ 间选择）。
+fn group_resize_cursor(
+    bbox: CanvasRect,
+    handle: Handle,
+    viewport: &ViewportState,
+) -> egui::CursorIcon {
+    let sb = viewport.canvas_rect_to_egui(bbox);
+    let layout = group_handle_layout(sb);
+    let (i, j) = match handle {
+        Handle::ResizeTopLeft => (0, 3),
+        Handle::ResizeTopRight => (1, 2),
+        Handle::ResizeBottomLeft => (2, 1),
+        Handle::ResizeBottomRight => (3, 0),
+        _ => return egui::CursorIcon::Default,
+    };
+    diagonal_resize_cursor(layout.corners[i], layout.corners[j])
 }
 
 /// 旋转手柄：以拖拽前的 4 角点中心为锚点旋转
@@ -8123,5 +8191,238 @@ mod image_perf_tests {
         assert!(app.set_canvas_locked(false));
         assert!(!app.canvas_locked);
         assert_eq!(app.dirty, dirty0);
+    }
+
+    /// 以当前选区装配 GroupTransform 拖拽态（起始快照 = 选区当前状态）。
+    fn start_group_drag(app: &mut PReferZApp, handle: Handle, start_screen: egui::Pos2) {
+        let ids: Vec<ItemId> = app.session.scene.selection.iter().copied().collect();
+        let start_transforms: Vec<(ItemId, preferz_core::Transform)> = ids
+            .iter()
+            .filter_map(|id| app.session.scene.get_item(id).map(|it| (*id, it.transform)))
+            .collect();
+        let start_font_sizes: Vec<(ItemId, f32)> = start_transforms
+            .iter()
+            .filter_map(
+                |(id, _)| match app.session.scene.get_item(id).map(|it| &it.kind) {
+                    Some(ItemKind::Text { font_size, .. }) => Some((*id, *font_size)),
+                    _ => None,
+                },
+            )
+            .collect();
+        let start_bounds = app
+            .session
+            .scene
+            .selection_bounding_rect()
+            .expect("选区应有包围盒");
+        app.drag = DragState::GroupTransform {
+            handle,
+            start_screen,
+            start_transforms,
+            start_font_sizes,
+            start_bounds,
+        };
+    }
+
+    /// 多选群组等比缩放：角手柄以对角为不动点，形状缩放 scale + pos，自由文字改
+    /// 字号 + 缩放 pos；释放一条 MultiCommand；undo/redo 对称。
+    #[test]
+    fn group_scale_drag_scales_shapes_and_free_text_with_undo() {
+        let mut app = PReferZApp::new();
+        app.session
+            .viewport
+            .set_screen_rect_egui(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            ));
+        let a = Item::new_shape(
+            ShapeType::Rectangle,
+            (50.0, 50.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let b = Item::new_shape(
+            ShapeType::Rectangle,
+            (50.0, 50.0),
+            100.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let text = Item::new_text("hi".to_string(), 200.0, 100.0, 20.0, [0, 0, 0, 255]);
+        let (aid, bid, tid) = (a.id, b.id, text.id);
+        app.session.scene.add_item(a);
+        app.session.scene.add_item(b);
+        app.session.scene.add_item(text);
+        for id in [aid, bid, tid] {
+            app.session.scene.select(id);
+        }
+        let start = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(224.0, 124.0));
+        start_group_drag(&mut app, Handle::ResizeBottomRight, start);
+        // 拖到 2 倍位置：w = 2v → factor 2
+        let end = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(448.0, 248.0));
+        app.update_drag_preview(end, false, false);
+
+        let a_tf = app.session.scene.get_item(&aid).unwrap().transform;
+        let b_tf = app.session.scene.get_item(&bid).unwrap().transform;
+        let t_tf = app.session.scene.get_item(&tid).unwrap().transform;
+        assert!((a_tf.scale.x - 2.0).abs() < 1e-3 && (a_tf.scale.y - 2.0).abs() < 1e-3);
+        assert!(a_tf.pos.x.abs() < 1e-3 && a_tf.pos.y.abs() < 1e-3);
+        assert!((b_tf.scale.x - 2.0).abs() < 1e-3 && (b_tf.pos.x - 200.0).abs() < 1e-3);
+        assert!(b_tf.pos.y.abs() < 1e-3);
+        assert!(
+            (t_tf.pos.x - 400.0).abs() < 1e-3 && (t_tf.pos.y - 200.0).abs() < 1e-3,
+            "文字 pos 绕锚点缩放: {t_tf:?}"
+        );
+        let fs = match &app.session.scene.get_item(&tid).unwrap().kind {
+            ItemKind::Text { font_size, .. } => *font_size,
+            _ => panic!("expected text"),
+        };
+        assert!((fs - 40.0).abs() < 1e-3, "文字字号 20→40，实际 {fs}");
+
+        app.end_drag();
+        assert!(matches!(app.drag, DragState::Idle));
+        assert_eq!(
+            app.session.undo_stack.undo_len(),
+            1,
+            "整组缩放只应产生一条 undo"
+        );
+        assert!(app.session.undo(), "应可 undo");
+        assert!((app.session.scene.get_item(&aid).unwrap().transform.scale.x - 1.0).abs() < 1e-4);
+        assert!((app.session.scene.get_item(&bid).unwrap().transform.pos.x - 100.0).abs() < 1e-4);
+        let fs_after_undo = match &app.session.scene.get_item(&tid).unwrap().kind {
+            ItemKind::Text { font_size, .. } => *font_size,
+            _ => panic!("expected text"),
+        };
+        assert!((fs_after_undo - 20.0).abs() < 1e-4, "undo 应还原字号");
+        assert!(app.session.redo(), "应可 redo");
+        assert!((app.session.scene.get_item(&aid).unwrap().transform.scale.x - 2.0).abs() < 1e-3);
+    }
+
+    /// 多选群组旋转：绕群组框中心公转 + 自身 rotation 增量；释放一条 undo，可撤销。
+    #[test]
+    fn group_rotate_drag_orbits_items_with_undo() {
+        let mut app = PReferZApp::new();
+        app.session
+            .viewport
+            .set_screen_rect_egui(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            ));
+        let a = Item::new_shape(
+            ShapeType::Rectangle,
+            (50.0, 50.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let b = Item::new_shape(
+            ShapeType::Rectangle,
+            (50.0, 50.0),
+            100.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let (aid, bid) = (a.id, b.id);
+        app.session.scene.add_item(a);
+        app.session.scene.add_item(b);
+        app.session.scene.select(aid);
+        app.session.scene.select(bid);
+        // 群组框 (0..150, 0..50)，中心 (75,25)。起始指针在中心正右方 → 拖到正下方 = 顺时针 90°。
+        let start = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(175.0, 25.0));
+        start_group_drag(&mut app, Handle::Rotate, start);
+        let end = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(75.0, 125.0));
+        app.update_drag_preview(end, false, false);
+
+        let a_item = app.session.scene.get_item(&aid).unwrap();
+        let b_item = app.session.scene.get_item(&bid).unwrap();
+        assert!((a_item.transform.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-3);
+        assert!((b_item.transform.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-3);
+        // A 中心 (25,25) 绕 (75,25) 顺时针 90° → (75,-25)；B (125,25) → (75,75)
+        let ca = a_item.canvas_center();
+        let cb = b_item.canvas_center();
+        assert!(
+            (ca.x - 75.0).abs() < 1e-2 && (ca.y + 25.0).abs() < 1e-2,
+            "A 中心应公转到 (75,-25)，实际 {ca:?}"
+        );
+        assert!(
+            (cb.x - 75.0).abs() < 1e-2 && (cb.y - 75.0).abs() < 1e-2,
+            "B 中心应公转到 (75,75)，实际 {cb:?}"
+        );
+
+        app.end_drag();
+        assert_eq!(
+            app.session.undo_stack.undo_len(),
+            1,
+            "整组旋转只应产生一条 undo"
+        );
+        assert!(app.session.undo());
+        assert!(
+            app.session
+                .scene
+                .get_item(&aid)
+                .unwrap()
+                .transform
+                .rotation
+                .abs()
+                < 1e-4
+        );
+        assert!((app.session.scene.get_item(&aid).unwrap().canvas_center().x - 25.0).abs() < 1e-3);
+    }
+
+    /// 零位移释放不应产生 undo。
+    #[test]
+    fn group_transform_zero_movement_creates_no_undo() {
+        let mut app = PReferZApp::new();
+        app.session
+            .viewport
+            .set_screen_rect_egui(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            ));
+        let a = Item::new_shape(
+            ShapeType::Rectangle,
+            (50.0, 50.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let b = Item::new_shape(
+            ShapeType::Rectangle,
+            (50.0, 50.0),
+            100.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let (aid, bid) = (a.id, b.id);
+        app.session.scene.add_item(a);
+        app.session.scene.add_item(b);
+        app.session.scene.select(aid);
+        app.session.scene.select(bid);
+        let start = app
+            .session
+            .viewport
+            .canvas_to_pos2(CanvasPoint::new(150.0, 50.0));
+        start_group_drag(&mut app, Handle::ResizeBottomRight, start);
+        app.update_drag_preview(start, false, false);
+        app.end_drag();
+        assert_eq!(app.session.undo_stack.undo_len(), 0, "零位移不产生 undo");
     }
 }

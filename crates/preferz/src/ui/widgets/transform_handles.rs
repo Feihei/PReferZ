@@ -12,18 +12,78 @@ pub fn should_show_flip(item: &Item) -> bool {
     matches!(item.kind, ItemKind::Pixmap { .. })
 }
 
-/// 是否显示旋转手柄（Pixmap 与**自由文本**；绑定文字随容器轴对齐排版、Shape 无旋转、
-/// Frame 无旋转）。
+/// 是否显示旋转手柄（Pixmap、**封闭 Shape** 与自由文本；绑定文字随容器轴对齐排版、
+/// Frame 无旋转）。用户拍板 2026-12-31：Shape 放开旋转，Frame 锁定不旋转。
 ///
+/// 线类（Polyline / Elbow）走顶点控制点分支（`is_line`），不会走到旋转手柄；
 /// 自由文本的旋转由 `draw_text_item` 用 `TextShape::angle` 绕文字局部原点绘制，
 /// 与 core `local_to_canvas`（旋转绕局部原点、拖拽时 `apply_rotate_drag` 绕中心并
 /// 补偿 pos）同向同轴，边框/命中/手柄/字形一致（P1）。
 pub fn should_show_rotate(item: &Item) -> bool {
     match &item.kind {
         ItemKind::Pixmap { .. } => true,
+        ItemKind::Shape { .. } => true,
         ItemKind::Text { container_id, .. } => container_id.is_none(),
         _ => false,
     }
+}
+
+/// 多选群组是否允许旋转：选区含 Frame 时整组不显示旋转手柄（Frame 锁定
+/// rotation = 0、不参与旋转；用户拍板 2026-12-31，含 Frame 的选区仅移动 + 缩放）。
+pub fn group_can_rotate(selected_items: &[Item]) -> bool {
+    !selected_items.iter().any(|it| it.is_frame())
+}
+
+/// 多选群组（轴对齐 AABB）手柄的屏幕布局。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroupHandleLayout {
+    /// `[TL, TR, BL, BR]`，与 `Handle::Resize*` 一一对应。
+    pub corners: [egui::Pos2; 4],
+    /// 旋转手柄：顶边中点正上方 20px（群组框恒轴对齐，无翻转）。
+    pub rotate: egui::Pos2,
+}
+
+/// 群组框屏幕矩形 → 手柄布局（渲染 / 命中 / 光标共用，保证同源）。
+pub fn group_handle_layout(screen_bbox: egui::Rect) -> GroupHandleLayout {
+    let tl = screen_bbox.min;
+    let tr = egui::pos2(screen_bbox.max.x, screen_bbox.min.y);
+    let bl = egui::pos2(screen_bbox.min.x, screen_bbox.max.y);
+    let br = screen_bbox.max;
+    let top_mid = egui::pos2((tl.x + tr.x) * 0.5, tl.y);
+    GroupHandleLayout {
+        corners: [tl, tr, bl, br],
+        rotate: top_mid + egui::vec2(0.0, -20.0),
+    }
+}
+
+/// 多选群组手柄命中（4 角缩放 + 可选旋转）：角点优先，容差与单选手柄一致
+/// （`handle_size * 2` 方形）。
+pub fn group_handle_hit_test(
+    screen_pos: egui::Pos2,
+    screen_bbox: egui::Rect,
+    show_rotate: bool,
+) -> Handle {
+    let layout = group_handle_layout(screen_bbox);
+    let handle_size = TransformHandles::handle_size() * 2.0;
+    let corners = [
+        Handle::ResizeTopLeft,
+        Handle::ResizeTopRight,
+        Handle::ResizeBottomLeft,
+        Handle::ResizeBottomRight,
+    ];
+    for (i, handle) in corners.iter().enumerate() {
+        let r = egui::Rect::from_center_size(layout.corners[i], egui::Vec2::splat(handle_size));
+        if r.contains(screen_pos) {
+            return *handle;
+        }
+    }
+    if show_rotate {
+        let r = egui::Rect::from_center_size(layout.rotate, egui::Vec2::splat(handle_size));
+        if r.contains(screen_pos) {
+            return Handle::Rotate;
+        }
+    }
+    Handle::None
 }
 
 /// 变换手柄种类。命中优先级：角点 > 旋转 > 翻转边。
@@ -491,10 +551,10 @@ mod tests {
         }
     }
 
-    /// P1：自由文本暴露旋转手柄（渲染已支持 rotation）；绑定文字随容器排版
-    /// 不旋转、文本恒无翻转手柄（flip 对字形无意义，P2 清标志）。
+    /// P1 + 2026-12-31 拍板：自由文本与封闭 Shape 暴露旋转手柄；绑定文字随容器
+    /// 排版不旋转、Frame 锁定 rotation=0 不旋转、文本恒无翻转手柄。
     #[test]
-    fn rotate_handle_only_for_free_text() {
+    fn rotate_handle_for_free_text_and_shapes_not_bound_text_or_frame() {
         let free = Item::new_text("free".to_string(), 0.0, 0.0, 24.0, [0, 0, 0, 255]);
         assert!(should_show_rotate(&free));
         assert!(!should_show_flip(&free));
@@ -516,6 +576,52 @@ mod tests {
             container.id,
         );
         assert!(!should_show_rotate(&bound), "绑定文字不暴露旋转手柄");
-        assert!(!should_show_rotate(&container), "Shape 无旋转");
+        assert!(should_show_rotate(&container), "Shape 已放开旋转");
+
+        let frame = Item::new_frame(1, (800.0, 600.0), 0.0, 0.0, None);
+        assert!(!should_show_rotate(&frame), "Frame 不参与旋转");
+    }
+
+    /// 多选群组：4 角缩放手柄 + 旋转手柄共享同一布局；含 Frame 时整组禁用旋转。
+    #[test]
+    fn group_handles_layout_and_hit_test() {
+        let bbox = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(300.0, 200.0));
+        let layout = group_handle_layout(bbox);
+        assert_eq!(layout.corners[0], egui::pos2(100.0, 100.0));
+        assert_eq!(layout.corners[1], egui::pos2(300.0, 100.0));
+        assert_eq!(layout.corners[2], egui::pos2(100.0, 200.0));
+        assert_eq!(layout.corners[3], egui::pos2(300.0, 200.0));
+        assert_eq!(layout.rotate, egui::pos2(200.0, 80.0), "顶边中点上方 20px");
+
+        assert_eq!(
+            group_handle_hit_test(layout.corners[3], bbox, true),
+            Handle::ResizeBottomRight
+        );
+        assert_eq!(
+            group_handle_hit_test(layout.rotate, bbox, true),
+            Handle::Rotate
+        );
+        assert_eq!(
+            group_handle_hit_test(layout.rotate, bbox, false),
+            Handle::None,
+            "含 Frame 时旋转手柄隐藏且不可命中"
+        );
+        assert_eq!(
+            group_handle_hit_test(egui::pos2(200.0, 150.0), bbox, true),
+            Handle::None,
+            "框内空白不是手柄"
+        );
+
+        let rect = Item::new_shape(
+            ShapeType::Rectangle,
+            (50.0, 50.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let frame = Item::new_frame(1, (800.0, 600.0), 0.0, 0.0, None);
+        assert!(group_can_rotate(std::slice::from_ref(&rect)));
+        assert!(!group_can_rotate(&[rect, frame]), "选区含 Frame 整组无旋转");
     }
 }

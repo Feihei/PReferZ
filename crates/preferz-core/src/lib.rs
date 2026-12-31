@@ -5,6 +5,7 @@ pub mod color_space;
 pub mod commands;
 pub mod flowchart;
 pub mod freedraw;
+pub mod group_transform;
 pub mod item;
 pub mod mermaid;
 pub mod ops;
