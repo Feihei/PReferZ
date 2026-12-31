@@ -89,6 +89,7 @@ mod settings;
 mod svg_export;
 mod text_edit;
 mod update_check;
+mod welcome;
 pub(crate) use doc_sync::DocSyncState;
 pub(crate) use readonly::{
     acquire_lock_state, disk_changed_since, document_busy_error, document_changed_error, DiskSig,
@@ -585,6 +586,9 @@ pub struct PReferZApp {
     pending_open_recent: Option<PathBuf>,
     /// 欢迎页 logo 纹理（懒加载，复用 assets/icon.png）。
     logo_texture: Option<egui::TextureHandle>,
+    /// 欢迎页只读示意稿（懒加载，按界面语言缓存；空场景时作为启动画面显示，
+    /// 不进 Session/Scene/撤销栈，添加元素后自然隐去）。
+    welcome_doc: Option<welcome::WelcomeDoc>,
     /// 属性侧栏里进行中的连续编辑（滑块/取色器拖动中的旧值快照，Phase H）。
     /// `Some` 表示有一段尚未入栈的连续改动，见 [`PropEdit`]。
     prop_edit_pending: Option<PropEdit>,
@@ -1188,6 +1192,7 @@ impl PReferZApp {
             recent_files: load_recent_files(),
             pending_open_recent: None,
             logo_texture: None,
+            welcome_doc: None,
             prop_edit_pending: None,
             prop_changed_this_frame: false,
             text_measure_cache: HashMap::new(),
@@ -2878,107 +2883,6 @@ impl eframe::App for PReferZApp {
 
 impl PReferZApp {
     // ─────────────────────────── Present（Slide 演示） ───────────────────────────
-
-    /// 渲染欢迎页（空场景时显示）。
-    /// 居中显示标题 + 提示 + 最近文件列表按钮。
-    fn render_welcome_page(&mut self, ui: &mut egui::Ui, screen_rect: &egui::Rect) {
-        let center = screen_rect.center();
-        let panel_w = 420.0;
-        let panel_x = center.x - panel_w / 2.0;
-        let mut y = center.y - 140.0;
-
-        // Icon（标题上方，64×64 居中；懒加载复用 assets/icon.png）
-        let ctx = ui.ctx().clone();
-        let logo_tex = self.logo_texture.get_or_insert_with(|| {
-            let bytes = include_bytes!("../../../../assets/icon.png");
-            match image::load_from_memory(bytes) {
-                Ok(img) => {
-                    let rgba = img.to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    let raw = rgba.into_raw();
-                    ctx.load_texture(
-                        "welcome-logo",
-                        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &raw),
-                        egui::TextureOptions::LINEAR,
-                    )
-                }
-                Err(_) => ctx.load_texture(
-                    "welcome-logo-fallback",
-                    egui::ColorImage::new([1, 1], vec![egui::Color32::TRANSPARENT]),
-                    egui::TextureOptions::LINEAR,
-                ),
-            }
-        });
-        let icon_size = 64.0;
-        let icon_rect = egui::Rect::from_min_size(
-            egui::pos2(center.x - icon_size / 2.0, y - icon_size - 10.0),
-            egui::vec2(icon_size, icon_size),
-        );
-        ui.painter().image(
-            logo_tex.id(),
-            icon_rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
-
-        // 标题
-        ui.painter().text(
-            egui::pos2(center.x, y),
-            egui::Align2::CENTER_CENTER,
-            t(self.lang, T::WelcomeTitle),
-            egui::FontId::proportional(42.0),
-            self.theme.text_primary(&ctx),
-        );
-        y += 44.0;
-        // 分隔线：标题与最近文件之间的居中短横线（不放 tagline 文案）
-        let line_w = 220.0;
-        ui.painter().line_segment(
-            [
-                egui::pos2(center.x - line_w / 2.0, y),
-                egui::pos2(center.x + line_w / 2.0, y),
-            ],
-            egui::Stroke::new(1.0, self.theme.text_tertiary(&ctx)),
-        );
-        y += 32.0;
-
-        // 最近文件列表
-        if !self.recent_files.is_empty() {
-            ui.painter().text(
-                egui::pos2(center.x, y),
-                egui::Align2::CENTER_CENTER,
-                t(self.lang, T::WelcomeRecentFiles),
-                egui::FontId::proportional(14.0),
-                self.theme.text_secondary(&ctx),
-            );
-            y += 22.0;
-
-            // 借用切片避免 &mut self 冲突；点击记录到 pending_open_recent
-            let recent: Vec<PathBuf> = self.recent_files.iter().take(8).cloned().collect();
-            for path in recent {
-                let row_rect =
-                    egui::Rect::from_min_size(egui::pos2(panel_x, y), egui::vec2(panel_w, 26.0));
-                let resp = ui
-                    .scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
-                        let btn = egui::Button::new(path.to_string_lossy())
-                            .min_size(egui::vec2(panel_w, 0.0));
-                        ui.add(btn).clicked()
-                    })
-                    .inner;
-                if resp {
-                    self.pending_open_recent = Some(path);
-                }
-                y += 30.0;
-            }
-        } else {
-            ui.painter().text(
-                egui::pos2(center.x, y),
-                egui::Align2::CENTER_CENTER,
-                t(self.lang, T::WelcomeHint),
-                egui::FontId::proportional(14.0),
-                self.theme.text_tertiary(&ctx),
-            );
-        }
-    }
 
     /// 悬浮工具栏（左上角固定位置浮层）：9 个绘图工具 + 取色器垂直排列，圆角倒角 +
     /// 柔和阴影；其下分隔线接入全局开关组（语言/明暗/默认风格/MCP，2026-10-29 自左下

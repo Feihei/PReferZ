@@ -26,6 +26,17 @@ const HELP_DOC_EN_SRC: &str = "../../assets/help-en.prz";
 
 const HELP_DOC_EN_ZLIB: &str = "help-en.prz.zlib";
 
+/// 内嵌欢迎页示意稿（中文版）：空场景时作为只读启动画面显示，
+/// 布局约定与锚定规则见 `preferz_app/welcome.rs`。
+const WELCOME_DOC_SRC: &str = "../../assets/welcome.prz";
+
+const WELCOME_DOC_ZLIB: &str = "welcome.prz.zlib";
+
+/// 英文版欢迎页示意稿（与中文版同布局，仅文字翻译；英文界面用）。
+const WELCOME_DOC_EN_SRC: &str = "../../assets/welcome-en.prz";
+
+const WELCOME_DOC_EN_ZLIB: &str = "welcome-en.prz.zlib";
+
 fn main() {
     // 仅 Windows 目标嵌入 exe 资源图标（Linux/macOS 无需此步骤）。
     // 注意必须用 #[cfg] 条件编译而非运行时 if —— build.rs 编译期若不启用
@@ -48,6 +59,12 @@ fn main() {
     );
     compress_file(HELP_DOC_SRC, HELP_DOC_ZLIB, "HELP_DOC_RAW_SIZE");
     compress_file(HELP_DOC_EN_SRC, HELP_DOC_EN_ZLIB, "HELP_DOC_EN_RAW_SIZE");
+    compress_file(WELCOME_DOC_SRC, WELCOME_DOC_ZLIB, "WELCOME_DOC_RAW_SIZE");
+    compress_file(
+        WELCOME_DOC_EN_SRC,
+        WELCOME_DOC_EN_ZLIB,
+        "WELCOME_DOC_EN_RAW_SIZE",
+    );
 }
 
 /// 把任意资源文件 deflate 压缩后写进 OUT_DIR，并把原始字节数经

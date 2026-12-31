@@ -108,16 +108,36 @@ fn load_handwriting_font() -> Vec<u8> {
 /// ItemKind schema 一致。`HELP_DOC_RAW_SIZE` / `HELP_DOC_EN_RAW_SIZE` 由
 /// build.rs 注入，用于预分配缓冲。
 pub fn help_doc_prz_bytes(lang: i18n::Lang) -> Vec<u8> {
-    use std::io::Read;
     const COMPRESSED_ZH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/help.prz.zlib"));
     const COMPRESSED_EN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/help-en.prz.zlib"));
     let (compressed, raw_size) = match lang {
         i18n::Lang::Zh => (COMPRESSED_ZH, env!("HELP_DOC_RAW_SIZE")),
         i18n::Lang::En => (COMPRESSED_EN, env!("HELP_DOC_EN_RAW_SIZE")),
     };
-    let mut buf = Vec::with_capacity(raw_size.parse().expect("帮助文档 RAW_SIZE 应为 usize"));
+    inflate_embedded(compressed, raw_size, "帮助文档")
+}
+
+/// 加载内嵌欢迎页示意稿（空场景启动画面）：`.prz` SQLite 原始字节，按界面
+/// 语言选择版本。`assets/welcome.prz` 为中文版，`assets/welcome-en.prz` 为
+/// 同布局英文版（仅文本翻译）；由 build.rs 编译期 deflate 后嵌入。
+/// 与帮助文档一致走 `PrzFile::from_bytes` 内存直载，不进磁盘。
+pub fn welcome_doc_prz_bytes(lang: i18n::Lang) -> Vec<u8> {
+    const COMPRESSED_ZH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/welcome.prz.zlib"));
+    const COMPRESSED_EN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/welcome-en.prz.zlib"));
+    let (compressed, raw_size) = match lang {
+        i18n::Lang::Zh => (COMPRESSED_ZH, env!("WELCOME_DOC_RAW_SIZE")),
+        i18n::Lang::En => (COMPRESSED_EN, env!("WELCOME_DOC_EN_RAW_SIZE")),
+    };
+    inflate_embedded(compressed, raw_size, "欢迎页")
+}
+
+/// 解压 build.rs 嵌入的 deflate 资源；`raw_size` 来自 build.rs 注入的环境变量，
+/// 用于一次性预分配缓冲。
+fn inflate_embedded(compressed: &[u8], raw_size: &str, what: &str) -> Vec<u8> {
+    use std::io::Read;
+    let mut buf = Vec::with_capacity(raw_size.parse().expect("内嵌资源 RAW_SIZE 应为 usize"));
     flate2::read::ZlibDecoder::new(compressed)
         .read_to_end(&mut buf)
-        .expect("解压内嵌帮助文档失败");
+        .unwrap_or_else(|e| panic!("解压内嵌{what}失败：{e}"));
     buf
 }
