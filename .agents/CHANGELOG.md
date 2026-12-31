@@ -14,6 +14,7 @@
 
 | 版本 | 日期 | 起始小节 |
 |---|---|---|
+| [v0.11.0](release-notes/v0.11.0.md) | 2026-12-31 | [MCP 工具表瘦身 A+B：删 crop/group/z_order 冗余 op + 压缩重复 schema 文本](#v0-11-0) |
 | [v0.10.0](release-notes/v0.10.0.md) | 2026-12-29 ~ 12-30 | [MCP 协议合规修复 M1](#v0-10-0) |
 | [v0.9.0](release-notes/v0.9.0.md) | 2026-12-23 ~ 12-25 | [图片格式 / 保存与渲染性能批次](#v0-9-0) |
 | [v0.8.0](release-notes/v0.8.0.md) | 2026-12-16 ~ 12-22 | [依赖大版本升级：egui/eframe 0.37 → 0.38.1 + rusqlite 0.42 → 0.44](#v0-8-0) |
@@ -3083,6 +3084,8 @@ Excalidraw 打磨批次快赢项 #11，三处协同改动：
 
 G2–G8 其余问题的证据与修复见上文「G2–G8 代码审计问题批修（2026-12-24）」节。
 
+<a id="v0-11-0"></a>
+
 ## MCP 工具表瘦身 A+B：删 crop/group/z_order 冗余 op + 压缩重复 schema 文本（2026-12-31）
 
 > 动机与实测见 `specs/mcp-protocol.md` §7.11：37 个工具的 `tools/list` 48,827 B（≈12–13k tokens）随每次会话常驻上下文，其中 12.1 KB 是跨工具逐字节相同的字段 schema。
@@ -3107,6 +3110,11 @@ G2–G8 其余问题的证据与修复见上文「G2–G8 代码审计问题批�
 - **文档**：spec §5/§7.3/§7.9–§7.12/§8、AGENTS.md、README、plan.md、CLI 模块文档、`gen_help_doc.rs`（帮助文档工具清单随 `assets/help*.prz` 重生成）。
 - **兼容性**：**breaking**（MCP 工具名与参数变更，无别名）；仓库内无 skill/脚本引用旧工具名；下版本 release note 需标注。
 
+## 应用图标改版：深色圆角底板 + 白描边（2026-12-31，`7b2ac3b`）
+
+- 底板由留白图标改为深色圆角方（`#1a1a1a`，圆角半径 = 画布 22.5%）+ 白色描边（stroke 3、inset 1.5）；图钉 glyph 去除模糊阴影，按自身包围盒居中「Z + 图钉」。
+- 重生成 `assets/icon.png`（256）、`assets/icon.ico`（16–256）与 `assets/icon.icns`（Big Sur 网格，主体 824/1024）；欢迎页 logo 运行时以实时 `icon.png` 纹理替换画稿 pixmap。
+
 ## 交互增强批次 T1–T4：文字换行、混选分区属性、群组缩放旋转、跨实例剪贴板（2026-12-31）
 
 > 来源：用户试用反馈与追加需求；拍板记录原在 `plan.md`（`62a836e`），本节归档实现。原「按类别全选」由 T2 覆盖诉求，已取消。未 push。
@@ -3124,6 +3132,20 @@ G2–G8 其余问题的证据与修复见上文「G2–G8 代码审计问题批�
 - 新增 i18n 键 `WindowTitleUntitled` / `WindowTitleReadOnly`；纯函数 `window_title()` 单测 + kittest ui 级测试（断言 `Title` 命令只在变化时发出）。
 - **已人工复验**（2026-12-31，Feihei `cargo run` 确认通过）。
 
+## 反馈入口、诊断信息与 issue 模板（2026-12-31，`e9c828c` / `ddeacb4`）
+
+- 主菜单「设置」下新增「反馈与建议」（i18n `T::Feedback`），点击经 `link::feedback_url()`（`{CARGO_PKG_REPOSITORY}/issues/new/choose`）打开仓库 issue 选择页后收起菜单；锁定态精简菜单刻意不加。关于窗口增加同名反馈链接。
+- 关于窗口新增「复制诊断信息」按钮：`ctx.copy_text(diagnostics_info(self.lang))` + flash 提示；输出 `PReferZ {ver}\nOS: {os} ({arch})\nLanguage: {en|zh-CN}`，`diagnostics_info` 为 mod.rs 顶层纯函数。
+- 预留 `link::DONATE_URL: Option<&str> = None`（关于窗口 `if let Some` 条件渲染「支持 PReferZ」）；调研结论：GitHub Sponsors 不支持中国大陆个人，首选爱发电；当前不显示入口。
+- `.github/ISSUE_TEMPLATE/{bug_report.yml,feature_request.yml,config.yml}`：英文 issue forms，`config.yml` 关闭空白 issue。
+- 测试：`diagnostics_info_lists_version_os_and_language`、`feedback_url_points_to_issue_chooser`；新增 i18n 键 `Feedback` / `AboutCopyDiagnostics` / `AboutDonate` / `FlashDiagnosticsCopied`；fmt / clippy / workspace 测试全绿。
+
+## 欢迎页手绘示意稿（2026-12-31，`5b9e8ea`）
+
+- 首次空白欢迎页由文字列表改为只读手绘标注示意稿：新增 `assets/welcome.prz`（中文）与 `assets/welcome-en.prz`（英文，修正 seleted→selected），经 `build.rs` deflate 嵌入、`lib.rs` `welcome_doc_prz_bytes` 解压。
+- 新增 `preferz_app/welcome.rs`：首次空场景懒加载只读 WelcomeDoc（不进 Session / undo，画布有内容即消失）；按 1920×1040 基准三区锚定——左栏注记锁左上并按窗高整体等比缩小防撞 HUD，中央 logo / 标题 / 提示水平居中且保持相对中心偏移（logo 用内嵌 `icon.png` 实时纹理替换画稿 pixmap），右栏虚线框锁右缘、高度随窗拉伸、文字框内居中换行；最近文件列表接手绘提示下方并避让右栏。
+- 删除 `mod.rs` 旧 `render_welcome_page` 及被取代的 `welcome_icon_does_not_overlap_title`；新测试 `welcome_docs_embed_layout_convention_for_both_languages`、`welcome_renders_anchored_without_overlap`（800×600 / 1200×800 / 1920×1040，中英）。
+
 ## MCP 描述文案二轮瘦身（2026-12-31）
 
 > 只改工具/字段 `description` 文字，不动 schema 结构、字段名、枚举、默认值、校验与行为（spec §7.13）。
@@ -3132,3 +3154,8 @@ G2–G8 其余问题的证据与修复见上文「G2–G8 代码审计问题批�
 - 收紧 `start_binding`/`end_binding`（439/437 → 349/347 B，add/update 各一份）、`x`/`y`、`crop`、`label`、`container_id`、`width`/`height`、`export.ids` 字段描述。
 - 实测 `tools/list`（debug `--mcp`）：32,313 → **29,858 B（-7.6%）**；工具描述 -1,907 B、schema -547 B；相对最初 48,827 B 为 -38.9%。工具数仍 26。
 - 未做：`$defs`/`$ref` 结构去重（与 C1 平铺 union 决策冲突，客户端兼容不确定）、`readOnlyHint:false` 等微项。
+
+## CI 修复：Linux clippy dead_code（2026-12-31，`a3c295d`）
+
+- 推送后 CI run #50（`234b223`）`Lint` 在 ubuntu 失败：`CLIPBOARD_FORMAT_NAME`（lib）与 `test_gate::ForceGuard` / `test_gate::force`（lib test）只被 `cfg(target_os = "windows")` 的 imp / Windows 专用 `#[ignore]` 用例引用，非 Windows 编译触发 `dead_code` 并被 `-D warnings` 判错（T4 `9c40cd3` 引入）。
+- 修复：三者补 `#[cfg(target_os = "windows")]`（纯门控、零行为变化）；Windows 本地 fmt / clippy / workspace 测试全绿，push 后 CI run #51 通过。
