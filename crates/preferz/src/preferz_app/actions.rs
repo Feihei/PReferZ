@@ -116,8 +116,9 @@ impl PReferZApp {
     /// 复制选中项到剪贴板（`Ctrl+C`）。容器联动与 [`Self::duplicate_in_place`]
     /// 一致（封闭形状的绑定文本；画框不连带成员）。分流：
     /// - 选区恰为**单张图片**时，同时把 RGBA 像素写入系统剪贴板（可粘到外部应用）；
-    /// - 其余（多张图 / 形状 / 文字 / 混合）只进应用内缓冲 `clipboard_items`，
-    ///   需要图片形式走「导出选区」。
+    /// - 所有元素 / 多选 / 单选形状文字都会写入跨实例自定义剪贴板格式（Windows，
+    ///   见 [`crate::clipboard_items`]），可供另一 PReferZ 实例完整粘贴；
+    /// - 应用内缓冲 `clipboard_items` 照旧，需要图片形式走「导出选区」。
     pub(crate) fn copy_selected(&mut self) {
         let selected: Vec<ItemId> = self.session.scene.selection.iter().cloned().collect();
         if selected.is_empty() {
@@ -138,19 +139,28 @@ impl PReferZApp {
         self.store_copied_items(items);
     }
 
-    /// 把已收集好的元素快照写入应用内剪贴板缓冲（`Ctrl+C` 与 MCP `copy` 共用）。
-    /// 单张图片时同时写系统剪贴板像素，并采样 CB1 令牌、弹复制提示；不改选区/文档/undo。
+    /// 把已收集好的元素快照写入应用内剪贴板缓冲（`Ctrl+C` 与 MCP `copy` 共用），
+    /// 并写入跨实例自定义格式（T4，Windows）与单张图片时的系统位图；
+    /// 采样 CB1 令牌、弹复制提示；不改选区/文档/undo。
     pub(crate) fn store_copied_items(&mut self, items: Vec<Item>) {
         let n = items.len();
         if n == 0 {
             return;
         }
-        // 单张图片 → 系统剪贴板（多选 / 非图片不走此路）
+        // 单张图片 → 系统剪贴板位图（可粘到外部应用；多选 / 非图片不走此路）
+        let mut bitmap_written = false;
         if n == 1 {
             if let Some(item) = items.first() {
                 if matches!(item.kind, ItemKind::Pixmap { .. }) {
-                    self.copy_pixmap_to_system_clipboard(item);
+                    bitmap_written = self.copy_pixmap_to_system_clipboard(item);
                 }
+            }
+        }
+        // 跨实例剪贴板（T4）：先把位图写好，再追加自定义格式并保留位图；
+        // 没有位图时先清空旧系统内容再写（避免外部应用粘出上一次的旧位图/文本）。
+        if let Some(payload) = self.encode_clipboard_payload(&items) {
+            if !crate::clipboard_items::write_payload(&payload, bitmap_written) {
+                log::debug!("跨实例剪贴板自定义格式写入失败（非 Windows 或剪贴板被占用）");
             }
         }
         self.clipboard_items = items;
@@ -159,6 +169,38 @@ impl PReferZApp {
         // 后续粘贴若令牌未变说明外部没动过剪贴板 → 内部缓冲优先；变了则系统优先。
         self.clipboard_token_at_copy = crate::clipboard_token::clipboard_change_token();
         self.flash(fill(t(self.lang, T::FlashCopied), &[n.to_string()]));
+    }
+
+    /// 收集 `items` 引用到的图片字节并编码为跨实例剪贴板载荷（T4）。
+    /// 图片字节优先取 `image_data_cache` 的原始存储字节；缺失时回退用 RGBA
+    /// 缓存重新编码 PNG，保证粘贴端总能解码出图。同一 `texture_id` 只打包一次。
+    pub(crate) fn encode_clipboard_payload(&self, items: &[Item]) -> Option<Vec<u8>> {
+        let mut tids: Vec<u64> = items
+            .iter()
+            .filter_map(|it| match &it.kind {
+                ItemKind::Pixmap { texture_id, .. } => Some(*texture_id),
+                _ => None,
+            })
+            .collect();
+        tids.sort_unstable();
+        tids.dedup();
+        let mut images: Vec<(u64, Arc<Vec<u8>>)> = Vec::with_capacity(tids.len());
+        for tid in tids {
+            let bytes = self.image_bytes(tid).or_else(|| {
+                let rgba = self.rgba_pixel_cache.get(&tid)?;
+                let &(w, h) = self.rgba_size_cache.get(&tid)?;
+                encode_rgba_to_bytes(rgba, w, h, ExportFormat::Png)
+                    .ok()
+                    .map(Arc::new)
+            });
+            if let Some(bytes) = bytes {
+                images.push((tid, bytes));
+            }
+        }
+        crate::clipboard_items::encode_payload(
+            items,
+            images.iter().map(|(tid, bytes)| (*tid, bytes.as_slice())),
+        )
     }
 
     /// 剪切选中项（`Ctrl+X`）：同 [`Self::copy_selected`] 分流 + 删除选中
@@ -179,30 +221,33 @@ impl PReferZApp {
 
     /// 把单张 Pixmap **画布上可见的像素**（crop UV 子区 + flip 镜像，CB4）写入系统剪贴板。
     /// 未裁剪且无翻转时零拷贝借用缓存；像素缓存缺失或剪贴板打开失败时静默降级——
-    /// 内部缓冲已存，应用内 Ctrl+V 仍可用且保留全部原始属性。
-    fn copy_pixmap_to_system_clipboard(&mut self, item: &Item) {
+    /// 内部缓冲与跨实例自定义格式已存，应用内 Ctrl+V / 跨实例粘贴仍可用。
+    /// 返回是否成功写入位图（写入成功时 `store_copied_items` 只追加自定义格式不清空剪贴板）。
+    fn copy_pixmap_to_system_clipboard(&mut self, item: &Item) -> bool {
         let ItemKind::Pixmap { texture_id, .. } = &item.kind else {
-            return;
+            return false;
         };
         let Some(rgba) = self.rgba_pixel_cache.get(texture_id) else {
-            return;
+            return false;
         };
         let Some(&(w, h)) = self.rgba_size_cache.get(texture_id) else {
-            return;
+            return false;
         };
         let Some((width, height, bytes)) = visible_pixmap_rgba(item, (w, h), rgba.as_slice())
         else {
-            return;
+            return false;
         };
         let Ok(mut clipboard) = arboard::Clipboard::new() else {
-            return;
+            return false;
         };
         // set_image 同步把像素拷进 Win32 全局内存后才返回；未裁剪无翻转走 Cow::Borrowed 零拷贝。
-        let _ = clipboard.set_image(arboard::ImageData {
-            width,
-            height,
-            bytes,
-        });
+        clipboard
+            .set_image(arboard::ImageData {
+                width,
+                height,
+                bytes,
+            })
+            .is_ok()
     }
 
     /// 粘贴应用内剪贴板缓冲（Ctrl+V 的内部路径）。以缓冲内容包围盒**中心**对齐
@@ -1670,5 +1715,35 @@ mod tests {
             None,
             Some(tok1)
         ));
+    }
+
+    #[test]
+    fn encode_clipboard_payload_packs_cached_image_bytes_with_rgba_png_fallback() {
+        use crate::clipboard_items::decode_payload;
+        use crate::preferz_app::PReferZApp;
+        use preferz_core::item::Item;
+
+        let mut app = PReferZApp::new();
+        // 图 1：走原始存储字节快路径
+        app.store_image_bytes(1, std::sync::Arc::new(vec![1u8, 2, 3]));
+        // 图 2：只有 RGBA 缓存（无原始字节）→ 回退编码 PNG
+        app.rgba_pixel_cache
+            .insert(2, std::sync::Arc::new([9, 8, 7, 255].repeat(4)));
+        app.rgba_size_cache.insert(2, (2, 2));
+
+        let items = vec![
+            Item::new_pixmap(1, None, (2, 2), 0.0, 0.0, 1.0, 1.0),
+            Item::new_pixmap(2, None, (2, 2), 10.0, 0.0, 1.0, 1.0),
+        ];
+        let encoded = app.encode_clipboard_payload(&items).expect("payload");
+        let decoded = decode_payload(&encoded).expect("decode");
+        assert_eq!(decoded.items.len(), 2);
+        assert_eq!(decoded.images.len(), 2);
+        assert_eq!(decoded.images[0], (1, vec![1u8, 2, 3]));
+        let (tid, png) = &decoded.images[1];
+        assert_eq!(*tid, 2);
+        let img = image::load_from_memory(png).expect("fallback png decodes");
+        assert_eq!((img.width(), img.height()), (2, 2));
+        assert_eq!(img.to_rgba8().into_vec(), [9, 8, 7, 255].repeat(4));
     }
 }

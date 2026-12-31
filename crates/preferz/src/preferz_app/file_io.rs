@@ -534,6 +534,17 @@ impl PReferZApp {
             PastePre::ReadClipboard => {}
         }
 
+        // ⓪ 跨实例画布元素剪贴板（PReferZ 自定义格式，T4）：优先于文件列表/文本/位图；
+        //    载荷损坏 / 版本不识别 / 无可粘贴元素时返回 false，回退后面既有链路。
+        //    外部应用复制的内容不含该格式，探测失败不产生副作用。
+        if let Some(bytes) = crate::clipboard_items::read_payload() {
+            if let Some(payload) = crate::clipboard_items::decode_payload(&bytes) {
+                if self.paste_external_items(ctx, payload, mouse) {
+                    return true;
+                }
+            }
+        }
+
         let mut clipboard = match arboard::Clipboard::new() {
             Ok(c) => c,
             Err(e) => {
@@ -571,6 +582,105 @@ impl PReferZApp {
             return true;
         }
         false
+    }
+
+    /// 粘贴跨实例剪贴板载荷（T4）：为内嵌图片分配新 `texture_id` 并重建全部缓存
+    /// （纹理 / 存储字节 / RGBA 像素 / 尺寸 / 脏标记），推进 `next_texture_id`；再把
+    /// 元素按鼠标位置落位——`duplicate_items` 复用（新 UUID、组/容器/连接线绑定重映射），
+    /// `AddItems` 一条 undo，选区切到副本。返回是否实际粘贴（无可用元素时 false 回退）。
+    pub(crate) fn paste_external_items(
+        &mut self,
+        ctx: &egui::Context,
+        payload: crate::clipboard_items::ClipboardItems,
+        mouse: Option<egui::Pos2>,
+    ) -> bool {
+        let crate::clipboard_items::ClipboardItems { mut items, images } = payload;
+        if items.is_empty() {
+            return false;
+        }
+        // 源 texture_id → 本实例新 texture_id（同源图多副本共享一次解码上传）
+        let mut tid_map: HashMap<u64, u64> = HashMap::new();
+        for (old_tid, bytes) in images {
+            if tid_map.contains_key(&old_tid) {
+                continue;
+            }
+            let Some(img) = image::load_from_memory(&bytes).ok() else {
+                log::warn!("跨实例粘贴：图片 texture_id={old_tid} 解码失败，跳过");
+                continue;
+            };
+            let (w, h) = (img.width(), img.height());
+            let rgba = img.to_rgba8().into_vec();
+            let new_tid = self.next_texture_id;
+            self.next_texture_id += 1;
+            let handle = display_texture_handle(
+                ctx,
+                format!("img_{}", new_tid),
+                &rgba,
+                w,
+                h,
+                MAX_DISPLAY_TEXTURE_DIM,
+            );
+            self.texture_cache.insert(new_tid, handle);
+            self.store_image_bytes(new_tid, Arc::new(bytes));
+            self.rgba_pixel_cache.insert(new_tid, Arc::new(rgba));
+            self.rgba_size_cache.insert(new_tid, (w, h));
+            self.dirty_images.insert(new_tid);
+            tid_map.insert(old_tid, new_tid);
+        }
+        // 重映射 Pixmap 的 texture_id；找不到对应图片字节（解码失败/缺帧）的项丢弃
+        items.retain_mut(|it| match &mut it.kind {
+            ItemKind::Pixmap { texture_id, .. } => match tid_map.get(texture_id) {
+                Some(new_tid) => {
+                    *texture_id = *new_tid;
+                    true
+                }
+                None => false,
+            },
+            _ => true,
+        });
+        if items.is_empty() {
+            return false;
+        }
+        // 落位：内容包围盒中心对齐鼠标（与内部粘贴一致；无指针位置偏移 10px）
+        let mut min = CanvasPoint::new(f32::MAX, f32::MAX);
+        let mut max = CanvasPoint::new(f32::MIN, f32::MIN);
+        for it in &items {
+            let r = it.bounding_rect();
+            min.x = min.x.min(r.min().x);
+            min.y = min.y.min(r.min().y);
+            max.x = max.x.max(r.max().x);
+            max.y = max.y.max(r.max().y);
+        }
+        if min.x > max.x {
+            return false;
+        }
+        let center = CanvasPoint::new((min.x + max.x) / 2.0, (min.y + max.y) / 2.0);
+        let target = match mouse {
+            Some(p) => self.session.viewport.pos2_to_canvas(p),
+            None => center + CanvasVector::new(10.0, 10.0),
+        };
+        let offset = target - center;
+        let mut probe = Scene::default();
+        for it in &items {
+            probe.add_item(it.clone());
+        }
+        let ids: Vec<ItemId> = items.iter().map(|it| it.id).collect();
+        let dups = probe.duplicate_items(&ids, offset);
+        if dups.is_empty() {
+            return false;
+        }
+        for dup in &dups {
+            self.session.scene.add_item(dup.clone());
+        }
+        self.session.scene.deselect_all();
+        for dup in &dups {
+            self.session.scene.select(dup.id);
+        }
+        let n = dups.len();
+        self.push_cmd(Box::new(AddItems::new(dups).with_preview_applied(true)));
+        self.flash(fill(t(self.lang, T::FlashDuplicated), &[n.to_string()]));
+        ctx.request_repaint();
+        true
     }
 
     /// 系统文本分流（CB2）：两列数值 → 图表浮层；非空普通文本 → 鼠标处自由 Text item（一条 undo）。
@@ -1250,5 +1360,113 @@ mod tests {
 
         drop(prz);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn paste_external_items_remaps_texture_ids_and_rebuilds_caches() {
+        use crate::clipboard_items::{decode_payload, encode_payload};
+        use crate::viewport::ViewportEgui;
+
+        let png = solid_png(9, 8, 7);
+        let src_pix = Item::new_pixmap(5, Some("a.png".to_string()), (2, 2), 0.0, 0.0, 1.0, 1.0);
+        let src_text = Item::new_text("hi".to_string(), 100.0, 0.0, 20.0, [255; 4]);
+        let payload_bytes = encode_payload(
+            &[src_pix.clone(), src_text.clone()],
+            [(5u64, png.as_slice())],
+        )
+        .unwrap();
+        let decoded = decode_payload(&payload_bytes).unwrap();
+
+        let mut app = PReferZApp::new();
+        app.session
+            .viewport
+            .set_screen_rect_egui(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            ));
+        app.next_texture_id = 7;
+        let ctx = egui::Context::default();
+        assert!(app.paste_external_items(&ctx, decoded, Some(egui::pos2(400.0, 300.0))));
+
+        // 新 texture_id 分配并推进水位线；纹理 / 字节 / RGBA / 尺寸缓存与脏标记齐全
+        assert_eq!(app.next_texture_id, 8);
+        let new_tid = app
+            .session
+            .scene
+            .items
+            .iter()
+            .find_map(|it| match &it.kind {
+                ItemKind::Pixmap { texture_id, .. } => Some(*texture_id),
+                _ => None,
+            });
+        assert_eq!(new_tid, Some(7));
+        assert!(app.texture_cache.contains_key(&7));
+        assert_eq!(app.image_bytes(7).unwrap().as_slice(), png.as_slice());
+        assert!(app.rgba_pixel_cache.contains_key(&7));
+        assert_eq!(app.rgba_size_cache.get(&7), Some(&(2, 2)));
+        assert!(app.dirty_images.contains(&7));
+
+        // 新 UUID（与源快照不同）、整批选中、单条 undo
+        assert_eq!(app.session.scene.items.len(), 2);
+        assert!(app
+            .session
+            .scene
+            .items
+            .iter()
+            .all(|it| it.id != src_pix.id && it.id != src_text.id));
+        assert_eq!(app.session.scene.selection.len(), 2);
+        assert_eq!(app.session.undo_stack.undo_len(), 1);
+
+        // 内容包围盒中心对齐鼠标画布坐标
+        let target = app
+            .session
+            .viewport
+            .pos2_to_canvas(egui::pos2(400.0, 300.0));
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for it in &app.session.scene.items {
+            let r = it.bounding_rect();
+            min_x = min_x.min(r.min().x);
+            min_y = min_y.min(r.min().y);
+            max_x = max_x.max(r.max().x);
+            max_y = max_y.max(r.max().y);
+        }
+        assert!(((min_x + max_x) / 2.0 - target.x).abs() < 0.01);
+        assert!(((min_y + max_y) / 2.0 - target.y).abs() < 0.01);
+
+        // 一次 undo 撤掉整批粘贴
+        assert!(app.session.undo_stack.undo(&mut app.session.scene));
+        assert!(app.session.scene.items.is_empty());
+    }
+
+    #[test]
+    fn paste_external_items_drops_pixmaps_without_image_bytes() {
+        use crate::clipboard_items::{decode_payload, encode_payload};
+
+        // 载荷只带 shape + pixmap，但没有对应图片字节帧
+        let src_pix = Item::new_pixmap(5, None, (2, 2), 0.0, 0.0, 1.0, 1.0);
+        let src_text = Item::new_text("keep".to_string(), 20.0, 0.0, 16.0, [255; 4]);
+        let bytes = encode_payload(&[src_pix, src_text], std::iter::empty()).unwrap();
+        let decoded = decode_payload(&bytes).unwrap();
+
+        let mut app = PReferZApp::new();
+        let ctx = egui::Context::default();
+        assert!(app.paste_external_items(&ctx, decoded, None));
+        assert_eq!(
+            app.session.scene.items.len(),
+            1,
+            "缺图片字节的 Pixmap 被丢弃"
+        );
+        assert!(matches!(
+            app.session.scene.items[0].kind,
+            ItemKind::Text { .. }
+        ));
+
+        // 只剩缺图 Pixmap 的载荷 → 返回 false（调用方回退既有系统剪贴板链路），不改场景
+        let only_pix = Item::new_pixmap(5, None, (2, 2), 0.0, 0.0, 1.0, 1.0);
+        let bytes = encode_payload(&[only_pix], std::iter::empty()).unwrap();
+        let decoded = decode_payload(&bytes).unwrap();
+        let before = app.session.scene.items.len();
+        assert!(!app.paste_external_items(&ctx, decoded, None));
+        assert_eq!(app.session.scene.items.len(), before);
     }
 }
