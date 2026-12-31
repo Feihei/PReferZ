@@ -2,6 +2,75 @@
 use super::*;
 use preferz_core::props as core_props;
 
+/// 跨类型多选时，哪些「同名属性」已上提到顶部公共属性节
+/// （[`PReferZApp::render_common_props`]）。
+///
+/// 为 `true` 的属性已在公共节提供统一控件，各类型节必须隐藏自己的同名控件，
+/// 避免同一个颜色 / 线宽出现两个语义不同的入口（用户拍板 2026-12-31）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CommonPropOverrides {
+    /// 颜色：公共节统一控制 Shape 描边 / Freedraw 墨迹 / Text 字色。
+    pub color: bool,
+    /// 线宽：公共节统一控制 Shape 描边宽 / Freedraw 基准笔宽。
+    pub width: bool,
+}
+
+impl CommonPropOverrides {
+    fn any(self) -> bool {
+        self.color || self.width
+    }
+}
+
+/// 按选区类型计算公共节可上提的属性：只有**所有**选中项都支持某属性时才上提
+/// （颜色：Shape / Freedraw / Text；线宽：Shape / Freedraw）。含图片或画框时
+/// 对应属性不上提，留给类型节各自显示。
+fn common_prop_overrides(scene: &Scene, ids: &[ItemId]) -> CommonPropOverrides {
+    let all_colorable = !ids.is_empty()
+        && ids.iter().all(|id| {
+            matches!(
+                scene.get_item(id).map(|it| &it.kind),
+                Some(ItemKind::Shape { .. } | ItemKind::Freedraw { .. } | ItemKind::Text { .. })
+            )
+        });
+    let all_widthable = !ids.is_empty()
+        && ids.iter().all(|id| {
+            matches!(
+                scene.get_item(id).map(|it| &it.kind),
+                Some(ItemKind::Shape { .. } | ItemKind::Freedraw { .. })
+            )
+        });
+    CommonPropOverrides {
+        color: all_colorable,
+        width: all_widthable,
+    }
+}
+
+/// 选区中 Shape 的绑定文字 id（单类型与跨类型多选都并入文字节：图形里的字不可
+/// 独立选中，批量改字号 / 字体要能改到它们；用户拍板 2026-12-31）。
+fn shape_bound_text_ids(scene: &Scene, ids: &[ItemId]) -> Vec<ItemId> {
+    let mut out = Vec::new();
+    for id in ids {
+        if !matches!(
+            scene.get_item(id).map(|it| &it.kind),
+            Some(ItemKind::Shape { .. })
+        ) {
+            continue;
+        }
+        for item in &scene.items {
+            if let ItemKind::Text {
+                container_id: Some(cid),
+                ..
+            } = &item.kind
+            {
+                if cid == id && !out.contains(&item.id) {
+                    out.push(item.id);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 单端箭头样式选择器：五个小图标（无 / 箭头 / 三角 / 空心三角 / 圆点），
 /// 悬停显示样式名。点击且与当前值不同时返回 `Some(新值)`；`None` 是合法值（无箭头）。
 fn arrowhead_selector(
@@ -237,8 +306,13 @@ impl PReferZApp {
                                 })
                                 .collect();
 
-                            // 属性级交集（用户拍板 2026-09-28，Excalidraw 同款语义）：
-                            // 跨类型多选只显示「公共属性」节，类型专属节全部隐藏。
+                            // 跨类型多选（用户拍板 2026-12-31，取代 2026-09-28 的
+                            // 「跨类型只显示公共属性节、类型专属节全部隐藏」）：顶部
+                            // 公共节只承载所有选中类型都支持的属性（颜色 / 线宽），
+                            // 各类型节继续渲染自己的专属属性（如字号），并隐藏已被
+                            // 公共节覆盖的同名属性——图文混排多选仍可批量改字号，
+                            // 颜色 / 线宽仍保持唯一入口。每个类型节只拿自己类型的
+                            // ids 批量应用（D3 交集语义不变）。
                             let families = [
                                 !shape_ids.is_empty(),
                                 !freedraw_ids.is_empty(),
@@ -246,47 +320,42 @@ impl PReferZApp {
                                 !pixmap_ids.is_empty(),
                                 !frame_ids.is_empty(),
                             ];
-                            if families.iter().filter(|present| **present).count() >= 2 {
-                                self.render_common_props(ui, lang, dark, &ids);
-                                return;
-                            }
+                            let mixed = families.iter().filter(|present| **present).count() >= 2;
+                            let overrides = if mixed {
+                                let ov = self.render_common_props(ui, lang, dark, &ids);
+                                if ov.any() {
+                                    ui.separator();
+                                }
+                                ov
+                            } else {
+                                CommonPropOverrides::default()
+                            };
 
-                            // 单类型多选：沿用各类型节。选中图形时把其绑定文字纳入文字节
-                            // （Excalidraw 同款入口）：绑定文字不可独立选中，此前选中图形时
-                            // 侧栏无任何文字样式控件（用户反馈"看不到文字对齐选项 /
-                            // 文字样式不随主体改"）。绑定文字不参与交集判定。
+                            // 选中图形时把其绑定文字纳入文字节（Excalidraw 同款入口）：
+                            // 绑定文字不可独立选中，单类型与跨类型多选都要能批量改到
+                            // 形状里的字（用户拍板 2026-12-31：跨类型也并入）。绑定文字
+                            // 不参与 mixed 判定。
                             let mut text_ids = text_ids;
-                            for id in &ids {
-                                if matches!(
-                                    self.session.scene.get_item(id),
-                                    Some(item) if matches!(item.kind, ItemKind::Shape { .. })
-                                ) {
-                                    for item in &self.session.scene.items {
-                                        if let ItemKind::Text {
-                                            container_id: Some(cid),
-                                            ..
-                                        } = &item.kind
-                                        {
-                                            if cid == id && !text_ids.contains(&item.id) {
-                                                text_ids.push(item.id);
-                                            }
-                                        }
-                                    }
+                            for tid in shape_bound_text_ids(&self.session.scene, &ids) {
+                                if !text_ids.contains(&tid) {
+                                    text_ids.push(tid);
                                 }
                             }
                             if !shape_ids.is_empty() {
                                 ui.label(t(lang, T::PropsSectionShape));
-                                self.render_shape_props(ui, lang, dark, &shape_ids);
+                                self.render_shape_props(ui, lang, dark, &shape_ids, overrides);
                                 ui.separator();
                             }
-                            if !freedraw_ids.is_empty() {
+                            // 手绘节的属性只有颜色与线宽，两者都上提公共节后整节无控件可画，
+                            // 连标题一并跳过（避免空节标题）。
+                            if !freedraw_ids.is_empty() && !(overrides.color && overrides.width) {
                                 ui.label(t(lang, T::PropsSectionFreedraw));
-                                self.render_freedraw_props(ui, lang, dark, &freedraw_ids);
+                                self.render_freedraw_props(ui, lang, dark, &freedraw_ids, overrides);
                                 ui.separator();
                             }
                             if !text_ids.is_empty() {
                                 ui.label(t(lang, T::PropsSectionText));
-                                self.render_text_props(ui, lang, dark, &text_ids);
+                                self.render_text_props(ui, lang, dark, &text_ids, overrides.color);
                                 ui.separator();
                             }
                             if !pixmap_ids.is_empty() {
@@ -304,45 +373,27 @@ impl PReferZApp {
             });
     }
 
-    /// 跨类型多选的「公共属性」节（属性级交集，用户拍板 2026-09-28，Excalidraw 同款
-    /// 语义）：只显示**所有**选中项都支持的属性——
+    /// 跨类型多选的「公共属性」节（属性级交集）：只显示**所有**选中项都支持的
+    /// 属性——
     /// - 颜色：形状描边色 / 墨迹色 / 文字色统一映射为一个控件；
     /// - 线宽：形状描边宽 + 墨迹基准笔宽统一映射。
     ///
-    /// 类型专属控件（填充 / 圆角 / 箭头 / 字号对齐等）不在此出现；选区若含图片或
-    /// 画框导致无任何公共属性，整节不渲染（只剩叠放 / 对齐等通用节）。单类型多选
-    /// 仍走各类型节（保留完整专属控件与 D3 交集语义）。
+    /// 返回哪些属性已上提：各类型节据此隐藏同名控件（见 [`CommonPropOverrides`]）。
+    /// 选区若含图片或画框导致无任何可上提属性时，整节不渲染并返回默认值。
     pub(crate) fn render_common_props(
         &mut self,
         ui: &mut egui::Ui,
         lang: Lang,
         dark: bool,
         ids: &[ItemId],
-    ) {
-        let all_colorable = ids.iter().all(|id| {
-            matches!(
-                self.session.scene.get_item(id).map(|it| &it.kind),
-                Some(ItemKind::Shape { .. } | ItemKind::Freedraw { .. } | ItemKind::Text { .. })
-            )
-        });
-        let all_widthable = ids.iter().all(|id| {
-            matches!(
-                self.session.scene.get_item(id).map(|it| &it.kind),
-                Some(ItemKind::Shape { .. } | ItemKind::Freedraw { .. })
-            )
-        });
-        if !all_colorable && !all_widthable {
-            // 跨类型但无公共样式属性（如 形状+图片 / 含画框）
-            ui.label(
-                egui::RichText::new(t(lang, T::PropsMixedSelection))
-                    .weak()
-                    .small(),
-            );
-            return;
+    ) -> CommonPropOverrides {
+        let overrides = common_prop_overrides(&self.session.scene, ids);
+        if !overrides.any() {
+            return overrides;
         }
         ui.label(t(lang, T::PropsSectionCommon));
         // 颜色（形状描边 / 墨迹 / 文字统一映射）
-        if all_colorable {
+        if overrides.color {
             if let Some(p) = prop(&self.session.scene, ids, |it| match &it.kind {
                 ItemKind::Shape { stroke, .. } => Some(stroke.color),
                 ItemKind::Freedraw { color, .. } => Some(*color),
@@ -359,7 +410,7 @@ impl PReferZApp {
             }
         }
         // 线宽（形状描边 + 墨迹基准笔宽统一映射）
-        if all_widthable {
+        if overrides.width {
             if let Some(p) = prop(&self.session.scene, ids, |it| match &it.kind {
                 ItemKind::Shape { stroke, .. } => Some(stroke.width),
                 ItemKind::Freedraw { stroke_width, .. } => Some(*stroke_width),
@@ -383,6 +434,7 @@ impl PReferZApp {
                 }
             }
         }
+        overrides
     }
 
     /// 公共颜色应用（跨类型，[`Self::render_common_props`] 用）：一次快照 + 直接预览
@@ -793,12 +845,18 @@ impl PReferZApp {
         lang: Lang,
         dark: bool,
         ids: &[ItemId],
+        skip: CommonPropOverrides,
     ) {
-        // 颜色（与 Shape 描边同调色板）
-        if let Some(p) = prop(&self.session.scene, ids, |it| match &it.kind {
-            ItemKind::Freedraw { color, .. } => Some(*color),
-            _ => None,
-        }) {
+        // 颜色（与 Shape 描边同调色板）；已上提公共节时跳过（见 CommonPropOverrides）
+        let color_prop = if skip.color {
+            None
+        } else {
+            prop(&self.session.scene, ids, |it| match &it.kind {
+                ItemKind::Freedraw { color, .. } => Some(*color),
+                _ => None,
+            })
+        };
+        if let Some(p) = color_prop {
             let mut col = p.value();
             if palette::color_palette_button(ui, &mut col, dark, lang) {
                 let new = col;
@@ -827,11 +885,16 @@ impl PReferZApp {
                 ui.label(t(lang, T::PropsMixedValue));
             }
         }
-        // 粗细（基准笔宽；逐点相对乘子保持不变，整条墨迹等比缩放）
-        if let Some(p) = prop(&self.session.scene, ids, |it| match &it.kind {
-            ItemKind::Freedraw { stroke_width, .. } => Some(*stroke_width),
-            _ => None,
-        }) {
+        // 粗细（基准笔宽；逐点相对乘子保持不变，整条墨迹等比缩放）；已上提公共节时跳过
+        let width_prop = if skip.width {
+            None
+        } else {
+            prop(&self.session.scene, ids, |it| match &it.kind {
+                ItemKind::Freedraw { stroke_width, .. } => Some(*stroke_width),
+                _ => None,
+            })
+        };
+        if let Some(p) = width_prop {
             ui.label(t(lang, T::StyleStrokeWidth));
             let mut w = p.value();
             if stepper(
@@ -877,12 +940,18 @@ impl PReferZApp {
         lang: Lang,
         dark: bool,
         ids: &[ItemId],
+        skip: CommonPropOverrides,
     ) {
-        // 描边颜色（Excalidraw 式调色板）
-        if let Some(p) = prop(&self.session.scene, ids, |it| match &it.kind {
-            ItemKind::Shape { stroke, .. } => Some(stroke.color),
-            _ => None,
-        }) {
+        // 描边颜色（Excalidraw 式调色板）；已上提公共节时跳过（见 CommonPropOverrides）
+        let stroke_color_prop = if skip.color {
+            None
+        } else {
+            prop(&self.session.scene, ids, |it| match &it.kind {
+                ItemKind::Shape { stroke, .. } => Some(stroke.color),
+                _ => None,
+            })
+        };
+        if let Some(p) = stroke_color_prop {
             let mut col = p.value();
             if palette::color_palette_button(ui, &mut col, dark, lang) {
                 let new = col;
@@ -907,11 +976,16 @@ impl PReferZApp {
                 ui.label(t(lang, T::PropsMixedValue));
             }
         }
-        // 描边宽度
-        if let Some(p) = prop(&self.session.scene, ids, |it| match &it.kind {
-            ItemKind::Shape { stroke, .. } => Some(stroke.width),
-            _ => None,
-        }) {
+        // 描边宽度；已上提公共节时跳过
+        let stroke_width_prop = if skip.width {
+            None
+        } else {
+            prop(&self.session.scene, ids, |it| match &it.kind {
+                ItemKind::Shape { stroke, .. } => Some(stroke.width),
+                _ => None,
+            })
+        };
+        if let Some(p) = stroke_width_prop {
             ui.label(t(lang, T::StyleStrokeWidth));
             let mut w = p.value();
             if stepper(
@@ -1371,6 +1445,7 @@ impl PReferZApp {
         lang: Lang,
         dark: bool,
         ids: &[ItemId],
+        skip_color: bool,
     ) {
         if let Some(p) = prop(&self.session.scene, ids, |it| match &it.kind {
             ItemKind::Text { font_size, .. } => Some(*font_size),
@@ -1402,10 +1477,16 @@ impl PReferZApp {
                 ui.label(t(lang, T::PropsMixedValue));
             }
         }
-        if let Some(p) = prop(&self.session.scene, ids, |it| match &it.kind {
-            ItemKind::Text { color, .. } => Some(*color),
-            _ => None,
-        }) {
+        // 字色；跨类型多选且已上提公共节时跳过（公共节统一控制 描边/墨迹/字色）
+        let text_color_prop = if skip_color {
+            None
+        } else {
+            prop(&self.session.scene, ids, |it| match &it.kind {
+                ItemKind::Text { color, .. } => Some(*color),
+                _ => None,
+            })
+        };
+        if let Some(p) = text_color_prop {
             ui.label(t(lang, T::StyleTextColor));
             let cur = p.value();
             // 选中里的绑定文字（有容器才能"跟随形状"）
@@ -2121,5 +2202,129 @@ impl PReferZApp {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use preferz_core::item::Item;
+    use preferz_core::shape::{ShapeType, StrokeStyle};
+
+    fn shape_item() -> Item {
+        Item::new_shape(
+            ShapeType::Rectangle,
+            (100.0, 80.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        )
+    }
+
+    fn text_item(content: &str) -> Item {
+        Item::new_text(content.to_string(), 0.0, 0.0, 24.0, [0, 0, 0, 255])
+    }
+
+    fn freedraw_item() -> Item {
+        Item::new_freedraw(
+            &[(0.0, 0.0), (10.0, 10.0)],
+            &[1.0, 1.0],
+            2.0,
+            [0, 0, 0, 255],
+        )
+    }
+
+    fn pixmap_item() -> Item {
+        Item::new_pixmap(1, None, (10, 10), 0.0, 0.0, 1.0, 1.0)
+    }
+
+    fn frame_item() -> Item {
+        Item::new_frame(1, (800.0, 600.0), 0.0, 0.0, None)
+    }
+
+    /// 跨类型多选：公共节只上提「所有选中项都支持」的属性；其余留给类型节。
+    #[test]
+    fn common_overrides_promote_only_props_supported_by_all() {
+        let mut scene = Scene::new();
+
+        // 图形 + 文字：仅颜色上提（文字没有线宽）——文字节仍保留字号等同节控件
+        let shape = shape_item();
+        let text = text_item("hi");
+        let (sid, tid) = (shape.id, text.id);
+        scene.add_item(shape);
+        scene.add_item(text);
+        assert_eq!(
+            common_prop_overrides(&scene, &[sid, tid]),
+            CommonPropOverrides {
+                color: true,
+                width: false
+            },
+            "图形+文字：颜色上提、线宽不上提"
+        );
+
+        // 图形 + 手绘：颜色与线宽都上提
+        let freedraw = freedraw_item();
+        let fid = freedraw.id;
+        scene.add_item(freedraw);
+        assert_eq!(
+            common_prop_overrides(&scene, &[sid, fid]),
+            CommonPropOverrides {
+                color: true,
+                width: true
+            },
+            "图形+手绘：颜色与线宽都上提"
+        );
+
+        // 文字 + 图片：图片不支持颜色 → 不上提，文字节保留字色控件
+        let pixmap = pixmap_item();
+        let pid = pixmap.id;
+        scene.add_item(pixmap);
+        assert_eq!(
+            common_prop_overrides(&scene, &[tid, pid]),
+            CommonPropOverrides::default(),
+            "文字+图片：无公共属性可上提"
+        );
+
+        // 图形 + 画框：画框不支持样式属性 → 不上提
+        let frame = frame_item();
+        let frameid = frame.id;
+        scene.add_item(frame);
+        assert_eq!(
+            common_prop_overrides(&scene, &[sid, frameid]),
+            CommonPropOverrides::default(),
+            "图形+画框：无公共属性可上提"
+        );
+    }
+
+    /// 形状的绑定文字并入文字节：跨类型多选（图形 + 自由文字）也能批量改字号到形状里的字；
+    /// 未选中的其它形状的绑定文字不受影响，且不重复。
+    #[test]
+    fn bound_text_of_selected_shape_joins_text_section() {
+        let mut scene = Scene::new();
+        let selected_shape = shape_item();
+        let other_shape = shape_item();
+        let (sid, oid) = (selected_shape.id, other_shape.id);
+        let bound = Item::new_text_in("形状字".to_string(), 0.0, 0.0, 18.0, [255; 4], sid);
+        let other_bound =
+            Item::new_text_in("别的形状字".to_string(), 0.0, 0.0, 18.0, [255; 4], oid);
+        let free = text_item("自由字");
+        let bid = bound.id;
+        let obid = other_bound.id;
+        let freeid = free.id;
+        scene.add_item(selected_shape);
+        scene.add_item(other_shape);
+        scene.add_item(bound);
+        scene.add_item(other_bound);
+        scene.add_item(free);
+
+        let got = shape_bound_text_ids(&scene, &[sid, freeid]);
+        assert_eq!(got, vec![bid], "只并入选中形状的绑定文字");
+        assert!(!got.contains(&obid), "未选中形状的绑定文字不应并入");
+        assert!(!got.contains(&freeid), "自由文字由调用方自行去重，不在此列");
+
+        // 重复传入同一个 shape 不产生重复 id
+        let got_dup = shape_bound_text_ids(&scene, &[sid, sid]);
+        assert_eq!(got_dup, vec![bid]);
     }
 }
