@@ -50,6 +50,25 @@ fn select_all_on_focus(ctx: &egui::Context, response: &egui::Response, buffer: &
     egui::TextEdit::store_state(ctx, response.id, state);
 }
 
+/// 文本编辑框的「换行」快捷键：Ctrl+Enter（macOS ⌘+Enter）。
+///
+/// egui 0.38 的 `TextEdit::return_key` 决定哪个组合插入换行：默认 `NONE+Enter`。
+/// 改成 `COMMAND+Enter` 后，裸 Enter 既不插换行也不失焦（builder.rs 的 return_key
+/// 分支不匹配），由业务层检测后提交；Ctrl+Enter 由 TextEdit 自己插入 `\n`。
+fn text_newline_shortcut() -> egui::KeyboardShortcut {
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter)
+}
+
+/// 消费本帧的裸 Enter 并返回是否命中（提交键）。
+///
+/// 必须从 `InputState` 里消费掉：`render_text_editor` 先于 `handle_shortcuts` 执行，
+/// 提交后 `editing_text` 已清空，若事件还在，同帧 `Action::EditText` 会用同一次
+/// Enter 重新进入编辑。`consume_key` 按 `matches_logically` 匹配（忽略 Shift/Alt），
+/// 所以 Shift+Enter / Alt+Enter 也走提交；Ctrl+Enter 的 modifiers 不匹配，保留给换行。
+fn take_plain_enter(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+}
+
 impl PReferZApp {
     /// 在画布落点起一段**自由文本**（plan #22：文字工具的落点手势）。
     /// 取代旧的「双击空白 / 双击线 → 新建文本便签」——新建文本从此只有工具入口。
@@ -314,7 +333,8 @@ impl PReferZApp {
                             .desired_width(w)
                             .hint_text("输入文本...")
                             .font(font_id.clone())
-                            .text_color(edit_text_color),
+                            .text_color(edit_text_color)
+                            .return_key(text_newline_shortcut()),
                     );
                     if edit.first_frame {
                         // 焦点延迟请求：文字工具在按下沿起编辑框，同一击的释放沿会被
@@ -332,19 +352,42 @@ impl PReferZApp {
                             edit.first_frame = false;
                         }
                     }
+                    let submit_enter = response.has_focus() && take_plain_enter(ui.ctx());
                     if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
                         cancel = true;
-                    } else if response.lost_focus() {
+                    } else if submit_enter || response.lost_focus() {
                         commit = true;
                     }
                 } else {
                     ui.set_min_width(120.0);
+                    // 自由文本与绑定文本同一套编辑语义：多行编辑 + Enter 提交 /
+                    // Ctrl+Enter 换行。layouter 禁用软换行（画布自由文本是
+                    // layout_no_wrap，只按硬换行 \n 断行），否则编辑态会按编辑框
+                    // 宽度折行、提交后画布不折行，所见非所得。
+                    let mut layouter =
+                        |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap_width: f32| {
+                            let row_height = ui.fonts_mut(|f| f.row_height(&font_id));
+                            let line_height = row_height + ui.spacing().extra_text_line_spacing;
+                            let mut job = egui::text::LayoutJob::simple(
+                                buf.as_str().to_owned(),
+                                font_id.clone(),
+                                edit_text_color,
+                                f32::INFINITY,
+                            );
+                            job.keep_trailing_whitespace = true;
+                            for section in &mut job.sections {
+                                section.format.line_height = Some(line_height);
+                            }
+                            ui.fonts_mut(|f| f.layout_job(job))
+                        };
                     let response = ui.add(
-                        egui::TextEdit::singleline(&mut edit.buffer)
+                        egui::TextEdit::multiline(&mut edit.buffer)
                             .desired_width(160.0)
                             .hint_text("输入文本...")
-                            .font(font_id)
-                            .text_color(edit_text_color),
+                            .font(font_id.clone())
+                            .text_color(edit_text_color)
+                            .return_key(text_newline_shortcut())
+                            .layouter(&mut layouter),
                     );
                     if edit.first_frame {
                         // 同上：焦点延迟请求，躲开同一次点击释放沿的 surrender_focus
@@ -357,9 +400,10 @@ impl PReferZApp {
                             edit.first_frame = false;
                         }
                     }
+                    let submit_enter = response.has_focus() && take_plain_enter(ui.ctx());
                     if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
                         cancel = true;
-                    } else if response.lost_focus() {
+                    } else if submit_enter || response.lost_focus() {
                         commit = true;
                     }
                 }

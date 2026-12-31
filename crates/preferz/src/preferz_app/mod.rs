@@ -5589,6 +5589,204 @@ mod tests {
         );
     }
 
+    /// 自由文本多行编辑：Ctrl+Enter 换行（不提交），裸 Enter 提交并写入含 `\n`
+    /// 的内容；提交用的同一次 Enter 不得被 `Action::EditText` 抢去重新进入编辑。
+    #[test]
+    fn ui_level_free_text_ctrl_enter_newline_enter_commits() {
+        let mut app = PReferZApp::new();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::app_font_definitions());
+        let p = egui::pos2(400.0, 300.0);
+        let mut t = 0.0f64;
+
+        fn enter_key(modifiers: egui::Modifiers, pressed: bool) -> egui::Event {
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed,
+                repeat: false,
+                modifiers,
+            }
+        }
+
+        run_ui_frame(&mut app, &ctx, vec![], t);
+        t += 0.016;
+        run_ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Num8, true)], t);
+        t += 0.016;
+        run_ui_frame(&mut app, &ctx, vec![key_event(egui::Key::Num8, false)], t);
+        t += 0.016;
+        assert_eq!(app.tool, Tool::Text);
+
+        // 单击起自由文本编辑框（按下 + 释放），再空一帧让焦点请求落下。
+        run_ui_frame(&mut app, &ctx, vec![pointer_button(p, true)], t);
+        t += 0.016;
+        run_ui_frame(&mut app, &ctx, vec![pointer_button(p, false)], t);
+        t += 0.016;
+        run_ui_frame(&mut app, &ctx, vec![], t);
+        t += 0.016;
+        assert!(app.editing_text.is_some(), "单击应起编辑框");
+
+        // 输入第一行
+        run_ui_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("第一行".to_string())],
+            t,
+        );
+        t += 0.016;
+        assert_eq!(app.editing_text.as_ref().unwrap().buffer, "第一行");
+
+        // Ctrl+Enter → 插入换行，不提交
+        run_ui_frame(
+            &mut app,
+            &ctx,
+            vec![enter_key(egui::Modifiers::COMMAND, true)],
+            t,
+        );
+        t += 0.016;
+        run_ui_frame(
+            &mut app,
+            &ctx,
+            vec![enter_key(egui::Modifiers::NONE, false)],
+            t,
+        );
+        t += 0.016;
+        assert!(app.editing_text.is_some(), "Ctrl+Enter 不应提交");
+        assert_eq!(
+            app.editing_text.as_ref().unwrap().buffer,
+            "第一行\n",
+            "Ctrl+Enter 应插入换行符"
+        );
+
+        // 输入第二行
+        run_ui_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("第二行".to_string())],
+            t,
+        );
+        t += 0.016;
+        assert_eq!(app.editing_text.as_ref().unwrap().buffer, "第一行\n第二行");
+
+        // 裸 Enter → 提交
+        run_ui_frame(
+            &mut app,
+            &ctx,
+            vec![enter_key(egui::Modifiers::NONE, true)],
+            t,
+        );
+        t += 0.016;
+        assert!(app.editing_text.is_none(), "Enter 应提交并关闭编辑框");
+        let texts: Vec<String> = app
+            .session
+            .scene
+            .items
+            .iter()
+            .filter_map(|i| match &i.kind {
+                ItemKind::Text { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["第一行\n第二行".to_string()]);
+
+        // 释放 Enter 的下一帧也不应重新进入编辑（同一次 Enter 不被 EditText 抢占）
+        run_ui_frame(
+            &mut app,
+            &ctx,
+            vec![enter_key(egui::Modifiers::NONE, false)],
+            t,
+        );
+        assert!(
+            app.editing_text.is_none(),
+            "提交用的 Enter 不应重新进入编辑"
+        );
+    }
+
+    /// 绑定文本同语义：Ctrl+Enter 换行、裸 Enter 提交（此前 Enter 只会换行、只能失焦提交）。
+    #[test]
+    fn ui_level_bound_text_enter_commits_and_ctrl_enter_newlines() {
+        use preferz_core::item::Item;
+        use preferz_core::shape::{ShapeType, StrokeStyle};
+
+        fn enter_key(modifiers: egui::Modifiers, pressed: bool) -> egui::Event {
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed,
+                repeat: false,
+                modifiers,
+            }
+        }
+
+        let mut app = PReferZApp::new();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::app_font_definitions());
+
+        let shape = Item::new_shape(
+            ShapeType::Rectangle,
+            (200.0, 100.0),
+            0.0,
+            0.0,
+            StrokeStyle::default(),
+            None,
+        );
+        let shape_id = shape.id;
+        app.session.scene.add_item(shape);
+        let text = Item::new_text_in("旧文字".to_string(), 0.0, 0.0, 18.0, [255; 4], shape_id);
+        let text_id = text.id;
+        app.session.scene.add_item(text);
+        app.session.scene.select(shape_id);
+        assert!(app.start_text_edit(shape_id));
+
+        // 首帧无指针事件 → 立即请求焦点并全选
+        run_ui_frame(&mut app, &ctx, vec![], 0.0);
+
+        // 输入替换全选内容，再 Ctrl+Enter 换行
+        run_ui_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("上行".to_string())],
+            0.016,
+        );
+        run_ui_frame(
+            &mut app,
+            &ctx,
+            vec![enter_key(egui::Modifiers::COMMAND, true)],
+            0.032,
+        );
+        run_ui_frame(
+            &mut app,
+            &ctx,
+            vec![enter_key(egui::Modifiers::NONE, false)],
+            0.048,
+        );
+        run_ui_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("下行".to_string())],
+            0.064,
+        );
+        assert_eq!(
+            app.editing_text.as_ref().unwrap().buffer,
+            "上行\n下行",
+            "绑定文本 Ctrl+Enter 应插入换行"
+        );
+
+        // 裸 Enter 提交
+        run_ui_frame(
+            &mut app,
+            &ctx,
+            vec![enter_key(egui::Modifiers::NONE, true)],
+            0.080,
+        );
+        assert!(app.editing_text.is_none(), "绑定文本 Enter 应提交");
+        let content = match &app.session.scene.get_item(&text_id).unwrap().kind {
+            ItemKind::Text { content, .. } => content.clone(),
+            _ => panic!("expected Text"),
+        };
+        assert_eq!(content, "上行\n下行");
+    }
+
     /// 用户报告的场景：为图形添加链接，输入链接后按 Enter 确认，应只提交
     /// SetLink，不应同时进入图形的绑定文字编辑（egui 0.38 的 singleline
     /// TextEdit 在 Enter 上主动 surrender_focus，同帧 handle_shortcuts 会
