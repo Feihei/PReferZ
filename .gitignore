@@ -28,3 +28,6 @@ assets/851LakeusNightWriting-Full.ttf
 .workbuddy/
 
 .screenshots/
+
+# Miora 画板文件
+*.miora
